@@ -6,8 +6,10 @@ abstract type Atom end
 `TN*c + u` of an (8TM) x (8TN) block; k in steps of 4, one shared vector."""
 struct FMA{TM,TN} <: Atom end
 
-"""Cooperative matrix 16 x 16 x 16, fp16 operands, fp32 accumulators, 32 lanes."""
-struct Coop <: Atom end
+"""A subgroup matrix instruction with M x N x K shape, fp16 inputs and fp32 accumulation.
+The host must find this shape in the device's matrix capability table."""
+struct Cooperative{M,N,K} <: Atom end
+const Coop = Cooperative{16,16,16}
 
 atom_m(::Type{FMA{TM,TN}}) where {TM,TN} = 8TM
 atom_n(::Type{FMA{TM,TN}}) where {TM,TN} = 8TN
@@ -17,12 +19,12 @@ smemtype(::Type{<:FMA}) = V4f
 # The dimension a shared vector runs along, per operand: :k, or :r (m for A, n for B).
 vecdim(::Type{<:FMA}, ::Val) = :k
 
-atom_m(::Type{Coop}) = 16
-atom_n(::Type{Coop}) = 16
-atom_k(::Type{Coop}) = 16
-lanes(::Type{Coop}) = 32
-smemtype(::Type{Coop}) = V4h
-vecdim(::Type{Coop}, ::Val{:A}) = :r   # a column-major A fragment: m contiguous
-vecdim(::Type{Coop}, ::Val{:B}) = :k   # a column-major B fragment: k contiguous
+atom_m(::Type{Cooperative{M,N,K}}) where {M,N,K} = M
+atom_n(::Type{Cooperative{M,N,K}}) where {M,N,K} = N
+atom_k(::Type{Cooperative{M,N,K}}) where {M,N,K} = K
+lanes(::Type{<:Cooperative}) = 32
+smemtype(::Type{<:Cooperative}) = V4h
+vecdim(::Type{<:Cooperative}, ::Val{:A}) = :r   # a column-major A fragment: m contiguous
+vecdim(::Type{<:Cooperative}, ::Val{:B}) = :k   # a column-major B fragment: k contiguous
 
 scalartype(::Type{NTuple{4,VecElement{T}}}) where {T} = T

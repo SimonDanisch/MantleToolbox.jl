@@ -1,17 +1,41 @@
 # ── selection ────────────────────────────────────────────────────────────────
 
-"""The atom a device multiplies `Ta x Tb` operands with: cooperative matrices when it has
-16 x 16 x 16 fp16 ones at a 32-lane subgroup, scalar FMA otherwise."""
+"""Default instruction from the device's fp16-to-fp32 matrix table, or scalar FMA."""
 function atomfor(caps, ::Type{Ta}, ::Type{Tb}) where {Ta,Tb}
-    Ta === Float16 && Tb === Float16 && caps.coopmat && caps.tile == 16 && caps.coopmatsubgroup == 32 && return Coop
+    if Ta === Float16 && Tb === Float16 && caps.coopmat && caps.coopmatsubgroup == 32
+        s = Mantle.bestshape(caps, Float16, Float32)
+        s === nothing || return Cooperative{s.M,s.N,s.K}
+    end
     return FMA
 end
 
+supported(::Type{<:FMA}, caps, ::Type, ::Type) = true
+function supported(::Type{Cooperative{M,N,K}}, caps, ::Type{Ta}, ::Type{Tb}) where {M,N,K,Ta,Tb}
+    Ta === Float16 && Tb === Float16 && caps.coopmatsubgroup == 32 &&
+        Mantle.supports(caps, Mantle.MatrixShape(Float16, Float32, M, N, K, Mantle.SubgroupScope()))
+end
+
 """Every tiling of `atom` the selector considers, exact and guarded."""
-function candidates(::Type{Coop})
-    [Config{Coop,STM,STN,WM,WN,KA,PAD,E,8,Int32,1}
-     for (STM, STN, WM, WN) in ((4,4,2,2), (4,2,2,4), (2,4,4,2), (2,4,2,2), (4,2,2,2), (2,2,2,2))
-     for KA in (1, 2) for PAD in ((2,2), (2,6)) for E in (true, false)]
+function candidates(::Type{AT}) where {AT<:Cooperative}
+    # Keep physical output tiles comparable across instruction shapes.
+    sm, sn = max(1, 16 ÷ atom_m(AT)), max(1, 16 ÷ atom_n(AT))
+    [Config{AT,sm*STM,sn*STN,WM,WN,KA,PAD,E,8,Int32,1}
+     for (STM, STN, WM, WN) in ((4,4,2,2), (4,2,2,4), (2,4,4,2), (2,4,2,2), (4,2,2,2), (2,2,2,2),
+                               (3,4,2,2), (3,4,4,2), (3,2,4,2), (3,2,2,4), (6,4,2,2))
+     for KA in (1, 2, 4) for PAD in ((2,2), (2,6)) for E in (true, false)]
+end
+
+"""Legal candidates from every supported instruction shape, for measured tuning."""
+function candidates(caps, ::Type{Ta}, ::Type{Tb}) where {Ta,Tb}
+    default = atomfor(caps, Ta, Tb)
+    atoms = Any[default]
+    if default <: Cooperative
+        for s in caps.shapes
+            at = Cooperative{s.M,s.N,s.K}
+            supported(at, caps, Ta, Tb) && !(at in atoms) && push!(atoms, at)
+        end
+    end
+    filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), vcat(candidates.(atoms)...))
 end
 function candidates(::Type{FMA})
     [Config{FMA{TM,TN},STM,STN,WM,WN,KA,(1,1),E,8,Int32,1}
@@ -21,34 +45,38 @@ end
 
 isexact(cfg) = params(cfg).EXACT
 fitsdevice(cfg, caps, ::Type{T}) where {T} =
-    smem_bytes(cfg) <= caps.sharedbudget && wgsize(cfg) <= caps.workgrouplimit && legal(cfg, T)
+    smem_bytes(cfg) <= caps.sharedbudget && wgsize(cfg) <= caps.workgrouplimit && legal(cfg, T) &&
+    supported(atomof(cfg), caps, T, T)
 tiles(cfg, M, N) = cld(M, bm(cfg)) * cld(N, bn(cfg))
 
 """
     choose(caps, M, N, K, Ta, Tb; ranking = nothing) -> Config
 
-The config for an `M x N x K` product: candidates that fit the device, exact tilings
-when any divides the shape (guarded ones otherwise). `ranking`, a device's measured
-order of configs, wins where it has an opinion; otherwise the largest tile that still
-gives every core a workgroup.
+The config for an `M x N x K` product: the first legal configuration in `ranking`,
+when supplied. Otherwise choose exact tilings when available, and the largest tile
+that still gives every core a workgroup, preferring K blocks up to 32 elements.
 """
 function choose(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; ranking = nothing) where {Ta,Tb}
+    if ranking !== nothing
+        for c in ranking
+            if isexact(c) && !(M % bm(c) == N % bn(c) == K % bk(c) == 0)
+                # Double buffering has no guarded variant yet.
+                p = params(c)
+                p.ST == 1 || continue
+                c = Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,p.PAD,false,p.G,p.I,p.ST}
+            end
+            fitsdevice(c, caps, Ta) && legal(c, Tb) && supported(atomof(c), caps, Ta, Tb) && return c
+        end
+    end
     AT = atomfor(caps, Ta, Tb)
-    fit = filter(c -> fitsdevice(c, caps, Ta), candidates(AT))
+    fit = filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), candidates(AT))
     exact = filter(c -> isexact(c) && M % bm(c) == 0 && N % bn(c) == 0 && K % bk(c) == 0, fit)
     pool = isempty(exact) ? filter(!isexact, fit) : exact
     isempty(pool) && throw(ArgumentError("no $AT config fits this device"))
-    if ranking !== nothing
-        for c in ranking
-            # a ranked exact config stands for its guarded twin when the shape is ragged
-            twin = isempty(exact) ? Config{(p = params(c); (p.AT, p.STM, p.STN, p.WM, p.WN, p.KA, p.PAD, false, p.G, p.I, p.ST))...} : c
-            twin in pool && return twin
-        end
-    end
     cores = max(caps.cores, 1)
     filled = filter(c -> tiles(c, M, N) >= cores, pool)
     pick = isempty(filled) ? argmax(c -> tiles(c, M, N) * 1.0 / (bm(c) * bn(c)), pool) :
-                             argmax(c -> (bm(c) * bn(c), -smem_bytes(c)), filled)
+                             argmax(c -> (bm(c) * bn(c), min(bk(c), 32), -smem_bytes(c)), filled)
     return pick
 end
 
@@ -62,8 +90,13 @@ configs only. One workgroup per core was too few: 4096x64x4096 in fp16 on a 7900
 """
 function splitsfor(cfg, caps, M, N, K)
     params(cfg).ST == 1 || return 1
-    t = tiles(cfg, M, N); target = 4 * max(caps.cores, 1)
-    t >= target && return 1
+    t = tiles(cfg, M, N); cores = max(caps.cores, 1)
+    # Once every core has a tile, extra partial planes can cost more than the added
+    # parallelism. A 192x128 tile already carries eight subgroups of matrix work;
+    # forcing four workgroups/core added partial writes and a reduction to SAM's
+    # 576-row product, despite its sufficient output parallelism.
+    t >= cores && return 1
+    target = 4 * cores
     blocks = cld(K, bk(cfg))
     return clamp(min(cld(target, t), blocks ÷ 4), 1, 8)
 end
@@ -75,6 +108,23 @@ partials(dev, M, N, S) = get!(() -> KI.allocate(dev, Float32, (M, N, S)), PARTIA
 
 const CHOSEN = Dict{Any,Any}()
 
+function guardedconfig(cfg)
+    p = params(cfg)
+    Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,p.PAD,false,p.G,p.I,1}
+end
+
+function executionconfig(cfg, caps, M, N, K, Ta, Tb, guarded_output)
+    splits = splitsfor(cfg, caps, M, N, K)
+    if splits == 1 && atomof(cfg) <: Cooperative && isexact(cfg) && guarded_output
+        # Scratch can push an otherwise legal exact tile over the memory budget.
+        # Try its guarded twin first, then other legal tiles.
+        alternatives = Iterators.flatten(((cfg,), candidates(atomfor(caps, Ta, Tb))))
+        cfg = choose(caps, M, N, K, Ta, Tb; ranking=(guardedconfig(c) for c in alternatives))
+        splits = splitsfor(cfg, caps, M, N, K)
+    end
+    return cfg, splits
+end
+
 """
     gemm!(C, A, B; α = 1, β = 0, bias = nothing, epi = identity, ranking = nothing) -> C
 
@@ -82,8 +132,9 @@ const CHOSEN = Dict{Any,Any}()
 K split ([`splitsfor`](@ref)) when the output has too few tiles to fill the device.
 """
 function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, ranking = nothing)
+    M, N, K = checkdims(C, A, B)
+    (M == 0 || N == 0) && return C
     dev = Mantle.KernelAbstractions.get_backend(gemmstrides(C)[1])
-    M, K = size(A); N = size(B, 2)
     if N == 1 && gemvok(A)
         S = get!(() -> gemvsplits(Mantle.caps(dev), M, K, eltype(A)), CHOSEN, (:gemv, objectid(dev), M, K, eltype(A)))
         runlaunches!(dev, gemv_launches(C, A, B, S, partials(dev, M, 1, S); α, β, bias, epi))
@@ -91,20 +142,16 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
     end
     # selection is a host-side search over ~100 candidates: once per device, shape,
     # types and ranking (in Mantle this belongs in the device's state)
-    cfg, splits = get!(CHOSEN, (objectid(dev), M, N, K, eltype(A), eltype(B), objectid(ranking))) do
+    guarded_output = !iszero(β) || gemmstrides(C)[3] != 1
+    cfg, splits = get!(CHOSEN, (objectid(dev), M, N, K, eltype(A), eltype(B), objectid(ranking), guarded_output)) do
         caps = Mantle.caps(dev)
         c = choose(caps, M, N, K, eltype(A), eltype(B); ranking)
-        (c, splitsfor(c, caps, M, N, K))
+        executionconfig(c, caps, M, N, K, eltype(A), eltype(B), guarded_output)
     end
     if splits > 1
         P = partials(dev, M, N, splits)
         runlaunches!(dev, [launch(cfg, C, A, B; splits, partials = P), reduce_launch(C, P; α, β, bias, epi)])
         return C
-    end
-    # an exact cooperative-matrix config stores fragments whole and does not read C
-    if params(cfg).AT === Coop && isexact(cfg) && !iszero(β)
-        p = params(cfg)
-        cfg = Config{p.AT, p.STM, p.STN, p.WM, p.WN, p.KA, p.PAD, false, p.G, p.I, p.ST}
     end
     runlaunches!(dev, [launch(cfg, C, A, B; α, β, bias, epi)])
     return C

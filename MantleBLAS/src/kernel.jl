@@ -152,7 +152,9 @@ function gemm_body(cfg, LA, LB, VA, VB, TA, TB)
         interior = $(p.EXACT ? true : :((tm + $I($BM) <= M) & (tn + $I($BN) <= N)))
         $setupA
         $setupB
-        $kloop
+        if kstart < K
+            $kloop
+        end
         Base.Cartesian.@nexprs $STN j -> Base.Cartesian.@nexprs $STM i -> begin
             $(store_expr(AT, cfg))
         end
@@ -169,8 +171,8 @@ end
 @generated function (::GemmKernel{CFG})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB},
         M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps, α, β) where {CFG,LA,LB,VA,VB}
     I = params(CFG).I
-    names = (:M, :N, :K, :co, :cr, :cc, :ao, :ar, :ac, :bo, :br, :bc)
-    types = (M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc)
+    names = (:M, :N, :K, :co, :cr, :cc, :ao, :ar, :ac, :bo, :br, :bc, :ksplit, :ps)
+    types = (M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps)
     statics = [:($n = $(I(t.parameters[1]))) for (n, t) in zip(names, types) if t <: Val]
     quote
         $(statics...)

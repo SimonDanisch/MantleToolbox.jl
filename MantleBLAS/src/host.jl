@@ -2,6 +2,13 @@
 
 contiguous(rs, cs) = rs == 1 ? :r : cs == 1 ? :k : :none
 
+function checkdims(C, A, B)
+    M, K = size(A); N = size(B, 2)
+    size(B, 1) == K && size(C) == (M, N) || throw(DimensionMismatch(
+        "GEMM needs A[M,K], B[K,N], C[M,N]; got $(size(A)), $(size(B)), $(size(C))"))
+    return M, N, K
+end
+
 """Whether 16-byte loads along an operand's unit-stride dimension stay aligned: base
 16-byte aligned, zero-based offset and the other stride multiples of the chunk."""
 function wideok(x, (unit, other))
@@ -20,7 +27,8 @@ function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing
                 static::Bool = false, splits::Int = 1, partials = nothing)
     p = params(cfg)
     a = gemmstrides(A); b = gemmstrides(B); c = gemmstrides(C)
-    M, K = size(A); N = size(B, 2)
+    M, N, K = checkdims(C, A, B)
+    splits >= 1 || throw(ArgumentError("splits must be positive"))
     I = p.I
     la = contiguous(a[3], a[4]); lb = contiguous(b[4], b[3])   # B's rows are n: stride b[4]
     la === :none && (la = :r); lb === :none && (lb = :k)
@@ -28,10 +36,21 @@ function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing
         (M % bm(cfg) == 0 && N % bn(cfg) == 0 && K % bk(cfg) == 0) ||
             throw(ArgumentError("$(M)x$(N)x$(K) does not tile exactly by $(bm(cfg))x$(bn(cfg))x$(bk(cfg))"))
     end
-    p.AT === Coop && p.EXACT && !iszero(β) &&
+    p.AT <: Cooperative && p.EXACT && !iszero(β) &&
         throw(ArgumentError("an exact cooperative-matrix config does not read C (β = $β)"))
-    va = la === vecdim(p.AT, Val(:A)) && wideok(a, la === :r ? (a[3], a[4]) : (a[4], a[3]))
-    vb = lb === vecdim(p.AT, Val(:B)) && wideok(b, lb === :r ? (b[4], b[3]) : (b[3], b[4]))
+    p.AT <: Cooperative && p.EXACT && c[3] != 1 && splits == 1 &&
+        throw(ArgumentError("an exact cooperative-matrix config requires unit row stride in C"))
+    dev = Mantle.KernelAbstractions.get_backend(c[1])
+    caps = Mantle.caps(dev)
+    supported(p.AT, caps, eltype(A), eltype(B)) || throw(ArgumentError("unsupported matrix instruction $(p.AT)"))
+    legal(cfg, eltype(A); wide=false) && legal(cfg, eltype(B); wide=false) ||
+        throw(ArgumentError("invalid GEMM staging configuration"))
+    smem_bytes(cfg) <= caps.sharedbudget && wgsize(cfg) <= caps.workgrouplimit ||
+        throw(ArgumentError("GEMM configuration exceeds the device's shared-memory or workgroup limit"))
+    va = la === vecdim(p.AT, Val(:A)) && staginglegal(cfg, :A, 16 ÷ sizeof(eltype(A))) &&
+         wideok(a, la === :r ? (a[3], a[4]) : (a[4], a[3]))
+    vb = lb === vecdim(p.AT, Val(:B)) && staginglegal(cfg, :B, 16 ÷ sizeof(eltype(B))) &&
+         wideok(b, lb === :r ? (b[4], b[3]) : (b[3], b[4]))
     nblk = cld(M, bm(cfg)) * cld(N, bn(cfg))
     # split K into `splits` ranges of whole K blocks, each into its own fp32 plane of
     # `partials` (M x N x splits); `reduce` sums them into C with the epilogue
@@ -45,10 +64,11 @@ function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing
     end
     # gemmstrides' offsets are 1-based: element (i, j), from 0, at base[o + i*rs + j*cs]
     # `static`: the shape and strides as `Val`s, one kernel per shape (see the kernel)
-    shape = (M, N, K, c[2], c[3], c[4], a[2], a[3], a[4], b[2], b[3], b[4])
+    shape = (M, N, K, c[2], c[3], c[4], a[2], a[3], a[4], b[2], b[3], b[4],
+             ksplit, splits == 1 ? 0 : M * N)
     args = (c[1], a[1], b[1], bias, epi, Val(la), Val(lb), Val(va), Val(vb),
             (static ? map(x -> Val(I(x)), shape) : map(I, shape))...,
-            I(ksplit), I(splits == 1 ? 0 : M * N), Float32(α), Float32(β))
+            Float32(α), Float32(β))
     return ArrayLaunch(GemmKernel{cfg}(), args, splits * nblk * wgsize(cfg), wgsize(cfg))
 end
 

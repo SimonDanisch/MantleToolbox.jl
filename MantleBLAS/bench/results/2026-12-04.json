@@ -1,0 +1,361 @@
+{
+  "date": "2026-12-04",
+  "baseline_commit": "d3f24ad4",
+  "operation": "column-major C[M,N] = A[M,K] * B[K,N]",
+  "precision": {
+    "input": "Float16",
+    "output": "Float16",
+    "accumulation": "Float32"
+  },
+  "timing": "Median slope of GPU-synchronized wall time at n and 4n calls; 5 rounds after warmup. Includes eager submission and split-K reduction.",
+  "vendor_calls": {
+    "AMD": "AMDGPU.rocBLAS.gemm_ex!(..., compute_type=Float32)",
+    "NVIDIA": "CUDA.CUBLAS.gemm!(..., compute_type=Float32)"
+  },
+  "notes": [
+    "Historical baseline and new runs are separate measurements; clock drift affects comparisons.",
+    "Tuned measurements compile all candidates before interleaved timing; default selection performs no timing.",
+    "Extended search adds double-buffered configurations and (0,6) padding.",
+    "This is not evidence of vendor parity on every shape or backend. Metal hardware was unavailable.",
+    "GPU-only timestamp results are excluded from this wall-time comparison."
+  ],
+  "baseline": [
+    {
+      "device": "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+      "T": "Float16",
+      "Tc": "Float16",
+      "M": 2048,
+      "N": 2048,
+      "K": 2048,
+      "name": "committed",
+      "tflops": 42.06957555456096,
+      "vendor": 88.06351891377048,
+      "error": 0.0007224
+    },
+    {
+      "device": "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+      "T": "Float16",
+      "Tc": "Float16",
+      "M": 4096,
+      "N": 4096,
+      "K": 4096,
+      "name": "committed",
+      "tflops": 67.5439087757131,
+      "vendor": 92.16782876708999,
+      "error": 0.0005436
+    },
+    {
+      "device": "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+      "T": "Float16",
+      "Tc": "Float16",
+      "M": 2304,
+      "N": 4096,
+      "K": 576,
+      "name": "committed",
+      "tflops": 68.571492905437,
+      "vendor": 86.67936071812952,
+      "error": 0.0
+    },
+    {
+      "device": "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+      "T": "Float16",
+      "Tc": "Float16",
+      "M": 576,
+      "N": 4096,
+      "K": 2304,
+      "name": "committed",
+      "tflops": 40.800609948562354,
+      "vendor": 71.70369867623346,
+      "error": 0.0003555
+    },
+    {
+      "device": "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+      "T": "Float16",
+      "Tc": "Float16",
+      "M": 1728,
+      "N": 4096,
+      "K": 576,
+      "name": "committed",
+      "tflops": 62.4411628406238,
+      "vendor": 82.08442300731325,
+      "error": 0.0
+    },
+    {
+      "device": "NVIDIA RTX 4000 Ada Generation",
+      "T": "Float16",
+      "Tc": "Float16",
+      "M": 2048,
+      "N": 2048,
+      "K": 2048,
+      "name": "committed",
+      "tflops": 46.95784153382516,
+      "vendor": 66.2606830479313,
+      "error": 0.0
+    },
+    {
+      "device": "NVIDIA RTX 4000 Ada Generation",
+      "T": "Float16",
+      "Tc": "Float16",
+      "M": 4096,
+      "N": 4096,
+      "K": 4096,
+      "name": "committed",
+      "tflops": 48.11089084215945,
+      "vendor": 70.18773931889235,
+      "error": 0.0
+    },
+    {
+      "device": "NVIDIA RTX 4000 Ada Generation",
+      "T": "Float16",
+      "Tc": "Float16",
+      "M": 2304,
+      "N": 4096,
+      "K": 576,
+      "name": "committed",
+      "tflops": 40.48711641571429,
+      "vendor": 61.53568055349005,
+      "error": 0.0
+    },
+    {
+      "device": "NVIDIA RTX 4000 Ada Generation",
+      "T": "Float16",
+      "Tc": "Float16",
+      "M": 576,
+      "N": 4096,
+      "K": 2304,
+      "name": "committed",
+      "tflops": 34.009016371981154,
+      "vendor": 64.64222114064417,
+      "error": 0.0
+    },
+    {
+      "device": "NVIDIA RTX 4000 Ada Generation",
+      "T": "Float16",
+      "Tc": "Float16",
+      "M": 1728,
+      "N": 4096,
+      "K": 576,
+      "name": "committed",
+      "tflops": 34.351762276898356,
+      "vendor": 55.36633156173246,
+      "error": 0.0
+    }
+  ],
+  "default_cubes_xtx": [
+    {
+      "device": "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+      "input": "Float16",
+      "output": "Float16",
+      "accumulation": "Float32",
+      "M": 2048,
+      "N": 2048,
+      "K": 2048,
+      "error": 0.000739645,
+      "mantleblas_tflops": 71.59035599312587,
+      "vendor_tflops": 88.15823218740749
+    },
+    {
+      "device": "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+      "input": "Float16",
+      "output": "Float16",
+      "accumulation": "Float32",
+      "M": 4096,
+      "N": 4096,
+      "K": 4096,
+      "error": 0.0005211047,
+      "mantleblas_tflops": 82.13781392942191,
+      "vendor_tflops": 93.66789243047465
+    }
+  ],
+  "default_and_tuned": [
+    {
+      "device": "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+      "input": "Float16",
+      "output": "Float16",
+      "accumulation": "Float32",
+      "M": 576,
+      "N": 4096,
+      "K": 2304,
+      "error": 0.00037593985,
+      "mantleblas_tflops": 68.3624390414629,
+      "vendor_tflops": 72.69797588150817,
+      "tuned": {
+        "tflops": 71.08722087905356,
+        "config": "Config{MantleBLAS.Cooperative{16, 16, 16}, 3, 4, 4, 2, 4, (2, 6), true, 8, Int32, 1}",
+        "error": 0.00037593985
+      }
+    },
+    {
+      "device": "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+      "input": "Float16",
+      "output": "Float16",
+      "accumulation": "Float32",
+      "M": 1728,
+      "N": 4096,
+      "K": 576,
+      "error": 0.0,
+      "mantleblas_tflops": 68.42575812316161,
+      "vendor_tflops": 79.55682919871488,
+      "tuned": {
+        "tflops": 68.40286521483736,
+        "config": "Config{MantleBLAS.Cooperative{16, 16, 16}, 3, 4, 4, 2, 2, (2, 2), true, 8, Int32, 1}",
+        "error": 0.0
+      }
+    },
+    {
+      "device": "NVIDIA RTX 4000 Ada Generation",
+      "input": "Float16",
+      "output": "Float16",
+      "accumulation": "Float32",
+      "M": 2048,
+      "N": 2048,
+      "K": 2048,
+      "error": 0.0,
+      "mantleblas_tflops": 44.86726680254603,
+      "vendor_tflops": 65.52941223988455,
+      "tuned": {
+        "tflops": 46.8642997026058,
+        "config": "Config{MantleBLAS.Cooperative{16, 16, 16}, 4, 4, 2, 2, 1, (2, 6), true, 8, Int32, 1}",
+        "error": 0.0
+      }
+    },
+    {
+      "device": "NVIDIA RTX 4000 Ada Generation",
+      "input": "Float16",
+      "output": "Float16",
+      "accumulation": "Float32",
+      "M": 4096,
+      "N": 4096,
+      "K": 4096,
+      "error": 0.0,
+      "mantleblas_tflops": 50.58544767503377,
+      "vendor_tflops": 70.15980550788785,
+      "tuned": {
+        "tflops": 49.83460121236043,
+        "config": "Config{MantleBLAS.Cooperative{16, 16, 16}, 4, 4, 2, 2, 2, (2, 2), true, 8, Int32, 1}",
+        "error": 0.0
+      }
+    },
+    {
+      "device": "NVIDIA RTX 4000 Ada Generation",
+      "input": "Float16",
+      "output": "Float16",
+      "accumulation": "Float32",
+      "M": 576,
+      "N": 4096,
+      "K": 2304,
+      "error": 0.0,
+      "mantleblas_tflops": 45.168951451035696,
+      "vendor_tflops": 64.75774832955456,
+      "tuned": {
+        "tflops": 47.355416876673885,
+        "config": "Config{MantleBLAS.Cooperative{16, 16, 16}, 6, 4, 2, 2, 2, (2, 2), true, 8, Int32, 1}",
+        "error": 0.0
+      }
+    },
+    {
+      "device": "NVIDIA RTX 4000 Ada Generation",
+      "input": "Float16",
+      "output": "Float16",
+      "accumulation": "Float32",
+      "M": 1728,
+      "N": 4096,
+      "K": 576,
+      "error": 0.0,
+      "mantleblas_tflops": 39.85936886259809,
+      "vendor_tflops": 54.30335323177397,
+      "tuned": {
+        "tflops": 38.60286611338563,
+        "config": "Config{MantleBLAS.Cooperative{16, 8, 16}, 3, 4, 4, 2, 2, (2, 2), true, 8, Int32, 1}",
+        "error": 0.0
+      }
+    }
+  ],
+  "extended_search": [
+    {
+      "device": "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+      "input": "Float16",
+      "output": "Float16",
+      "accumulation": "Float32",
+      "M": 4096,
+      "N": 4096,
+      "K": 4096,
+      "error": 0.0005194805,
+      "mantleblas_tflops": 80.79391058062463,
+      "vendor_tflops": 97.92078999310304,
+      "tuned": {
+        "tflops": 78.20823749418382,
+        "config": "Config{MantleBLAS.Cooperative{16, 16, 16}, 4, 4, 2, 2, 2, (2, 2), true, 8, Int32, 1}",
+        "error": 0.0005194805
+      }
+    },
+    {
+      "device": "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+      "input": "Float16",
+      "output": "Float16",
+      "accumulation": "Float32",
+      "M": 576,
+      "N": 4096,
+      "K": 2304,
+      "error": 0.00038610038,
+      "mantleblas_tflops": 67.46910214343784,
+      "vendor_tflops": 72.40796887268932,
+      "tuned": {
+        "tflops": 70.10274428854098,
+        "config": "Config{MantleBLAS.Cooperative{16, 16, 16}, 3, 4, 4, 2, 2, (2, 2), true, 8, Int32, 2}",
+        "error": 0.00038610038
+      }
+    },
+    {
+      "device": "NVIDIA RTX 4000 Ada Generation",
+      "input": "Float16",
+      "output": "Float16",
+      "accumulation": "Float32",
+      "M": 4096,
+      "N": 4096,
+      "K": 4096,
+      "error": 0.0,
+      "mantleblas_tflops": 50.98907396777406,
+      "vendor_tflops": 71.26461711452549,
+      "tuned": {
+        "tflops": 49.6414591022169,
+        "config": "Config{MantleBLAS.Cooperative{16, 16, 16}, 4, 4, 2, 2, 2, (2, 2), true, 8, Int32, 1}",
+        "error": 0.0
+      }
+    },
+    {
+      "device": "NVIDIA RTX 4000 Ada Generation",
+      "input": "Float16",
+      "output": "Float16",
+      "accumulation": "Float32",
+      "M": 576,
+      "N": 4096,
+      "K": 2304,
+      "error": 0.0,
+      "mantleblas_tflops": 45.53202597634559,
+      "vendor_tflops": 64.97686800829918,
+      "tuned": {
+        "tflops": 48.37118526789417,
+        "config": "Config{MantleBLAS.Cooperative{16, 16, 16}, 6, 4, 2, 2, 2, (2, 2), true, 8, Int32, 1}",
+        "error": 0.0
+      }
+    }
+  ],
+  "environment": {
+    "Julia": "1.12.7",
+    "KernelInterface": "0.4.7",
+    "AMDGPU": "2.13.0",
+    "CUDA": "6.5.1"
+  },
+  "validation": {
+    "passed": 272,
+    "backends": [
+      "7900 XTX Vulkan",
+      "RTX 4000 Ada Vulkan",
+      "Lavapipe",
+      "7900 XTX WebGPU"
+    ],
+    "metal": "not validated in this session",
+    "integrated_radeon": "excluded due to previously reproduced shared-memory errors"
+  }
+}

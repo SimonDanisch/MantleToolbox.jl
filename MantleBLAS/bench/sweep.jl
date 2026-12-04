@@ -15,7 +15,8 @@ function sweep(d, cands, shapes; T = Float16)
 end
 
 coop_cands() = [("$(16STM*WM)x$(16STN*WN)x$(16KA) w$(WM*WN) pad$PAD st$ST", cfg(MantleBLAS.Coop, STM, STN, WM, WN, KA, PAD, true, ST))
-    for (STM, STN, WM, WN) in ((4,4,2,2), (4,2,2,4), (2,4,4,2), (4,4,2,4), (4,4,4,2), (2,2,4,4), (4,8,2,2), (8,4,2,2), (2,4,2,2), (4,2,2,2), (8,8,2,2), (4,8,2,4))
+    for (STM, STN, WM, WN) in ((4,4,2,2), (4,2,2,4), (2,4,4,2), (4,4,2,4), (4,4,4,2), (2,2,4,4), (4,8,2,2), (8,4,2,2), (2,4,2,2), (4,2,2,2), (8,8,2,2), (4,8,2,4),
+                               (3,4,2,2), (3,4,4,2), (3,2,4,2), (3,2,2,4), (6,4,2,2))
     for KA in (1, 2, 4) for PAD in ((2,2), (0,6), (2,6)) for ST in (1, 2)]
 
 fma_cands() = [("$(8TM*STM*WM)x$(8TN*STN*WN)x$(4KA) r$(TM)x$(TN) w$(WM*WN) st$ST", cfg(MantleBLAS.FMA{TM,TN}, STM, STN, WM, WN, KA, (1,1), true, ST))

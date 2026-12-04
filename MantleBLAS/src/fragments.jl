@@ -25,25 +25,25 @@ end
 @inline mma(::Type{FMA{TM,TN}}, a, b, c) where {TM,TN} =
     ntuple(q -> (t = (q - 1) % TM + 1; u = (q - 1) ÷ TM + 1; dot4(a[t], b[u], c[q])), Val(TM * TN))
 
-function zero_expr(::Type{Coop}, cfg)
-    :(c_i_j = zero(AcceleratedMatrix{Float32,16,16,Accumulator}))
+function zero_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
+    :(c_i_j = zero(AcceleratedMatrix{Float32,$M,$N,Accumulator}))
 end
-function load_a_expr(::Type{Coop}, cfg)
+function load_a_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
     LD = smem_ld(cfg, :A); I = params(cfg).I
-    :(a_i = AcceleratedMatrix{Float16,16,16,MatrixA}(
-        sA, oA + $I(1) + (am + $I((i - 1) * 16)) ÷ $I(4) + $I((kt - 1) * $(16 * LD)), $I($LD)))
+    :(a_i = AcceleratedMatrix{Float16,$M,$K,MatrixA}(
+        sA, oA + $I(1) + (am + $I((i - 1) * $M)) ÷ $I(4) + $I((kt - 1) * $(K * LD)), $I($LD)))
 end
-function load_b_expr(::Type{Coop}, cfg)
+function load_b_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
     LD = smem_ld(cfg, :B); I = params(cfg).I
-    :(b_j = AcceleratedMatrix{Float16,16,16,MatrixB}(
-        sB, oB + $I(1) + $I((kt - 1) * 4) + (an + $I((j - 1) * 16)) * $I($LD), $I($LD)))
+    :(b_j = AcceleratedMatrix{Float16,$K,$N,MatrixB}(
+        sB, oB + $I(1) + $I((kt - 1) * $(K ÷ 4)) + (an + $I((j - 1) * $N)) * $I($LD), $I($LD)))
 end
-@inline mma(::Type{Coop}, a, b, c) = muladd(a, b, c)
+@inline mma(::Type{<:Cooperative}, a, b, c) = muladd(a, b, c)
 
 "An accumulator times `α`, per component; nothing to do at 1 (a uniform branch)."
-@inline function scale(c, α::Float32)
+@inline function scale(c::AcceleratedMatrix{Float32,M,N,Accumulator}, α::Float32) where {M,N}
     isone(α) && return c
-    n = coopmat_length(AcceleratedMatrix{Float32,16,16,Accumulator})
+    n = coopmat_length(AcceleratedMatrix{Float32,M,N,Accumulator})
     for q in Int32(0):(n - Int32(1))
         c = coopmat_setcomp(c, q, coopmat_getcomp(c, q) * α)
     end
@@ -51,6 +51,18 @@ end
 end
 
 # Epilogue of one output element: alpha, beta, row bias, conversion, then `epi`.
+@inline function store_fragment!(C, off, ld, c::AcceleratedMatrix{Float32,M,N,Accumulator}, epi::F) where {M,N,F}
+    m = convert(AcceleratedMatrix{eltype(C),M,N,Accumulator}, c)
+    if F !== typeof(identity)
+        n = coopmat_length(AcceleratedMatrix{eltype(C),M,N,Accumulator})
+        for i in Int32(0):(n - Int32(1))
+            m = coopmat_setcomp(m, i, epi(coopmat_getcomp(m, i)))
+        end
+    end
+    copyto!(pointer(C), off, ld, m)
+    return nothing
+end
+
 @inline function outval(C, ci, v::Float32, α, β, bias, i, epi)
     v = v * α
     iszero(β) || (v = muladd(Float32(@inbounds C[ci]), β, v))
@@ -72,37 +84,37 @@ function store_expr(::Type{FMA{TM,TN}}, cfg) where {TM,TN}
         end
     end
 end
-function store_expr(::Type{Coop}, cfg)
+function store_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
     p = params(cfg); I = p.I
     direct = quote
         # α A B, then the bias as a stride-0 load down the tile's rows
         acc = scale(c_i_j, α)
-        bias === nothing || (acc = Mantle.coopmat_add(acc, Mantle.accinit(bias, bp, Int(gi0) + 1)))
-        Mantle.accstore!(C, Int(co + gi0 + gj0 * cc), Int(cc), acc, epi)
+        bias === nothing || (acc = Mantle.coopmat_add(acc, convert(AcceleratedMatrix{Float32,$M,$N,Accumulator}, AcceleratedMatrix{eltype(bias),$M,$N,Accumulator}(bp, Int(gi0) + 1, 0))))
+        store_fragment!(C, Int(co + gi0 + gj0 * cc), Int(cc), acc, epi)
     end
     p.EXACT && return quote
-        gi0 = tm + am + $I((i - 1) * 16)
-        gj0 = tn + an + $I((j - 1) * 16)
+        gi0 = tm + am + $I((i - 1) * $M)
+        gj0 = tn + an + $I((j - 1) * $N)
         $direct
     end
     # An inexact config stores an interior tile directly when it need not read C; a tile
-    # at the edge (or any tile with β) goes through the subgroup's 16 x 16 scratch, then
+    # at the edge (or any tile with β) goes through the subgroup's M x N scratch, then
     # element by element with the FMA atom's epilogue. Both conditions are uniform.
     quote
-        gi0 = tm + am + $I((i - 1) * 16)
-        gj0 = tn + an + $I((j - 1) * 16)
-        if interior & iszero(β)
+        gi0 = tm + am + $I((i - 1) * $M)
+        gj0 = tn + an + $I((j - 1) * $N)
+        if interior & iszero(β) & (cr == $I(1))
             $direct
         else
-        copyto!(sC, Int(s * $I(256)) + 1, 16, c_i_j)
+        copyto!(sC, Int(s * $I($(M * N))) + 1, $M, c_i_j)
         KI.barrier()
-        Base.Cartesian.@nexprs 8 q -> begin
+        Base.Cartesian.@nexprs $(M * N ÷ 32) q -> begin
             e = lane + $I(32) * $I(q - 1)
-            er, ec = splitidx(e, Val(16))
+            er, ec = splitidx(e, Val($M))
             gi = gi0 + er; gj = gj0 + ec
             if (gi < M) & (gj < N)
                 ci = co + gi * cr + gj * cc
-                @inbounds C[ci] = outval(C, ci, sC[s * $I(256) + e + $I(1)], α, β, bias, gi, epi)
+                @inbounds C[ci] = outval(C, ci, sC[s * $I($(M * N)) + e + $I(1)], α, β, bias, gi, epi)
             end
         end
         KI.barrier()
@@ -110,6 +122,6 @@ function store_expr(::Type{Coop}, cfg)
     end
 end
 
-"""Fp32 scratch the epilogue needs, in bytes: a 16 x 16 tile per subgroup for an
+"""Fp32 scratch the epilogue needs, in bytes: one accumulator tile per subgroup for an
 inexact cooperative-matrix config, nothing otherwise."""
-scratch_bytes(cfg) = (p = params(cfg); p.AT === Coop && !p.EXACT ? p.WM * p.WN * 256 * 4 : 0)
+scratch_bytes(cfg) = (p = params(cfg); p.AT <: Cooperative && !p.EXACT ? p.WM * p.WN * atom_m(p.AT) * atom_n(p.AT) * 4 : 0)

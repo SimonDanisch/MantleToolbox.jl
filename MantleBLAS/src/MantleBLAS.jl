@@ -1,8 +1,9 @@
 # One GEMM kernel for every math unit: a workgroup tile of WM x WN subgroups, each owning
 # STM x STN atoms, K in blocks of KA atoms. An atom is the unit a subgroup multiplies
 # with: scalar FMA (64 lanes, register blocks) or a cooperative matrix (32 lanes,
-# 16x16x16). The body is written once; an atom contributes its shared-memory layout and
-# five expressions (zero, load_a, load_b, mma, store). Which configuration runs is chosen
+# dimensions from the device capability table). The body is written once; an atom
+# contributes its shared-memory layout and five expressions (zero, load_a, load_b,
+# mma, store). Which configuration runs is chosen
 # per device and shape (select.jl).
 module MantleBLAS
 
@@ -24,7 +25,8 @@ include("kernel.jl")
 include("host.jl")
 include("gemv.jl")
 include("select.jl")
+include("tuning.jl")
 
-export gemm!
+export gemm!, tune
 
 end # module

@@ -4,7 +4,7 @@ using MantleBLAS: Config, FMA, Coop, launch, choose, bm, bn, bk, smem_bytes, wgs
 
 """`C = α A B + β C + bias` on `d` with `cfg` (or the selector's choice), its error relative
 to a Float64 reference."""
-function gemmerr(d, cfg, M, K, N; tA = false, tB = false, α = 1f0, β = 0f0, Ta = Float32, Tc = Float32, bias = false)
+function gemmerr(d, cfg, M, K, N; tA = false, tB = false, α = 1f0, β = 0f0, Ta = Float32, Tc = Float32, bias = false, static = false, splits = 1)
     Ah = rand(Ta, tA ? (K, M) : (M, K)) .- Ta(0.5); Bh = rand(Ta, tB ? (N, K) : (K, N)) .- Ta(0.5)
     Ch = rand(Tc, M, N) .- Tc(0.5); bh = rand(Float32, M)
     Ad = KI.allocate(d, Ta, size(Ah)); copyto!(Ad, Ah); Bd = KI.allocate(d, Ta, size(Bh)); copyto!(Bd, Bh)
@@ -13,8 +13,12 @@ function gemmerr(d, cfg, M, K, N; tA = false, tB = false, α = 1f0, β = 0f0, Ta
     A = tA ? transpose(Ad) : Ad; B = tB ? transpose(Bd) : Bd
     if cfg === nothing
         gemm!(Cd, A, B; α, β, bias = bd)
+    elseif splits == 1
+        Mantle.runlaunches!(d, [launch(cfg, Cd, A, B; α, β, bias = bd, static)])
     else
-        Mantle.runlaunches!(d, [launch(cfg, Cd, A, B; α, β, bias = bd)])
+        P = KI.allocate(d, Float32, (M, N, splits))
+        Mantle.runlaunches!(d, [launch(cfg, Cd, A, B; static, splits, partials = P),
+            MantleBLAS.reduce_launch(Cd, P; α, β, bias = bd)])
     end
     KI.synchronize(d)
     ref = α .* (Float64.(tA ? Ah' : Ah) * Float64.(tB ? Bh' : Bh)) .+ β .* Float64.(Ch) .+ (bias ? Float64.(bh) : 0.0)
@@ -27,10 +31,41 @@ cfg(AT, STM, STN, WM, WN, KA, PAD, EXACT, ST) = Config{AT,STM,STN,WM,WN,KA,PAD,E
 const FMA_CFGS = [cfg(FMA{2,2},2,2,2,2,4,(1,1),true,1), cfg(FMA{2,2},2,2,2,2,4,(1,1),false,1),
                   cfg(FMA{4,4},2,2,2,2,8,(1,1),true,1), cfg(FMA{2,2},2,2,2,2,4,(1,1),true,2)]
 const COOP_CFGS = [cfg(Coop,4,4,2,2,2,(2,2),true,1), cfg(Coop,4,4,2,2,1,(2,6),true,2),
-                   cfg(Coop,4,4,2,2,2,(2,2),false,1), cfg(Coop,2,4,2,2,2,(2,2),true,1)]
+                   cfg(Coop,4,4,2,2,2,(2,2),false,1), cfg(Coop,2,4,2,2,2,(2,2),true,1),
+                   cfg(Coop,3,4,4,2,2,(2,2),true,1), cfg(Coop,3,4,4,2,4,(2,2),true,1)]
+
+function tuningtests(d)
+    caps = Mantle.caps(d)
+    T = MantleBLAS.atomfor(caps, Float16, Float16) <: MantleBLAS.Cooperative ? Float16 : Float32
+    A = KI.allocate(d, T, (128, 128)); copyto!(A, rand(T, 128, 128))
+    B = KI.allocate(d, T, (128, 128)); copyto!(B, rand(T, 128, 128))
+    C = KI.allocate(d, Float32, (128, 128)); copyto!(C, fill(7f0, 128, 128))
+    pool = filter(c -> MantleBLAS.isexact(c) && 128 % bm(c) == 128 % bn(c) == 128 % bk(c) == 0,
+                  MantleBLAS.candidates(caps, T, T))[1:2]
+    buffered = filter(c -> MantleBLAS.params(c).ST == 2 && 128 % bm(c) == 128 % bn(c) == 128 % bk(c) == 0,
+                      MantleBLAS.tuningcandidates(caps, T, T))
+    isempty(buffered) || push!(pool, first(buffered))
+    @testset "tuning preserves output" begin
+        for output in (C, transpose(C))
+            original = Array(C)
+            result = tune(output, A, B; configs=pool, rounds=1, target_seconds=0.001)
+            @test Array(C) == original
+            @test length(result.ranking) == length(pool) && issorted(result.seconds) && all(>(0), result.seconds)
+            @test choose(caps, 128, 128, 128, T, T; ranking=result.ranking) == first(result.ranking)
+            gemm!(output, A, B; ranking=result.ranking); KI.synchronize(d)
+            @test Array(output) ≈ Float32.(Array(A)) * Float32.(Array(B)) rtol=1e-5
+            if !isempty(buffered)
+                previous = Array(output)
+                gemm!(output, A, B; β=0.5f0, ranking=(first(buffered),)); KI.synchronize(d)
+                @test Array(output) ≈ Float32.(Array(A)) * Float32.(Array(B)) .+ 0.5f0 .* previous rtol=1e-5
+            end
+        end
+    end
+end
 
 function blastests(d)
     caps = Mantle.caps(d)
+    tuningtests(d)
     @testset "FMA atom" begin
         for c in FMA_CFGS
             fits(d, c, Float32) || continue
@@ -42,6 +77,17 @@ function blastests(d)
                 @test gemmerr(d, c, 384, 64, 384; tA = true, tB = true, α = 1.5f0, β = -0.5f0) < 1e-5
                 @test gemmerr(d, c, 300, 130, 200; Ta = Float16, Tc = Float16) < 2e-3
             end
+        end
+    end
+    @testset "capability matrix shapes" begin
+        atoms = unique(MantleBLAS.atomof.(MantleBLAS.candidates(caps, Float16, Float16)))
+        for AT in atoms
+            AT <: MantleBLAS.Cooperative || continue
+            c = cfg(AT, 4, 4, 2, 2, 2, (2,2), false, 1)
+            fits(d, c, Float16) || continue
+            @test gemmerr(d, c, 129, 65, 73; Ta = Float16, α = 0.5f0, β = 0.25f0, bias = true) < 1e-5
+            @test gemmerr(d, c, 128, 128, 128; Ta = Float16, Tc = Float16, tA = true, tB = true) < 2e-3
+            @test gemmerr(d, c, 128, 128, 128; Ta = Float16, α = 0.5f0, bias = true) < 1e-5
         end
     end
     # cooperative matrices: only where the selector would use them
@@ -61,17 +107,52 @@ function blastests(d)
         end
     end
     @testset "selection" begin
+        large = cfg(Coop, 3, 4, 4, 2, 4, (2,6), true, 1)
+        tight = Mantle.DeviceCaps(true, 16, 32, 32, smem_bytes(large), 1024, 1, 32)
+        guarded, _ = MantleBLAS.executionconfig(large, tight, 192, 128, 64, Float16, Float16, true)
+        @test !MantleBLAS.isexact(guarded)
+        @test smem_bytes(guarded) <= tight.sharedbudget
         @test gemmerr(d, nothing, 512, 256, 512) < 1e-5
         @test gemmerr(d, nothing, 193, 97, 257; β = 0.5f0) < 1e-5
         @test gemmerr(d, nothing, 576, 2304, 1024; Ta = Float16) < 1e-4
         @test gemmerr(d, nothing, 129, 33, 65; Ta = Float16, Tc = Float16, bias = true) < 2e-3
     end
+    @testset "dimensions and output strides" begin
+        A = KI.allocate(d, Float16, (128, 128)); copyto!(A, rand(Float16, 128, 128))
+        B = KI.allocate(d, Float16, (128, 64)); copyto!(B, rand(Float16, 128, 64))
+        storage = KI.allocate(d, Float32, (64, 128))
+        C = transpose(storage)
+        gemm!(C, A, B); KI.synchronize(d)
+        @test Array(C) ≈ Float32.(Array(A)) * Float32.(Array(B)) rtol=1e-5
+        @test_throws DimensionMismatch gemm!(storage, A, B)
+        @test_throws DimensionMismatch gemm!(C, A, transpose(B))
+        E = KI.allocate(d, Float32, (0, 64))
+        @test gemm!(E, KI.allocate(d, Float32, (0, 128)), B) === E
+        too_large = cfg(FMA{2,2}, 2, 2, 2, 2, 4, (caps.sharedbudget, 1), false, 1)
+        @test_throws ArgumentError launch(too_large, C, A, B)
+    end
     @testset "split K" begin
+        @test MantleBLAS.splitsfor(COOP_CFGS[1], caps, 4096, 4096, 4096) == 1
         # few output tiles, long K: the selector splits K into fp32 partial planes
         @test gemmerr(d, nothing, 1024, 4096, 64) < 1e-5
         @test gemmerr(d, nothing, 1000, 3000, 40; α = 0.5f0, β = -1f0, bias = true) < 1e-5
         @test gemmerr(d, nothing, 1024, 4096, 64; Ta = Float16) < 1e-4
         @test gemmerr(d, nothing, 1000, 3000, 40; Ta = Float16, Tc = Float16, β = 0.5f0) < 2e-3
+    end
+    @testset "empty K ranges and static dimensions" begin
+        for AT in (FMA{2,2}, Coop), static in (false, true), stages in (1, 2)
+            AT === Coop && MantleBLAS.atomfor(caps, Float16, Float16) !== Coop && continue
+            T = AT === Coop ? Float16 : Float32
+            c = cfg(AT, 2, 2, 2, 2, 4, (2,2), true, stages)
+            fits(d, c, T) || continue
+            M, N, K = bm(c), bn(c), bk(c)
+            @test gemmerr(d, c, M, 0, N; Ta = T, bias = true, static) < 1e-5
+            @test gemmerr(d, c, M, K, N; Ta = T, static) < 1e-5
+            if stages == 1
+                # More splits than K blocks: unused planes must be zero, with no loads.
+                @test gemmerr(d, c, M, K, N; Ta = T, static, splits = 4) < 1e-5
+            end
+        end
     end
     @testset "matrix-vector" begin
         @test gemmerr(d, nothing, 4096, 4096, 1) < 1e-5

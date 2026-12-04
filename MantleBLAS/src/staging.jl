@@ -110,13 +110,17 @@ end
 Whether `cfg`'s staging spreads evenly over its lanes for operands of element type `Tg`,
 with element loads and with 16-byte ones: what `staging` asserts, asked up front.
 """
-function legal(cfg, Tg)
-    WG = wgsize(cfg); BK = bk(cfg)
-    for op in (:A, :B), V in (4, 16 ÷ sizeof(Tg))
-        R = op === :A ? bm(cfg) : bn(cfg)
-        vd = vecdim(atomof(cfg), Val(op))
-        (vd === :k ? BK % V == 0 : R % V == 0) || return false
-        (R * BK ÷ V) % WG == 0 || return false
+function legal(cfg, Tg; wide=true)
+    p = params(cfg)
+    (p.ST == 1 || (p.ST == 2 && p.EXACT)) || return false
+    for op in (:A, :B), V in (wide ? (4, 16 ÷ sizeof(Tg)) : (4,))
+        staginglegal(cfg, op, V) || return false
     end
     return true
+end
+
+function staginglegal(cfg, op, V)
+    R = op === :A ? bm(cfg) : bn(cfg)
+    BK = bk(cfg); vd = vecdim(atomof(cfg), Val(op))
+    (vd === :k ? BK % V == 0 : R % V == 0) && (R * BK ÷ V) % wgsize(cfg) == 0
 end
