@@ -113,6 +113,15 @@ with element loads and with 16-byte ones: what `staging` asserts, asked up front
 function legal(cfg, Tg; wide=true)
     p = params(cfg)
     (p.ST == 1 || (p.ST == 2 && p.EXACT)) || return false
+    if p.AT <: Cooperative
+        # VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986 applies to shared
+        # memory too. An eight-byte stride happened to work on RADV but read
+        # incorrect fragments on NVIDIA; it is not a portable tuning option.
+        for (op, rows) in ((:A, atom_m(p.AT)), (:B, atom_k(p.AT)))
+            alignment = min(16, rows * sizeof(Float16))
+            smem_ld(cfg, op) * sizeof(smemtype(p.AT)) % alignment == 0 || return false
+        end
+    end
     for op in (:A, :B), V in (wide ? (4, 16 ÷ sizeof(Tg)) : (4,))
         staginglegal(cfg, op, V) || return false
     end

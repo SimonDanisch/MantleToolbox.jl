@@ -86,6 +86,14 @@ end
 
 function blastests(d)
     caps = Mantle.caps(d)
+    @testset "matrix staging alignment" begin
+        for pad in ((1,1),(1,2),(2,1))
+            c = cfg(Coop,4,4,2,2,2,pad,true,1)
+            @test !legal(c,Float16)
+            @test !legal(c,Float16;wide=false)
+            @test !MantleBLAS.fitsdevice(c,caps,Float16)
+        end
+    end
     tuningtests(d)
     outertests(d)
     @testset "flexible matrix atoms" begin
