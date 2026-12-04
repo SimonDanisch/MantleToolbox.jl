@@ -13,9 +13,11 @@ end
     launch(cfg, C, A, B; α=1, β=0, bias=nothing, epi=identity) -> ArrayLaunch
 
 `C = epi.(α * A * B + β * C .+ bias)` with config `cfg`. Operand offsets and strides
-from `gemmstrides`; `EXACT` configs require exact tiles (checked here).
+from `gemmstrides`; `EXACT` configs require exact tiles (checked here). `static` compiles
+the kernel for this one shape and these strides.
 """
-function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity)
+function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity,
+                static::Bool = false)
     p = params(cfg)
     a = gemmstrides(A); b = gemmstrides(B); c = gemmstrides(C)
     M, K = size(A); N = size(B, 2)
@@ -32,8 +34,9 @@ function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing
     vb = lb === vecdim(p.AT, Val(:B)) && wideok(b, lb === :r ? (b[4], b[3]) : (b[3], b[4]))
     nblk = cld(M, bm(cfg)) * cld(N, bn(cfg))
     # gemmstrides' offsets are 1-based: element (i, j), from 0, at base[o + i*rs + j*cs]
+    # `static`: the shape and strides as `Val`s, one kernel per shape (see the kernel)
+    shape = (M, N, K, c[2], c[3], c[4], a[2], a[3], a[4], b[2], b[3], b[4])
     args = (c[1], a[1], b[1], bias, epi, Val(la), Val(lb), Val(va), Val(vb),
-            I(M), I(N), I(K), I(c[2]), I(c[3]), I(c[4]), I(a[2]), I(a[3]), I(a[4]),
-            I(b[2]), I(b[3]), I(b[4]), Float32(α), Float32(β))
+            (static ? map(x -> Val(I(x)), shape) : map(I, shape))..., Float32(α), Float32(β))
     return ArrayLaunch(GemmKernel{cfg}(), args, nblk * wgsize(cfg), wgsize(cfg))
 end

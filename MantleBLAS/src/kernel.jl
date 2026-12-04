@@ -158,7 +158,17 @@ end
 # Operand layouts are part of the kernel's type: LA = :r if A's m is contiguous (column
 # major), :k if its k is; LB = :k if B's k is contiguous (column major), :r if its n is.
 # VA/VB: whether that operand is staged with 16-byte loads.
+# Shape and stride arguments arrive as values, or as `Val`s for a kernel compiled for one
+# shape: those are bound as constants at the top of the body, so the compiler folds every
+# address computation they enter.
 @generated function (::GemmKernel{CFG})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB},
         M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, α, β) where {CFG,LA,LB,VA,VB}
-    gemm_body(CFG, LA, LB, VA, VB, eltype(A), eltype(B))
+    I = params(CFG).I
+    names = (:M, :N, :K, :co, :cr, :cc, :ao, :ar, :ac, :bo, :br, :bc)
+    types = (M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc)
+    statics = [:($n = $(I(t.parameters[1]))) for (n, t) in zip(names, types) if t <: Val]
+    quote
+        $(statics...)
+        $(gemm_body(CFG, LA, LB, VA, VB, eltype(A), eltype(B)))
+    end
 end
