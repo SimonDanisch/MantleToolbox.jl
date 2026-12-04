@@ -29,6 +29,7 @@ VulkanCore = "16167f82-ea26-5cba-b1de-ed6fd5e30a11"
 BasicVSRRunner = "80334b24-06e6-4f50-a0e2-378c5490f15d"
 BonsaiRunner = "f8e6003a-513a-4f5e-98bb-1b2c050ff941"
 DNNKernels = "b7e4a0c2-3f51-4d8e-9a1b-6c2d5e8f7a30"
+MantleBLAS = "8a555623-cf84-4ff4-a9da-84ed3ee42d35"
 DepthAnythingRunner = "acf050f5-8d8b-44a6-839a-ace43aa41d7c"
 PPOCRRunner = "e16c7811-b8c1-4791-91d8-75b683fe5914"
 UVDocRunner = "7c6dc493-cef7-40e2-b25f-97e481222d57"
@@ -58,6 +59,7 @@ VulkanCore = "2"
 BasicVSRRunner = {path = "BasicVSRRunner"}
 BonsaiRunner = {path = "BonsaiRunner"}
 DNNKernels = {path = "DNNKernels"}
+MantleBLAS = {path = "MantleBLAS"}
 DepthAnythingRunner = {path = "DepthAnythingRunner"}
 PPOCRRunner = {path = "PPOCRRunner"}
 UVDocRunner = {path = "UVDocRunner"}

@@ -1,0 +1,164 @@
+# ── the kernel ───────────────────────────────────────────────────────────────
+
+struct GemmKernel{CFG} <: Function end
+
+function gemm_body(cfg, LA, LB, VA, VB, TA, TB)
+    p = params(cfg); AT = p.AT; I = p.I
+    STM, STN, KA = p.STM, p.STN, p.KA
+    BM, BN, BK = bm(cfg), bn(cfg), bk(cfg)
+    LA_, LB_ = smem_len(cfg, :A), smem_len(cfg, :B)
+    st = smemtype(AT)
+    nexp(n, v, ex) = :(Base.Cartesian.@nexprs $n $v -> $ex)
+    lanesetup = AT <: FMA ? :((lr, lc) = splitidx(lane, Val(8))) : :()
+    # Interior blocks (the workgroup's tile inside C, a whole K block) stage with 16-byte
+    # loads where the host found them aligned, else with unguarded element loads; an
+    # inexact config adds a guarded staging for the blocks at the edges.
+    modeA = VA ? :vec : :plain; modeB = VB ? :vec : :plain
+    setupA, fetchA, storeA = staging(cfg, :A, LA, modeA, TA)
+    setupB, fetchB, storeB = staging(cfg, :B, LB, modeB, TB)
+    edgesetupA, edgefetchA, edgestoreA = p.EXACT ? (nothing, nothing, nothing) : staging(cfg, :A, LA, :guarded, TA)
+    edgesetupB, edgefetchB, edgestoreB = p.EXACT ? (nothing, nothing, nothing) : staging(cfg, :B, LB, :guarded, TB)
+    multiplybody = quote
+        Base.Cartesian.@nexprs $KA kt -> begin
+            $(nexp(STM, :i, load_a_expr(AT, cfg)))
+            Base.Cartesian.@nexprs $STN j -> begin
+                $(load_b_expr(AT, cfg))
+                Base.Cartesian.@nexprs $STM i -> c_i_j = mma($AT, a_i, b_j, c_i_j)
+            end
+        end
+    end
+    multiply(buf) = quote
+        oA = $I($(buf * LA_)); oB = $I($(buf * LB_))
+        $multiplybody
+    end
+    stage(buf) = quote
+        off = $I($(buf * LA_)); $storeA
+        off = $I($(buf * LB_)); $storeB
+    end
+    @assert p.ST == 1 || p.EXACT "a double-buffered config must tile exactly"
+    kloop = if p.ST == 1 && p.EXACT
+        quote
+            k0 = $I(0)
+            while k0 < K
+                kf = k0; $fetchA; $fetchB
+                $(stage(0))
+                KI.barrier()
+                $(multiply(0))
+                KI.barrier()
+                k0 += $I($BK)
+            end
+        end
+    elseif p.ST == 1
+        # One uniform choice per workgroup, not per block: a branch between the two
+        # stagings inside the loop cost the cooperative-matrix kernel 40% on aligned
+        # shapes (70.7 -> 45 TFLOPS at 2304x4096x576 on a 7900 XTX). An interior
+        # workgroup runs whole K blocks unguarded and at most one guarded tail block;
+        # a workgroup at the edge runs every block guarded. The guarded staging's
+        # addresses are computed where it runs, not hoisted with the others.
+        edgeblock = quote
+            $edgesetupA; $edgesetupB
+            kf = k0; off = $I(0)
+            $edgefetchA; $edgefetchB; $edgestoreA; $edgestoreB
+            KI.barrier()
+            $(multiply(0))
+            KI.barrier()
+        end
+        quote
+            k0 = $I(0)
+            if interior
+                while k0 + $I($BK) <= K
+                    kf = k0; off = $I(0)
+                    $fetchA; $fetchB; $storeA; $storeB
+                    KI.barrier()
+                    $(multiply(0))
+                    KI.barrier()
+                    k0 += $I($BK)
+                end
+                if k0 < K
+                    $edgeblock
+                end
+            else
+                while k0 < K
+                    $edgeblock
+                    k0 += $I($BK)
+                end
+            end
+        end
+    else
+        # Two shared buffers, Tensile's schedule: each step stores the block fetched a
+        # step earlier into the buffer the previous barrier freed, fetches the next one,
+        # multiplies the current one, synchronises once. Two steps per iteration so both
+        # buffers' offsets are constants; the one or two blocks left after the loop run
+        # outside it. Exact configs only (K a multiple of BK).
+        quote
+            nb = K ÷ $I($BK)
+            kf = $I(0); $fetchA; $fetchB
+            $(stage(0))
+            kf = $I($BK)
+            if nb > $I(1)
+                $fetchA; $fetchB
+            end
+            KI.barrier()
+            b = $I(0)
+            while b + $I(2) < nb
+                $(stage(1))
+                kf = (b + $I(2)) * $I($BK)
+                $fetchA; $fetchB
+                $(multiply(0))
+                KI.barrier()
+                $(stage(0))
+                kf = (b + $I(3)) * $I($BK)
+                if b + $I(3) < nb
+                    $fetchA; $fetchB
+                end
+                $(multiply(1))
+                KI.barrier()
+                b += $I(2)
+            end
+            if b + $I(1) < nb
+                $(stage(1))
+                $(multiply(0))
+                KI.barrier()
+                $(multiply(1))
+            else
+                $(multiply(0))
+            end
+        end
+    end
+    quote
+        sA = KI.localmemory($st, Val(($(p.ST * LA_),)))
+        sB = KI.localmemory($st, Val(($(p.ST * LB_),)))
+        $(scratch_bytes(cfg) > 0 ? :(sC = KI.localmemory(Float32, Val(($(scratch_bytes(cfg) ÷ 4),)))) : nothing)
+        tid = (KI.get_local_id().x - 1) % $I
+        blk = (KI.get_group_id().x - 1) % $I
+        # tile order: groups of G column blocks share a row block's A tile in cache
+        nbm = (M + $I($(BM - 1))) ÷ $I($BM); nbn = (N + $I($(BN - 1))) ÷ $I($BN)
+        grp, r = divrem(blk, $I($(p.G)) * nbm)
+        first = grp * $I($(p.G))
+        gw = min($I($(p.G)), nbn - first)
+        bi, bjr = divrem(r, gw)
+        tm = bi * $I($BM); tn = (first + bjr) * $I($BN)
+        s, lane = divrem(tid, $I($(lanes(AT))))
+        am = (s % $I($(p.WM))) * $I($(STM * atom_m(AT)))
+        an = (s ÷ $I($(p.WM))) * $I($(STN * atom_n(AT)))
+        $lanesetup
+        bp = bias === nothing ? nothing : pointer(bias)
+        $(nexp(STN, :j, nexp(STM, :i, zero_expr(AT, cfg))))
+        interior = $(p.EXACT ? true : :((tm + $I($BM) <= M) & (tn + $I($BN) <= N)))
+        $setupA
+        $setupB
+        $kloop
+        Base.Cartesian.@nexprs $STN j -> Base.Cartesian.@nexprs $STM i -> begin
+            $(store_expr(AT, cfg))
+        end
+        return nothing
+    end
+end
+
+# Operand layouts are part of the kernel's type: LA = :r if A's m is contiguous (column
+# major), :k if its k is; LB = :k if B's k is contiguous (column major), :r if its n is.
+# VA/VB: whether that operand is staged with 16-byte loads.
+@generated function (::GemmKernel{CFG})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB},
+        M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, α, β) where {CFG,LA,LB,VA,VB}
+    gemm_body(CFG, LA, LB, VA, VB, eltype(A), eltype(B))
+end

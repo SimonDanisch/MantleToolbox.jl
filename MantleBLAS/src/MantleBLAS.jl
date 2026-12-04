@@ -1,0 +1,29 @@
+# One GEMM kernel for every math unit: a workgroup tile of WM x WN subgroups, each owning
+# STM x STN atoms, K in blocks of KA atoms. An atom is the unit a subgroup multiplies
+# with: scalar FMA (64 lanes, register blocks) or a cooperative matrix (32 lanes,
+# 16x16x16). The body is written once; an atom contributes its shared-memory layout and
+# five expressions (zero, load_a, load_b, mma, store). Which configuration runs is chosen
+# per device and shape (select.jl).
+module MantleBLAS
+
+import KernelInterface as KI
+using Mantle
+import Lava
+using Mantle: splitidx, gemmstrides, ArrayLaunch, runlaunches!, AcceleratedMatrix,
+              MatrixA, MatrixB, Accumulator, coopmat_length, coopmat_getcomp, coopmat_setcomp
+
+const V4f = NTuple{4,VecElement{Float32}}
+const V4h = NTuple{4,VecElement{Float16}}
+const U4 = NTuple{4,VecElement{UInt32}}
+
+include("atoms.jl")
+include("config.jl")
+include("staging.jl")
+include("fragments.jl")
+include("kernel.jl")
+include("host.jl")
+include("select.jl")
+
+export gemm!
+
+end # module
