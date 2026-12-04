@@ -66,9 +66,27 @@ function blastests(d)
         @test gemmerr(d, nothing, 576, 2304, 1024; Ta = Float16) < 1e-4
         @test gemmerr(d, nothing, 129, 33, 65; Ta = Float16, Tc = Float16, bias = true) < 2e-3
     end
+    @testset "split K" begin
+        # few output tiles, long K: the selector splits K into fp32 partial planes
+        @test gemmerr(d, nothing, 1024, 4096, 64) < 1e-5
+        @test gemmerr(d, nothing, 1000, 3000, 40; α = 0.5f0, β = -1f0, bias = true) < 1e-5
+        @test gemmerr(d, nothing, 1024, 4096, 64; Ta = Float16) < 1e-4
+        @test gemmerr(d, nothing, 1000, 3000, 40; Ta = Float16, Tc = Float16, β = 0.5f0) < 2e-3
+    end
+    @testset "matrix-vector" begin
+        @test gemmerr(d, nothing, 4096, 4096, 1) < 1e-5
+        @test gemmerr(d, nothing, 1000, 777, 1; α = 2f0, β = 0.5f0, bias = true) < 1e-5
+        @test gemmerr(d, nothing, 2048, 1500, 1; Ta = Float16) < 1e-4
+        @test gemmerr(d, nothing, 1000, 300, 1; Ta = Float16, Tc = Float16, bias = true) < 2e-3
+        @test gemmerr(d, nothing, 1001, 300, 1) < 1e-5            # column stride not 16 bytes: GEMM path
+        @test gemmerr(d, nothing, 300, 1000, 1; tA = true) < 1e-5 # row-major A: GEMM path
+    end
 end
 
-# Every Vulkan device this machine has, by the index `Mantle.devices()` gives it.
-@testset "MantleBLAS on $(Mantle.devicename(d))" for d in [Mantle.Device(info.index) for info in Mantle.devices()]
-    blastests(d)
+# Every Vulkan device this machine has, by the index `Mantle.devices()` gives it; one
+# outer testset so a failing device does not skip the rest.
+@testset "MantleBLAS" begin
+    @testset "$(Mantle.devicename(d))" for d in [Mantle.Device(info.index) for info in Mantle.devices()]
+        blastests(d)
+    end
 end

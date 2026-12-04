@@ -17,7 +17,7 @@ from `gemmstrides`; `EXACT` configs require exact tiles (checked here). `static`
 the kernel for this one shape and these strides.
 """
 function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity,
-                static::Bool = false)
+                static::Bool = false, splits::Int = 1, partials = nothing)
     p = params(cfg)
     a = gemmstrides(A); b = gemmstrides(B); c = gemmstrides(C)
     M, K = size(A); N = size(B, 2)
@@ -33,10 +33,46 @@ function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing
     va = la === vecdim(p.AT, Val(:A)) && wideok(a, la === :r ? (a[3], a[4]) : (a[4], a[3]))
     vb = lb === vecdim(p.AT, Val(:B)) && wideok(b, lb === :r ? (b[4], b[3]) : (b[3], b[4]))
     nblk = cld(M, bm(cfg)) * cld(N, bn(cfg))
+    # split K into `splits` ranges of whole K blocks, each into its own fp32 plane of
+    # `partials` (M x N x splits); `reduce` sums them into C with the epilogue
+    ksplit = splits == 1 ? K : cld(cld(K, bk(cfg)), splits) * bk(cfg)
+    if splits > 1
+        p.ST == 1 || throw(ArgumentError("split K runs single-buffered configs"))
+        size(partials) == (M, N, splits) && eltype(partials) === Float32 ||
+            throw(ArgumentError("split K needs Float32 partials of size $((M, N, splits))"))
+        C = partials; c = (partials, 1, 1, M)      # dense planes, element (i, j, s) at 1 + i + j*M + s*M*N
+        α, β, bias, epi = 1f0, 0f0, nothing, identity
+    end
     # gemmstrides' offsets are 1-based: element (i, j), from 0, at base[o + i*rs + j*cs]
     # `static`: the shape and strides as `Val`s, one kernel per shape (see the kernel)
     shape = (M, N, K, c[2], c[3], c[4], a[2], a[3], a[4], b[2], b[3], b[4])
     args = (c[1], a[1], b[1], bias, epi, Val(la), Val(lb), Val(va), Val(vb),
-            (static ? map(x -> Val(I(x)), shape) : map(I, shape))..., Float32(α), Float32(β))
-    return ArrayLaunch(GemmKernel{cfg}(), args, nblk * wgsize(cfg), wgsize(cfg))
+            (static ? map(x -> Val(I(x)), shape) : map(I, shape))...,
+            I(ksplit), I(splits == 1 ? 0 : M * N), Float32(α), Float32(β))
+    return ArrayLaunch(GemmKernel{cfg}(), args, splits * nblk * wgsize(cfg), wgsize(cfg))
+end
+
+"""`C = epi.(α * Σ_s P[:, :, s] + β * C .+ bias)`: the end of a split-K product."""
+function splitk_reduce!(C, P, bias, epi, M::Int32, N::Int32, S::Int32, co, cr, cc, α::Float32, β::Float32)
+    idx = (KI.get_global_id().x - 1) % Int32
+    if idx < M * N
+        j, i = divrem(idx, M)
+        v = 0f0
+        s = Int32(0)
+        while s < S
+            @inbounds v += P[idx + s * M * N + Int32(1)]
+            s += Int32(1)
+        end
+        ci = co + i * cr + j * cc
+        @inbounds C[ci] = outval(C, ci, v, α, β, bias, i, epi)
+    end
+    return nothing
+end
+
+"""The launch summing a split-K product's `partials` into `C`."""
+function reduce_launch(C, partials; α = 1f0, β = 0f0, bias = nothing, epi = identity)
+    M, N, S = size(partials)
+    c = gemmstrides(C)
+    args = (c[1], partials, bias, epi, Int32(M), Int32(N), Int32(S), Int32(c[2]), Int32(c[3]), Int32(c[4]), Float32(α), Float32(β))
+    return ArrayLaunch(splitk_reduce!, args, M * N, 256)
 end

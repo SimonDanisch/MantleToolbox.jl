@@ -22,6 +22,7 @@ include("staging.jl")
 include("fragments.jl")
 include("kernel.jl")
 include("host.jl")
+include("gemv.jl")
 include("select.jl")
 
 export gemm!

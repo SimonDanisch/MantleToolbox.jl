@@ -52,20 +52,54 @@ function choose(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; ranking = nothing) where 
     return pick
 end
 
+"""
+    splitsfor(cfg, caps, M, N, K) -> Int
+
+How many ranges to split K into: enough for four workgroups per core, at most 8, each
+range at least 4 K blocks; 1 when the tiles already fill the device. Single-buffered
+configs only. One workgroup per core was too few: 4096x64x4096 in fp16 on a 7900 XTX ran
+28.6 TFLOPS at 2 splits and 35.6 at 4.
+"""
+function splitsfor(cfg, caps, M, N, K)
+    params(cfg).ST == 1 || return 1
+    t = tiles(cfg, M, N); target = 4 * max(caps.cores, 1)
+    t >= target && return 1
+    blocks = cld(K, bk(cfg))
+    return clamp(min(cld(target, t), blocks ÷ 4), 1, 8)
+end
+
+"""The fp32 partial planes of a split product, one buffer per device and size, reused:
+GPU memory is not allocated per call."""
+const PARTIALS = Dict{Any,Any}()
+partials(dev, M, N, S) = get!(() -> KI.allocate(dev, Float32, (M, N, S)), PARTIALS, (objectid(dev), M, N, S))
+
 const CHOSEN = Dict{Any,Any}()
 
 """
     gemm!(C, A, B; α = 1, β = 0, bias = nothing, epi = identity, ranking = nothing) -> C
 
-`C = epi.(α * A * B + β * C .+ bias)` on `C`'s device, the config from [`choose`](@ref).
+`C = epi.(α * A * B + β * C .+ bias)` on `C`'s device, the config from [`choose`](@ref),
+K split ([`splitsfor`](@ref)) when the output has too few tiles to fill the device.
 """
 function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, ranking = nothing)
     dev = Mantle.KernelAbstractions.get_backend(gemmstrides(C)[1])
     M, K = size(A); N = size(B, 2)
+    if N == 1 && gemvok(A)
+        S = get!(() -> gemvsplits(Mantle.caps(dev), M, K, eltype(A)), CHOSEN, (:gemv, objectid(dev), M, K, eltype(A)))
+        runlaunches!(dev, gemv_launches(C, A, B, S, partials(dev, M, 1, S); α, β, bias, epi))
+        return C
+    end
     # selection is a host-side search over ~100 candidates: once per device, shape,
     # types and ranking (in Mantle this belongs in the device's state)
-    cfg = get!(CHOSEN, (objectid(dev), M, N, K, eltype(A), eltype(B), objectid(ranking))) do
-        choose(Mantle.caps(dev), M, N, K, eltype(A), eltype(B); ranking)
+    cfg, splits = get!(CHOSEN, (objectid(dev), M, N, K, eltype(A), eltype(B), objectid(ranking))) do
+        caps = Mantle.caps(dev)
+        c = choose(caps, M, N, K, eltype(A), eltype(B); ranking)
+        (c, splitsfor(c, caps, M, N, K))
+    end
+    if splits > 1
+        P = partials(dev, M, N, splits)
+        runlaunches!(dev, [launch(cfg, C, A, B; splits, partials = P), reduce_launch(C, P; α, β, bias, epi)])
+        return C
     end
     # an exact cooperative-matrix config stores fragments whole and does not read C
     if params(cfg).AT === Coop && isexact(cfg) && !iszero(β)
@@ -74,4 +108,17 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
     end
     runlaunches!(dev, [launch(cfg, C, A, B; α, β, bias, epi)])
     return C
+end
+
+"""
+    gemvsplits(caps, M, K, T) -> Int
+
+K ranges for a matrix-vector product: about one workgroup per core over the row blocks,
+each range at least 64 columns, a power of two. At 4096 x 4096 fp16 on a 7900 XTX 32,
+64 and 128 splits ran 0.83, 0.98 and 0.83 TFLOPS.
+"""
+function gemvsplits(caps, M, K, ::Type{T}) where {T}
+    nrb = cld(cld(M, gemv_rows(T)), 256)
+    S = nextpow(2, cld(max(caps.cores, 1), nrb))
+    return clamp(S, 1, max(1, K ÷ 64))
 end

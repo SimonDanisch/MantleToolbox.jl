@@ -38,7 +38,7 @@ function gemm_body(cfg, LA, LB, VA, VB, TA, TB)
     @assert p.ST == 1 || p.EXACT "a double-buffered config must tile exactly"
     kloop = if p.ST == 1 && p.EXACT
         quote
-            k0 = $I(0)
+            k0 = kstart
             while k0 < K
                 kf = k0; $fetchA; $fetchB
                 $(stage(0))
@@ -64,7 +64,7 @@ function gemm_body(cfg, LA, LB, VA, VB, TA, TB)
             KI.barrier()
         end
         quote
-            k0 = $I(0)
+            k0 = kstart
             if interior
                 while k0 + $I($BK) <= K
                     kf = k0; off = $I(0)
@@ -130,9 +130,14 @@ function gemm_body(cfg, LA, LB, VA, VB, TA, TB)
         sB = KI.localmemory($st, Val(($(p.ST * LB_),)))
         $(scratch_bytes(cfg) > 0 ? :(sC = KI.localmemory(Float32, Val(($(scratch_bytes(cfg) ÷ 4),)))) : nothing)
         tid = (KI.get_local_id().x - 1) % $I
-        blk = (KI.get_group_id().x - 1) % $I
         # tile order: groups of G column blocks share a row block's A tile in cache
         nbm = (M + $I($(BM - 1))) ÷ $I($BM); nbn = (N + $I($(BN - 1))) ÷ $I($BN)
+        # split K: the grid is the tiles times the splits; split `sp` multiplies K range
+        # [kstart, kstart + ksplit) into its own plane of C, `ps` elements apart
+        sp, blk = divrem((KI.get_group_id().x - 1) % $I, nbm * nbn)
+        kstart = sp * ksplit
+        K = min(K, kstart + ksplit)
+        co = co + sp * ps
         grp, r = divrem(blk, $I($(p.G)) * nbm)
         first = grp * $I($(p.G))
         gw = min($I($(p.G)), nbn - first)
@@ -162,7 +167,7 @@ end
 # shape: those are bound as constants at the top of the body, so the compiler folds every
 # address computation they enter.
 @generated function (::GemmKernel{CFG})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB},
-        M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, α, β) where {CFG,LA,LB,VA,VB}
+        M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps, α, β) where {CFG,LA,LB,VA,VB}
     I = params(CFG).I
     names = (:M, :N, :K, :co, :cr, :cc, :ao, :ar, :ac, :bo, :br, :bc)
     types = (M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc)
