@@ -154,6 +154,21 @@ function blastests(d)
             @test gemmerr(d,c,m,k,n;Ta=Float16,Tc=Float16,splits=4) < 2e-3
         end
     end
+    @testset "explicit staging policy" begin
+        c = cfg(Coop,3,4,4,2,4,(0,1),true,MantleBLAS.Pipeline{1,true,true})
+        if MantleBLAS.fitsdevice(c,caps,Float16)
+            for k in (0,64,128,192)
+                @test gemmerr(d,c,192,k,128;Ta=Float16,Tc=Float16,bias=true,tA=true,tB=true) < 2e-3
+            end
+            @test gemmerr(d,c,192,64,128;Ta=Float16,Tc=Float16,splits=4) < 2e-3
+        end
+        c = cfg(Coop,2,2,2,2,2,(1,1),true,MantleBLAS.Pipeline{1,true,true})
+        g = MantleBLAS.guardedconfig(c)
+        if MantleBLAS.fitsdevice(g,caps,Float16)
+            @test gemmerr(d,g,65,37,71;Ta=Float16,Tc=Float16,β=0.5f0,bias=true) < 2e-3
+            @test gemmerr(d,c,64,64,64;Ta=Float16,Tc=Float16,tA=true) < 2e-3
+        end
+    end
     @testset "FMA atom" begin
         for c in FMA_CFGS
             fits(d, c, Float32) || continue

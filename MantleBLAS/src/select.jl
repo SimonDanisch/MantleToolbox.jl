@@ -94,6 +94,10 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing) wher
             group = K >= 1024 && M * N >= 4096^2 ? 1 : 8
             Config{Cooperative{64,64,16},1,1,2,2,2,(1,1),true,group,Int32,1}
         end
+    elseif supported(Coop, caps, Ta, Tb) && caps.subgroup >= 64 && M % 128 != 0
+        # A 192-row tile fills these products without a partial 128-row tile.
+        # Its wider K block overlaps the next operand fetch with matrix work.
+        Config{Coop,3,4,4,2,4,(0,1),true,8,Int32,Pipeline{1,true,true}}
     elseif Ta === Tb === Float32 && caps.cores > 0 && caps.subgroup >= 32 && min(M,N) >= 64
         if caps.subgroup >= 64
             if M % 128 != 0
@@ -138,7 +142,7 @@ function choose(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc = nothing, ranking = n
                 # Double buffering has no guarded variant yet.
                 p = params(c)
                 p.ST == 1 || continue
-                c = Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,p.PAD,false,p.G,p.I,p.ST}
+                c = guardedconfig(c)
             end
             fitsdevice(c, caps, Ta) && legal(c, Tb) && supported(atomof(c), caps, Ta, Tb) && return c
         end
@@ -189,7 +193,7 @@ const CHOSEN = Dict{Any,Any}()
 
 function guardedconfig(cfg)
     p = params(cfg)
-    Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,p.PAD,false,p.G,p.I,1}
+    Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,p.PAD,false,p.G,p.I,guarded_pipeline(p.PIPE)}
 end
 
 function executionconfig(cfg, caps, M, N, K, Ta, Tb, guarded_output)

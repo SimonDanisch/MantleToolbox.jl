@@ -135,6 +135,7 @@ with element loads and with 16-byte ones: what `staging` asserts, asked up front
 function legal(cfg, Tg; wide=true)
     p = params(cfg)
     (p.ST == 1 || (p.ST == 2 && p.EXACT)) || return false
+    packed_staging(cfg) && !(p.AT <: Cooperative) && return false
     if p.AT <: Cooperative
         # VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986 applies to shared
         # memory too. An eight-byte stride happened to work on RADV but read

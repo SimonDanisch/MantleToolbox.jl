@@ -67,7 +67,15 @@ function tuningcandidates(caps, Ta, Tb)
     base = candidates(caps, Ta, Tb)
     buffered = [Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,p.PAD,true,p.G,p.I,2}
                 for c in base if isexact(c) for p in (params(c),)]
+    # Keep padding in bytes constant while testing vector width and scheduling.
+    packed = [Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,pad,true,p.G,p.I,policy}
+              for c in base if isexact(c) && atomof(c) <: Cooperative
+              for p in (params(c),)
+              for pad in ((p.PAD[1] * sizeof(smemtype(c)) ÷ 16,
+                           p.PAD[2] * sizeof(smemtype(c)) ÷ 16),)
+              for policy in (Pipeline{1,true,false}, Pipeline{1,true,true}, Pipeline{2,true,false})]
     append!(base, filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), buffered))
+    append!(base, filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), packed))
     return base
 end
 
