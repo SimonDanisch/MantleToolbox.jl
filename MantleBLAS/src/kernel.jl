@@ -7,6 +7,8 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
     STM, STN, KA = p.STM, p.STN, p.KA
     BM, BN, BK = bm(cfg), bn(cfg), bk(cfg)
     LA_, LB_ = smem_len(cfg, :A), smem_len(cfg, :B)
+    # Shared output can span both operands' former storage after the main loop.
+    BBASE = SO ? p.ST * LA_ : 0
     st = smemtype(AT)
     nexp(n, v, ex) = :(Base.Cartesian.@nexprs $n $v -> $ex)
     lanesetup = AT <: RegisterTile ? :((lr, lc) = splitidx(lane, Val(8))) : :()
@@ -28,12 +30,12 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
         end
     end
     multiply(buf) = quote
-        oA = $I($(buf * LA_)); oB = $I($(buf * LB_))
+        oA = $I($(buf * LA_)); oB = $I($(BBASE + buf * LB_))
         $multiplybody
     end
     stage(buf) = quote
         off = $I($(buf * LA_)); $storeA
-        off = $I($(buf * LB_)); $storeB
+        off = $I($(BBASE + buf * LB_)); $storeB
     end
     @assert p.ST == 1 || p.EXACT "a double-buffered config must tile exactly"
     kloop = if p.ST == 1 && p.EXACT
@@ -126,8 +128,8 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
         end
     end
     quote
-        sA = KI.localmemory($st, Val(($(p.ST * LA_),)))
-        sB = KI.localmemory($st, Val(($(p.ST * LB_),)))
+        sA = KI.localmemory($st, Val(($(p.ST * (LA_ + (SO ? LB_ : 0))),)))
+        $(SO ? :(sB = sA) : :(sB = KI.localmemory($st, Val(($(p.ST * LB_),)))))
         $(scratch_bytes(cfg) > 0 ? :(sC = KI.localmemory(Float32, Val(($(scratch_bytes(cfg) ÷ 4),)))) : nothing)
         tid = (KI.get_local_id().x - 1) % $I
         # tile order: groups of G column blocks share a row block's A tile in cache

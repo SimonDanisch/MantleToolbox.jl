@@ -138,7 +138,7 @@ inexact cooperative-matrix config, nothing otherwise."""
 scratch_bytes(cfg) = (p = params(cfg); p.AT <: Cooperative && !p.EXACT ? p.WM * p.WN * atom_m(p.AT) * atom_n(p.AT) * 4 : 0)
 
 # Large matrix fragments cost many registers to address their scattered global
-# stores. Once the main loop finishes, reuse A's shared tile for a dense fragment
+# stores. Once the main loop finishes, reuse the input tiles for dense fragments
 # and let the whole workgroup copy contiguous vectors. No extra shared memory.
 function shared_output(cfg, ::Type{T}, wide, K) where {T}
     p = params(cfg); AT = p.AT
@@ -147,7 +147,7 @@ function shared_output(cfg, ::Type{T}, wide, K) where {T}
     T === Float16 && wide && p.EXACT && p.STM == p.STN == 1 &&
         M * N >= 2048 && (M * N >= 4096 || K <= 1024) &&
         M % 8 == 0 && M * N % (8 * wgsize(cfg)) == 0 &&
-        smem_len(cfg, :A) >= M * N ÷ 4
+        p.ST * (smem_len(cfg, :A) + smem_len(cfg, :B)) >= M * N ÷ 4
 end
 
 @inline store16!(p::Ptr, v::U4) = Core.Intrinsics.pointerset(reinterpret(Ptr{U4}, p), v, 1, 16)
@@ -169,23 +169,26 @@ function shared_store_expr(cfg)
     p = params(cfg); I = p.I
     M, N = atom_m(p.AT), atom_n(p.AT)
     nt, ns = wgsize(cfg), p.WM * p.WN
+    capacity = p.ST * (smem_len(cfg, :A) + smem_len(cfg, :B))
+    batch = maximum(b for b in 1:ns if ns % b == 0 && b * (M * N ÷ 4) <= capacity)
     quote
-        for sw in $I(0):$I($(ns - 1))
+        for sw in $I(0):$I($(ns ÷ batch - 1))
             KI.barrier()
-            if s == sw
+            if s ÷ $I($batch) == sw
                 acc = scale(c_i_j, α)
                 bias === nothing || (acc = Mantle.coopmat_add(acc,
                     convert(AcceleratedMatrix{Float32,$M,$N,Accumulator},
                         AcceleratedMatrix{eltype(bias),$M,$N,Accumulator}(bp, Int(tm + am) + 1, 0))))
-                copyto!(sA, $I(1), $I($(M ÷ 4)),
+                copyto!(sA, $I(1) + (s % $I($batch)) * $I($(M * N ÷ 4)), $I($(M ÷ 4)),
                     convert(AcceleratedMatrix{Float16,$M,$N,Accumulator}, acc))
             end
             KI.barrier()
-            for q in $I(0):$I($(M * N ÷ (nt * 8) - 1))
+            for q in $I(0):$I($(batch * M * N ÷ (nt * 8) - 1))
                 x = tid * $I(8) + q * $I($(nt * 8))
-                ri, cj = x % $I($M), x ÷ $I($M)
-                gi = tm + (sw % $I($(p.WM))) * $I($M) + ri
-                gj = tn + (sw ÷ $I($(p.WM))) * $I($N) + cj
+                ri, cj = x % $I($M), (x % $I($(M * N))) ÷ $I($M)
+                sg = sw * $I($batch) + x ÷ $I($(M * N))
+                gi = tm + (sg % $I($(p.WM))) * $I($M) + ri
+                gj = tn + (sg ÷ $I($(p.WM))) * $I($N) + cj
                 ci = co + gi + gj * cc
                 v = x ÷ $I(4)
                 @inbounds store_half8!(C, ci, sA[v + $I(1)], sA[v + $I(2)], epi)

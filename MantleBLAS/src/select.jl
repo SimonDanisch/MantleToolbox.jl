@@ -22,7 +22,7 @@ function candidates(::Type{AT}) where {AT<:Cooperative}
         return [Config{AT,SM÷atom_m(AT),SN÷atom_n(AT),WM,WN,BK÷atom_k(AT),PAD,E,8,Int32,1}
                 for (SM,SN) in ((32,32),(32,64),(64,32),(64,64))
                 if SM % atom_m(AT) == SN % atom_n(AT) == 0
-                for (WM,WN) in ((2,2),(1,2),(2,1),(1,4),(4,1)) for BK in (32,64)
+                for (WM,WN) in ((2,2),(1,2),(2,1),(1,4),(4,1)) for BK in (16,32,64)
                 if BK % atom_k(AT) == 0
                 for PAD in ((2,2),(2,6)) for E in (true,false)]
     end
@@ -75,18 +75,24 @@ tiles(cfg, M, N) = cld(M, bm(cfg)) * cld(N, bn(cfg))
 """Measured starting points, expressed by matrix capability, subgroup width and
 problem geometry. Unsupported, ragged and small problems retain the general
 selector below; an explicit tuning ranking always takes precedence."""
-function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}) where {Ta,Tb}
+function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing) where {Ta,Tb}
     c = if supported(Cooperative{64,64,16}, caps, Ta, Tb)
         if N <= 64
             Config{Cooperative{64,32,16},1,1,2,2,4,(2,2),true,8,Int32,1}
         elseif M % 128 != 0
             # A 64-row tile avoids a partially occupied final 128-row tile.
-            ka = K <= 1024 ? 4 : 2
-            Config{Cooperative{64,32,16},1,1,1,4,ka,(2,2),true,8,Int32,1}
+            if Tc === Float16
+                Config{Cooperative{64,64,16},1,1,1,2,1,(2,2),true,1,Int32,1}
+            else
+                ka = K <= 1024 ? 4 : 2
+                Config{Cooperative{64,32,16},1,1,1,4,ka,(2,2),true,8,Int32,1}
+            end
         elseif M * N <= 1024^2
             Config{Cooperative{32,64,16},1,1,4,1,2,(2,2),true,8,Int32,1}
         else
-            Config{Cooperative{64,64,16},1,1,2,2,2,(2,2),true,8,Int32,1}
+            # Large products benefit from reusing B across consecutive row tiles.
+            group = K >= 1024 && M * N >= 4096^2 ? 1 : 8
+            Config{Cooperative{64,64,16},1,1,2,2,2,(2,2),true,group,Int32,1}
         end
     elseif Ta === Tb === Float32 && caps.cores > 0 && caps.subgroup >= 32 && min(M,N) >= 64
         if caps.subgroup >= 64
@@ -116,15 +122,16 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}) where {Ta,Tb}
 end
 
 """
-    choose(caps, M, N, K, Ta, Tb; ranking = nothing) -> Config
+    choose(caps, M, N, K, Ta, Tb; Tc = nothing, ranking = nothing) -> Config
 
 The config for an `M x N x K` product: the first legal configuration in `ranking`,
 when supplied, then a measured capability/shape choice when one applies.
 Otherwise choose exact tilings when available, and the largest tile
 that still gives every core a workgroup, preferring K blocks up to 32 elements.
 With no reported core count, use a conservative 64 x 64 tile before measured tuning.
+`Tc` enables output-type-specific choices; omit it when the output type is unknown.
 """
-function choose(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; ranking = nothing) where {Ta,Tb}
+function choose(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc = nothing, ranking = nothing) where {Ta,Tb}
     if ranking !== nothing
         for c in ranking
             if isexact(c) && !(M % bm(c) == N % bn(c) == K % bk(c) == 0)
@@ -136,7 +143,7 @@ function choose(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; ranking = nothing) where 
             fitsdevice(c, caps, Ta) && legal(c, Tb) && supported(atomof(c), caps, Ta, Tb) && return c
         end
     end
-    preferred = preferredconfig(caps, M, N, K, Ta, Tb)
+    preferred = preferredconfig(caps, M, N, K, Ta, Tb; Tc)
     preferred === nothing || return preferred
     AT = atomfor(caps, Ta, Tb)
     fit = filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), candidates(AT))
@@ -215,9 +222,9 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
     # selection is a host-side search over ~100 candidates: once per device, shape,
     # types and ranking (in Mantle this belongs in the device's state)
     guarded_output = !iszero(β) || gemmstrides(C)[3] != 1
-    cfg, splits = get!(CHOSEN, (objectid(dev), M, N, K, eltype(A), eltype(B), objectid(ranking), guarded_output)) do
+    cfg, splits = get!(CHOSEN, (objectid(dev), M, N, K, eltype(A), eltype(B), eltype(C), objectid(ranking), guarded_output)) do
         caps = Mantle.caps(dev)
-        c = choose(caps, M, N, K, eltype(A), eltype(B); ranking)
+        c = choose(caps, M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking)
         executionconfig(c, caps, M, N, K, eltype(A), eltype(B), guarded_output)
     end
     if splits > 1

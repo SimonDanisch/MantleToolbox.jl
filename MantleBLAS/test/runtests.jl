@@ -104,6 +104,11 @@ function blastests(d)
         end
     end
     @testset "staged matrix output" begin
+        # A non-power-of-two fragment and subgroup count exercise batched copies.
+        odd = cfg(MantleBLAS.Cooperative{48,64,16},1,1,3,1,3,(2,2),true,1)
+        if MantleBLAS.fitsdevice(odd,caps,Float16)
+            @test gemmerr(d,odd,bm(odd),3bk(odd),bn(odd); Ta=Float16,Tc=Float16,bias=true,epi=abs) < 2e-3
+        end
         for AT in (MantleBLAS.Cooperative{64,64,16}, MantleBLAS.Cooperative{64,32,16})
             MantleBLAS.supported(AT, caps, Float16, Float16) || continue
             for stages in (1,2)
@@ -123,6 +128,10 @@ function blastests(d)
             gemm!(C,A,B;ranking=(c,));KI.synchronize(d)
             @test Array(C) ≈ Float16.(Float32.(Ah)*Float32.(Bh)) rtol=2e-3
             @test all(==(-7),Array(backing)[[1;m*n+2:m*n+8]])
+        end
+        narrow = cfg(MantleBLAS.Cooperative{64,64,16},1,1,1,2,1,(2,2),true,1)
+        if MantleBLAS.fitsdevice(narrow,caps,Float16)
+            @test gemmerr(d,narrow,3bm(narrow),3bk(narrow),2bn(narrow); Ta=Float16,Tc=Float16,α=-0.5f0,bias=true) < 2e-3
         end
     end
     @testset "FMA atom" begin
