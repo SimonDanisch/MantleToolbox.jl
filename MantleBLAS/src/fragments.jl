@@ -136,3 +136,60 @@ end
 """Fp32 scratch the epilogue needs, in bytes: one accumulator tile per subgroup for an
 inexact cooperative-matrix config, nothing otherwise."""
 scratch_bytes(cfg) = (p = params(cfg); p.AT <: Cooperative && !p.EXACT ? p.WM * p.WN * atom_m(p.AT) * atom_n(p.AT) * 4 : 0)
+
+# Large matrix fragments cost many registers to address their scattered global
+# stores. Once the main loop finishes, reuse A's shared tile for a dense fragment
+# and let the whole workgroup copy contiguous vectors. No extra shared memory.
+function shared_output(cfg, ::Type{T}, wide, K) where {T}
+    p = params(cfg); AT = p.AT
+    AT <: Cooperative || return false
+    M, N = atom_m(AT), atom_n(AT)
+    T === Float16 && wide && p.EXACT && p.STM == p.STN == 1 &&
+        M * N >= 2048 && (M * N >= 4096 || K <= 1024) &&
+        M % 8 == 0 && M * N % (8 * wgsize(cfg)) == 0 &&
+        smem_len(cfg, :A) >= M * N ÷ 4
+end
+
+@inline store16!(p::Ptr, v::U4) = Core.Intrinsics.pointerset(reinterpret(Ptr{U4}, p), v, 1, 16)
+@inline store16!(p, v::U4) = unsafe_store!(Lava.reinterpret_pointer(U4, p), v)
+@inline epivec(epi, v::V4h) = ntuple(i -> VecElement(Float16(epi(v[i].value))), Val(4))
+@inline function store_half8!(C, ci, a::V4h, b::V4h, epi)
+    a, b = epivec(epi, a), epivec(epi, b)
+    v = Base.llvmcall("""
+        %a = bitcast <4 x half> %0 to <2 x i32>
+        %b = bitcast <4 x half> %1 to <2 x i32>
+        %v = shufflevector <2 x i32> %a, <2 x i32> %b, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+        ret <4 x i32> %v
+        """, U4, Tuple{V4h,V4h}, a, b)
+    store16!(pointer(C, ci), v)
+    return nothing
+end
+
+function shared_store_expr(cfg)
+    p = params(cfg); I = p.I
+    M, N = atom_m(p.AT), atom_n(p.AT)
+    nt, ns = wgsize(cfg), p.WM * p.WN
+    quote
+        for sw in $I(0):$I($(ns - 1))
+            KI.barrier()
+            if s == sw
+                acc = scale(c_i_j, α)
+                bias === nothing || (acc = Mantle.coopmat_add(acc,
+                    convert(AcceleratedMatrix{Float32,$M,$N,Accumulator},
+                        AcceleratedMatrix{eltype(bias),$M,$N,Accumulator}(bp, Int(tm + am) + 1, 0))))
+                copyto!(sA, $I(1), $I($(M ÷ 4)),
+                    convert(AcceleratedMatrix{Float16,$M,$N,Accumulator}, acc))
+            end
+            KI.barrier()
+            for q in $I(0):$I($(M * N ÷ (nt * 8) - 1))
+                x = tid * $I(8) + q * $I($(nt * 8))
+                ri, cj = x % $I($M), x ÷ $I($M)
+                gi = tm + (sw % $I($(p.WM))) * $I($M) + ri
+                gj = tn + (sw ÷ $I($(p.WM))) * $I($N) + cj
+                ci = co + gi + gj * cc
+                v = x ÷ $I(4)
+                @inbounds store_half8!(C, ci, sA[v + $I(1)], sA[v + $I(2)], epi)
+            end
+        end
+    end
+end

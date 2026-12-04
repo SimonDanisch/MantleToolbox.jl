@@ -85,8 +85,6 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}) where {Ta,Tb}
             Config{Cooperative{64,32,16},1,1,1,4,ka,(2,2),true,8,Int32,1}
         elseif M * N <= 1024^2
             Config{Cooperative{32,64,16},1,1,4,1,2,(2,2),true,8,Int32,1}
-        elseif K < 512
-            Config{Cooperative{64,64,16},1,1,2,1,2,(2,2),true,8,Int32,1}
         else
             Config{Cooperative{64,64,16},1,1,2,2,2,(2,2),true,8,Int32,1}
         end

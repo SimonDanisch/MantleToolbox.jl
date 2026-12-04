@@ -2,7 +2,7 @@
 
 struct GemmKernel{CFG} <: Function end
 
-function gemm_body(cfg, LA, LB, VA, VB, TA, TB, SPLIT)
+function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
     p = params(cfg); AT = p.AT; I = p.I
     STM, STN, KA = p.STM, p.STN, p.KA
     BM, BN, BK = bm(cfg), bn(cfg), bk(cfg)
@@ -161,7 +161,7 @@ function gemm_body(cfg, LA, LB, VA, VB, TA, TB, SPLIT)
             $kloop
         end
         Base.Cartesian.@nexprs $STN j -> Base.Cartesian.@nexprs $STM i -> begin
-            $(store_expr(AT, cfg))
+            $(SO ? shared_store_expr(cfg) : store_expr(AT, cfg))
         end
         return nothing
     end
@@ -170,17 +170,18 @@ end
 # Operand layouts are part of the kernel's type: LA = :r if A's m is contiguous (column
 # major), :k if its k is; LB = :k if B's k is contiguous (column major), :r if its n is.
 # VA/VB: whether that operand is staged with 16-byte loads.
+# SO: reuse shared staging for the output, selected by fragment size, K and alignment.
 # Shape and stride arguments arrive as values, or as `Val`s for a kernel compiled for one
 # shape: those are bound as constants at the top of the body, so the compiler folds every
 # address computation they enter.
-@generated function (::GemmKernel{CFG})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB}, ::Val{SPLIT},
-        M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps, α, β) where {CFG,LA,LB,VA,VB,SPLIT}
+@generated function (::GemmKernel{CFG})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB}, ::Val{SO}, ::Val{SPLIT},
+        M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps, α, β) where {CFG,LA,LB,VA,VB,SO,SPLIT}
     I = params(CFG).I
     names = (:M, :N, :K, :co, :cr, :cc, :ao, :ar, :ac, :bo, :br, :bc, :ksplit, :ps)
     types = (M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps)
     statics = [:($n = $(I(t.parameters[1]))) for (n, t) in zip(names, types) if t <: Val]
     quote
         $(statics...)
-        $(gemm_body(CFG, LA, LB, VA, VB, eltype(A), eltype(B), SPLIT))
+        $(gemm_body(CFG, LA, LB, VA, VB, SO, eltype(A), eltype(B), SPLIT))
     end
 end

@@ -4,7 +4,7 @@ using MantleBLAS: Config, FMA, Coop, launch, choose, bm, bn, bk, smem_bytes, wgs
 
 """`C = α A B + β C + bias` on `d` with `cfg` (or the selector's choice), its error relative
 to a Float64 reference."""
-function gemmerr(d, cfg, M, K, N; tA = false, tB = false, α = 1f0, β = 0f0, Ta = Float32, Tc = Float32, bias = false, static = false, splits = 1)
+function gemmerr(d, cfg, M, K, N; tA = false, tB = false, α = 1f0, β = 0f0, Ta = Float32, Tc = Float32, bias = false, static = false, splits = 1, epi = identity)
     Ah = rand(Ta, tA ? (K, M) : (M, K)) .- Ta(0.5); Bh = rand(Ta, tB ? (N, K) : (K, N)) .- Ta(0.5)
     Ch = rand(Tc, M, N) .- Tc(0.5); bh = rand(Float32, M)
     Ad = KI.allocate(d, Ta, size(Ah)); copyto!(Ad, Ah); Bd = KI.allocate(d, Ta, size(Bh)); copyto!(Bd, Bh)
@@ -12,16 +12,17 @@ function gemmerr(d, cfg, M, K, N; tA = false, tB = false, α = 1f0, β = 0f0, Ta
     bd = bias ? (x = KI.allocate(d, Float32, (M,)); copyto!(x, bh); x) : nothing
     A = tA ? transpose(Ad) : Ad; B = tB ? transpose(Bd) : Bd
     if cfg === nothing
-        gemm!(Cd, A, B; α, β, bias = bd)
+        gemm!(Cd, A, B; α, β, bias = bd, epi)
     elseif splits == 1
-        Mantle.runlaunches!(d, [launch(cfg, Cd, A, B; α, β, bias = bd, static)])
+        Mantle.runlaunches!(d, [launch(cfg, Cd, A, B; α, β, bias = bd, static, epi)])
     else
         P = KI.allocate(d, Float32, (M, N, splits))
         Mantle.runlaunches!(d, [launch(cfg, Cd, A, B; static, splits, partials = P),
-            MantleBLAS.reduce_launch(Cd, P; α, β, bias = bd)])
+            MantleBLAS.reduce_launch(Cd, P; α, β, bias = bd, epi)])
     end
     KI.synchronize(d)
     ref = α .* (Float64.(tA ? Ah' : Ah) * Float64.(tB ? Bh' : Bh)) .+ β .* Float64.(Ch) .+ (bias ? Float64.(bh) : 0.0)
+    epi === identity || (ref = epi.(Tc.(ref)))
     maximum(abs.(Float64.(Array(Cd)) .- ref)) / maximum(abs.(ref))
 end
 
@@ -100,6 +101,28 @@ function blastests(d)
             if fits(d,guarded,Float16)
                 @test gemmerr(d,guarded,m-1,k+3,n+1; Ta=Float16,α=0.5f0,β=-0.3f0,bias=true) < 1e-5
             end
+        end
+    end
+    @testset "staged matrix output" begin
+        for AT in (MantleBLAS.Cooperative{64,64,16}, MantleBLAS.Cooperative{64,32,16})
+            MantleBLAS.supported(AT, caps, Float16, Float16) || continue
+            for stages in (1,2)
+                c = cfg(AT,1,1,2,2,2,(2,2),true,stages)
+                fits(d,c,Float16) || continue
+                m,n,k = bm(c),bn(c),3bk(c)
+                @test gemmerr(d,c,m,k,n; Ta=Float16,Tc=Float16,α=-0.5f0,bias=true,epi=abs) < 2e-3
+                @test gemmerr(d,c,m,0,n; Ta=Float16,Tc=Float16,bias=true,epi=abs) < 2e-3
+                @test gemmerr(d,c,m,k,n; Ta=Float16,Tc=Float16,tA=true,tB=true,static=true) < 2e-3
+            end
+            c = cfg(AT,1,1,2,2,2,(2,2),true,1)
+            m,n,k = bm(c),bn(c),3bk(c)
+            Ah,Bh = rand(Float16,m,k),rand(Float16,k,n)
+            A,B = Mantle.devicearray(d,Ah),Mantle.devicearray(d,Bh)
+            backing = Mantle.devicearray(d,fill(Float16(-7),m*n+8))
+            C = reshape(view(backing,2:m*n+1),m,n)
+            gemm!(C,A,B;ranking=(c,));KI.synchronize(d)
+            @test Array(C) ≈ Float16.(Float32.(Ah)*Float32.(Bh)) rtol=2e-3
+            @test all(==(-7),Array(backing)[[1;m*n+2:m*n+8]])
         end
     end
     @testset "FMA atom" begin

@@ -62,11 +62,12 @@ function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing
         C = partials; c = (partials, 1, 1, M)      # dense planes, element (i, j, s) at 1 + i + j*M + s*M*N
         α, β, bias, epi = 1f0, 0f0, nothing, identity
     end
+    so = shared_output(cfg, eltype(C), wideok(c, (c[3], c[4])), K)
     # gemmstrides' offsets are 1-based: element (i, j), from 0, at base[o + i*rs + j*cs]
     # `static`: the shape and strides as `Val`s, one kernel per shape (see the kernel)
     shape = (M, N, K, c[2], c[3], c[4], a[2], a[3], a[4], b[2], b[3], b[4],
              ksplit, splits == 1 ? 0 : M * N)
-    args = (c[1], a[1], b[1], bias, epi, Val(la), Val(lb), Val(va), Val(vb), Val(splits > 1),
+    args = (c[1], a[1], b[1], bias, epi, Val(la), Val(lb), Val(va), Val(vb), Val(so), Val(splits > 1),
             (static ? map(x -> Val(I(x)), shape) : map(I, shape))...,
             Float32(α), Float32(β))
     return ArrayLaunch(GemmKernel{cfg}(), args, splits * nblk * wgsize(cfg), wgsize(cfg))
