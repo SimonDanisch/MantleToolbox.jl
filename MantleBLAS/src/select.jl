@@ -55,6 +55,7 @@ tiles(cfg, M, N) = cld(M, bm(cfg)) * cld(N, bn(cfg))
 The config for an `M x N x K` product: the first legal configuration in `ranking`,
 when supplied. Otherwise choose exact tilings when available, and the largest tile
 that still gives every core a workgroup, preferring K blocks up to 32 elements.
+With no reported core count, use a conservative 64 x 64 tile before measured tuning.
 """
 function choose(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; ranking = nothing) where {Ta,Tb}
     if ranking !== nothing
@@ -75,28 +76,30 @@ function choose(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; ranking = nothing) where 
     isempty(pool) && throw(ArgumentError("no $AT config fits this device"))
     cores = max(caps.cores, 1)
     filled = filter(c -> tiles(c, M, N) >= cores, pool)
-    pick = isempty(filled) ? argmax(c -> tiles(c, M, N) * 1.0 / (bm(c) * bn(c)), pool) :
-                             argmax(c -> (bm(c) * bn(c), min(bk(c), 32), -smem_bytes(c)), filled)
+    # Unknown core count is not evidence that a device benefits from the largest
+    # register tile. A 64x64 tile is over twice as fast as 128x128 on WebGPU here.
+    area(c) = caps.cores == 0 ? min(bm(c), 64) * min(bn(c), 64) : bm(c) * bn(c)
+    pick = isempty(filled) ? argmax(c -> (tiles(c, M, N) * 1.0 / (bm(c) * bn(c)), min(bk(c), 32), -smem_bytes(c)), pool) :
+                             argmax(c -> (area(c), min(bk(c), 32), -smem_bytes(c)), filled)
     return pick
 end
 
 """
     splitsfor(cfg, caps, M, N, K) -> Int
 
-How many ranges to split K into: enough for four workgroups per core, at most 8, each
-range at least 4 K blocks; 1 when the tiles already fill the device. Single-buffered
+How many ranges to split K into: enough for one to four workgroups per core, depending
+on tile area, at most 8, each range at least 4 K blocks. Single-buffered
 configs only. One workgroup per core was too few: 4096x64x4096 in fp16 on a 7900 XTX ran
 28.6 TFLOPS at 2 splits and 35.6 at 4.
 """
 function splitsfor(cfg, caps, M, N, K)
     params(cfg).ST == 1 || return 1
     t = tiles(cfg, M, N); cores = max(caps.cores, 1)
-    # Once every core has a tile, extra partial planes can cost more than the added
-    # parallelism. A 192x128 tile already carries eight subgroups of matrix work;
-    # forcing four workgroups/core added partial writes and a reduction to SAM's
-    # 576-row product, despite its sufficient output parallelism.
-    t >= cores && return 1
-    target = 4 * cores
+    # Large tiles carry enough work to avoid additional partial writes/reduction
+    # once every core is occupied. Small tiles need more groups to hide latency:
+    # 4096x64x4096 on the RTX drops from 22 to 16 TFLOPS without splitting.
+    target = clamp(cld(128 * 128, bm(cfg) * bn(cfg)), 1, 4) * cores
+    t >= target && return 1
     blocks = cld(K, bk(cfg))
     return clamp(min(cld(target, t), blocks ÷ 4), 1, 8)
 end

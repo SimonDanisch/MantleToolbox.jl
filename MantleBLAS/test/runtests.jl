@@ -107,6 +107,9 @@ function blastests(d)
         end
     end
     @testset "selection" begin
+        unknown = Mantle.DeviceCaps(false, 0, 64, 0, 65536, 1024, 0, 0)
+        conservative = choose(unknown, 2048, 2048, 2048, Float32, Float32)
+        @test (bm(conservative), bn(conservative), bk(conservative)) == (64, 64, 32)
         large = cfg(Coop, 3, 4, 4, 2, 4, (2,6), true, 1)
         tight = Mantle.DeviceCaps(true, 16, 32, 32, smem_bytes(large), 1024, 1, 32)
         guarded, _ = MantleBLAS.executionconfig(large, tight, 192, 128, 64, Float16, Float16, true)
@@ -133,6 +136,9 @@ function blastests(d)
     end
     @testset "split K" begin
         @test MantleBLAS.splitsfor(COOP_CFGS[1], caps, 4096, 4096, 4096) == 1
+        small = cfg(Coop, 2, 2, 2, 2, 2, (2,2), true, 1)
+        fewcores = Mantle.DeviceCaps(true, 16, 32, 32, 65536, 1024, 48, 32)
+        @test MantleBLAS.splitsfor(small, fewcores, 4096, 64, 4096) == 3
         # few output tiles, long K: the selector splits K into fp32 partial planes
         @test gemmerr(d, nothing, 1024, 4096, 64) < 1e-5
         @test gemmerr(d, nothing, 1000, 3000, 40; α = 0.5f0, β = -1f0, bias = true) < 1e-5
