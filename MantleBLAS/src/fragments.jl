@@ -46,12 +46,12 @@ end
 function load_a_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
     LD = smem_ld(cfg, :A); I = params(cfg).I
     :(a_i = AcceleratedMatrix{Float16,$M,$K,MatrixA}(
-        sA, oA + $I(1) + (am + $I((i - 1) * $M)) ÷ $I(4) + $I((kt - 1) * $(K * LD)), $I($LD)))
+        sA, oA + $I(1) + (am + $I((i - 1) * $M)) ÷ $I($(sharedwidth(cfg))) + $I((kt - 1) * $(K * LD)), $I($LD)))
 end
 function load_b_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
     LD = smem_ld(cfg, :B); I = params(cfg).I
     :(b_j = AcceleratedMatrix{Float16,$K,$N,MatrixB}(
-        sB, oB + $I(1) + $I((kt - 1) * $(K ÷ 4)) + (an + $I((j - 1) * $N)) * $I($LD), $I($LD)))
+        sB, oB + $I(1) + $I((kt - 1) * $(K ÷ sharedwidth(cfg))) + (an + $I((j - 1) * $N)) * $I($LD), $I($LD)))
 end
 @inline mma(::Type{<:Cooperative}, a, b, c) = muladd(a, b, c)
 
@@ -114,7 +114,11 @@ function store_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
     quote
         gi0 = tm + am + $I((i - 1) * $M)
         gj0 = tn + an + $I((j - 1) * $N)
-        if interior & iszero(β) & (cr == $I(1))
+        # Matrix stores require aligned pointers and strides even when scalar
+        # output stores would be legal (e.g. an offset view or an odd row count).
+        aligned = ((co - $I(1)) % $I(16 ÷ sizeof(eltype(C))) == $I(0)) &
+                  (cc % $I(16 ÷ sizeof(eltype(C))) == $I(0))
+        if interior & iszero(β) & (cr == $I(1)) & aligned
             $direct
         else
         copyto!(sC, Int(s * $I($(M * N))) + 1, $M, c_i_j)
@@ -147,7 +151,7 @@ function shared_output(cfg, ::Type{T}, wide, K) where {T}
     T === Float16 && wide && p.EXACT && p.STM == p.STN == 1 &&
         M * N >= 2048 && (M * N >= 4096 || K <= 1024) &&
         M % 8 == 0 && M * N % (8 * wgsize(cfg)) == 0 &&
-        p.ST * (smem_len(cfg, :A) + smem_len(cfg, :B)) >= M * N ÷ 4
+        p.ST * (smem_len(cfg, :A) + smem_len(cfg, :B)) >= M * N ÷ sharedwidth(cfg)
 end
 
 @inline store16!(p::Ptr, v::U4) = Core.Intrinsics.pointerset(reinterpret(Ptr{U4}, p), v, 1, 16)
@@ -170,7 +174,12 @@ function shared_store_expr(cfg)
     M, N = atom_m(p.AT), atom_n(p.AT)
     nt, ns = wgsize(cfg), p.WM * p.WN
     capacity = p.ST * (smem_len(cfg, :A) + smem_len(cfg, :B))
-    batch = maximum(b for b in 1:ns if ns % b == 0 && b * (M * N ÷ 4) <= capacity)
+    width = sharedwidth(cfg)
+    batch = maximum(b for b in 1:ns if ns % b == 0 && b * (M * N ÷ width) <= capacity)
+    store = width == 8 ? quote
+        @inbounds halves = vectors(Float16, sA[v + $I(1)])
+        store_half8!(C, ci, halves[1], halves[2], epi)
+    end : :(@inbounds store_half8!(C, ci, sA[v + $I(1)], sA[v + $I(2)], epi))
     quote
         for sw in $I(0):$I($(ns ÷ batch - 1))
             KI.barrier()
@@ -179,7 +188,7 @@ function shared_store_expr(cfg)
                 bias === nothing || (acc = Mantle.coopmat_add(acc,
                     convert(AcceleratedMatrix{Float32,$M,$N,Accumulator},
                         AcceleratedMatrix{eltype(bias),$M,$N,Accumulator}(bp, Int(tm + am) + 1, 0))))
-                copyto!(sA, $I(1) + (s % $I($batch)) * $I($(M * N ÷ 4)), $I($(M ÷ 4)),
+                copyto!(sA, $I(1) + (s % $I($batch)) * $I($(M * N ÷ width)), $I($(M ÷ width)),
                     convert(AcceleratedMatrix{Float16,$M,$N,Accumulator}, acc))
             end
             KI.barrier()
@@ -190,8 +199,8 @@ function shared_store_expr(cfg)
                 gi = tm + (sg % $I($(p.WM))) * $I($M) + ri
                 gj = tn + (sg ÷ $I($(p.WM))) * $I($N) + cj
                 ci = co + gi + gj * cc
-                v = x ÷ $I(4)
-                @inbounds store_half8!(C, ci, sA[v + $I(1)], sA[v + $I(2)], epi)
+                v = x ÷ $I($width)
+                $store
             end
         end
     end

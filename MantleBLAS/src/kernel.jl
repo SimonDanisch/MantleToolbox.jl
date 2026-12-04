@@ -9,7 +9,7 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
     LA_, LB_ = smem_len(cfg, :A), smem_len(cfg, :B)
     # Shared output can span both operands' former storage after the main loop.
     BBASE = SO ? p.ST * LA_ : 0
-    st = smemtype(AT)
+    st = smemtype(cfg)
     nexp(n, v, ex) = :(Base.Cartesian.@nexprs $n $v -> $ex)
     lanesetup = AT <: RegisterTile ? :((lr, lc) = splitidx(lane, Val(8))) : :()
     # Interior blocks (the workgroup's tile inside C, a whole K block) stage with 16-byte
@@ -38,7 +38,25 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
         off = $I($(BBASE + buf * LB_)); $storeB
     end
     @assert p.ST == 1 || p.EXACT "a double-buffered config must tile exactly"
-    kloop = if p.ST == 1 && p.EXACT
+    kloop = if prefetch_staging(cfg)
+        # Fetch the next block while the current shared tile is multiplied.
+        # The final multiply does not need another shared-memory overwrite.
+        quote
+            k0 = kstart
+            kf = k0; $fetchA; $fetchB
+            while k0 + $I($BK) < K
+                $(stage(0))
+                KI.barrier()
+                kf = k0 + $I($BK); $fetchA; $fetchB
+                $(multiply(0))
+                KI.barrier()
+                k0 += $I($BK)
+            end
+            $(stage(0))
+            KI.barrier()
+            $(multiply(0))
+        end
+    elseif p.ST == 1 && p.EXACT
         quote
             k0 = kstart
             while k0 < K

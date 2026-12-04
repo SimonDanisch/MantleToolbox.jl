@@ -24,7 +24,7 @@ function candidates(::Type{AT}) where {AT<:Cooperative}
                 if SM % atom_m(AT) == SN % atom_n(AT) == 0
                 for (WM,WN) in ((2,2),(1,2),(2,1),(1,4),(4,1)) for BK in (16,32,64)
                 if BK % atom_k(AT) == 0
-                for PAD in ((2,2),(2,6)) for E in (true,false)]
+                for PAD in ((1,1),(2,2),(2,6)) for E in (true,false)]
     end
     # Keep physical output tiles comparable across instruction shapes.
     sm, sn = max(1, 16 ÷ atom_m(AT)), max(1, 16 ÷ atom_n(AT))
@@ -82,7 +82,7 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing) wher
         elseif M % 128 != 0
             # A 64-row tile avoids a partially occupied final 128-row tile.
             if Tc === Float16
-                Config{Cooperative{64,64,16},1,1,1,2,1,(2,2),true,1,Int32,1}
+                Config{Cooperative{64,64,16},1,1,1,2,1,(1,1),true,1,Int32,1}
             else
                 ka = K <= 1024 ? 4 : 2
                 Config{Cooperative{64,32,16},1,1,1,4,ka,(2,2),true,8,Int32,1}
@@ -92,7 +92,7 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing) wher
         else
             # Large products benefit from reusing B across consecutive row tiles.
             group = K >= 1024 && M * N >= 4096^2 ? 1 : 8
-            Config{Cooperative{64,64,16},1,1,2,2,2,(2,2),true,group,Int32,1}
+            Config{Cooperative{64,64,16},1,1,2,2,2,(1,1),true,group,Int32,1}
         end
     elseif Ta === Tb === Float32 && caps.cores > 0 && caps.subgroup >= 32 && min(M,N) >= 64
         if caps.subgroup >= 64
@@ -209,6 +209,7 @@ end
 
 `C = epi.(α * A * B + β * C .+ bias)` on `C`'s device, the config from [`choose`](@ref),
 K split ([`splitsfor`](@ref)) when the output has too few tiles to fill the device.
+The output must not alias either input, which remains read-only during the product.
 """
 function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, ranking = nothing)
     M, N, K = checkdims(C, A, B)
@@ -221,7 +222,8 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
     end
     # selection is a host-side search over ~100 candidates: once per device, shape,
     # types and ranking (in Mantle this belongs in the device's state)
-    guarded_output = !iszero(β) || gemmstrides(C)[3] != 1
+    output = gemmstrides(C)
+    guarded_output = !iszero(β) || !wideok(output, (output[3], output[4]))
     cfg, splits = get!(CHOSEN, (objectid(dev), M, N, K, eltype(A), eltype(B), eltype(C), objectid(ranking), guarded_output)) do
         caps = Mantle.caps(dev)
         c = choose(caps, M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking)

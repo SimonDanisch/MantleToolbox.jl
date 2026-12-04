@@ -38,8 +38,8 @@ function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing
     end
     p.AT <: Cooperative && p.EXACT && !iszero(β) &&
         throw(ArgumentError("an exact cooperative-matrix config does not read C (β = $β)"))
-    p.AT <: Cooperative && p.EXACT && c[3] != 1 && splits == 1 &&
-        throw(ArgumentError("an exact cooperative-matrix config requires unit row stride in C"))
+    p.AT <: Cooperative && p.EXACT && !wideok(c, (c[3], c[4])) && splits == 1 &&
+        throw(ArgumentError("an exact cooperative-matrix config requires unit row stride and 16-byte aligned columns in C"))
     dev = Mantle.KernelAbstractions.get_backend(c[1])
     caps = Mantle.caps(dev)
     supported(p.AT, caps, eltype(A), eltype(B)) || throw(ArgumentError("unsupported matrix instruction $(p.AT)"))

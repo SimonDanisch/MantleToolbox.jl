@@ -133,6 +133,7 @@ function blastests(d)
             A,B = Mantle.devicearray(d,Ah),Mantle.devicearray(d,Bh)
             backing = Mantle.devicearray(d,fill(Float16(-7),m*n+8))
             C = reshape(view(backing,2:m*n+1),m,n)
+            @test_throws ArgumentError launch(c,C,A,B)
             gemm!(C,A,B;ranking=(c,));KI.synchronize(d)
             @test Array(C) ≈ Float16.(Float32.(Ah)*Float32.(Bh)) rtol=2e-3
             @test all(==(-7),Array(backing)[[1;m*n+2:m*n+8]])
@@ -140,6 +141,17 @@ function blastests(d)
         narrow = cfg(MantleBLAS.Cooperative{64,64,16},1,1,1,2,1,(2,2),true,1)
         if MantleBLAS.fitsdevice(narrow,caps,Float16)
             @test gemmerr(d,narrow,3bm(narrow),3bk(narrow),2bn(narrow); Ta=Float16,Tc=Float16,α=-0.5f0,bias=true) < 2e-3
+        end
+    end
+    @testset "packed staging pipeline boundaries" begin
+        for ka in (1,2)
+            c = cfg(MantleBLAS.Cooperative{64,64,16},1,1,2,2,ka,(1,1),true,1)
+            MantleBLAS.fitsdevice(c,caps,Float16) || continue
+            m,n,k = bm(c),bn(c),bk(c)
+            @test gemmerr(d,c,m,0,n;Ta=Float16,Tc=Float16,bias=true) < 2e-3
+            @test gemmerr(d,c,m,k,n;Ta=Float16,Tc=Float16,tA=true) < 2e-3
+            @test gemmerr(d,c,m,2k,n;Ta=Float16,Tc=Float16,tB=true) < 2e-3
+            @test gemmerr(d,c,m,k,n;Ta=Float16,Tc=Float16,splits=4) < 2e-3
         end
     end
     @testset "FMA atom" begin

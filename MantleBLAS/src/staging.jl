@@ -19,6 +19,11 @@
 @inline load16(p::Ptr) = Core.Intrinsics.pointerref(reinterpret(Ptr{U4}, p), 1, 16)
 @inline load16(p) = unsafe_load(Lava.reinterpret_pointer(U4, p))
 
+# GEMM operands remain unchanged during the dispatch. Read-only loads let the
+# native driver keep prefetched input vectors in its read cache.
+@inline readonly16(p::Ptr) = Lava.invariant_pointerref(reinterpret(Ptr{U4}, p), 0, Val(16))
+@inline readonly16(p) = load16(p)
+
 "The four-element vectors sixteen bytes of `T` hold."
 @inline vectors(::Type{Float32}, v::U4) = (Base.llvmcall("""
     %f = bitcast <4 x i32> %0 to <4 x float>
@@ -38,6 +43,23 @@
 @inline tosmem(::Type{T}, v::NTuple{4,VecElement{S}}) where {T,S} =
     (VecElement(T(v[1].value)), VecElement(T(v[2].value)), VecElement(T(v[3].value)), VecElement(T(v[4].value)))
 
+@inline function stagevectors(cfg, ::Type{T}, v::U4) where {T}
+    smemtype(cfg) === U4 && return (v,)
+    map(x -> tosmem(stagingtype(cfg), x), vectors(T, v))
+end
+
+@inline packhalves(a, b) = VecElement(UInt32(reinterpret(UInt16, a)) |
+                                     (UInt32(reinterpret(UInt16, b)) << 16))
+@inline function gatherstage(cfg, X, x0, xs, args...)
+    T = stagingtype(cfg)
+    a = gather4(T, X, x0, xs, args...)
+    sharedwidth(cfg) == 4 && return a
+    b = isempty(args) ? gather4(T, X, x0 + 4xs, xs) :
+                       gather4(T, X, x0 + 4xs, xs, args[1], args[2] - 4)
+    (packhalves(a[1].value,a[2].value), packhalves(a[3].value,a[4].value),
+     packhalves(b[1].value,b[2].value), packhalves(b[3].value,b[4].value))
+end
+
 """
     staging(cfg, op, cont, mode, Tg) -> (setup, fetch, store)
 
@@ -46,7 +68,7 @@ the K loop: each pass's shared index and global base), `fetch` (global into regi
 for the block at `kf`) and `store` (registers into shared, at buffer offset `off`).
 
 Element (r, k) of `X` is at `xo + r*xr + k*xk`. Consecutive lanes walk the operand's
-contiguous dimension `cont`; a shared vector holds four elements along the atom's
+contiguous dimension `cont`; a shared vector holds four or eight elements along the atom's
 `vecdim`. `mode` is `:vec` (host-checked alignment, contiguous dimension = vecdim: a
 lane loads 16 bytes at once and stores them as consecutive shared vectors), `:plain`
 (element loads, no guards) or `:guarded` (element loads, zero past the edges).
@@ -54,13 +76,12 @@ lane loads 16 bytes at once and stores them as consecutive shared vectors), `:pl
 function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg)
     vec = mode === :vec
     p = params(cfg); AT = p.AT; I = p.I
-    T = scalartype(smemtype(AT))
     R = op === :A ? bm(cfg) : bn(cfg); BK = bk(cfg); WG = wgsize(cfg)
     vd = vecdim(AT, Val(op)); LD = smem_ld(cfg, op)
     s, X = op === :A ? (:sA, :A) : (:sB, :B)
     xo, xr, xk, r0, RT = op === :A ? (:ao, :ar, :ac, :tm, :M) : (:bo, :bc, :br, :tn, :N)
-    V = vec ? 16 ÷ sizeof(Tg) : 4          # elements per load (pass)
-    W = V ÷ 4                              # shared vectors per load
+    V = vec ? 16 ÷ sizeof(Tg) : sharedwidth(cfg)
+    W = V ÷ sharedwidth(cfg)
     nr, nk = vd === :k ? (R, BK ÷ V) : (R ÷ V, BK)
     nv = nr * nk
     @assert nv % WG == 0 "staging $nv loads over $WG lanes"
@@ -84,18 +105,19 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg)
         load = if vec
             # A uniform base and a 32-bit lane offset (the Tensile port's addressing): an
             # element index per lane made the compiler redo 64-bit address math each block.
-            :(vectors($Tg, load16(pointer($X, $xo + $r0 * $xr + kf * $xk) + $lo)))
+            load = prefetch_staging(cfg) ? :readonly16 : :load16
+            :(stagevectors($cfg, $Tg, $load(pointer($X, $xo + $r0 * $xr + kf * $xk) + $lo)))
         elseif mode === :plain
-            :(gather4($T, $X, $g, $vstep))
+            :(gatherstage($cfg, $X, $g, $vstep))
         elseif vd === :k
-            :(gather4($T, $X, $g, $vstep, $r0 + $rr < $RT, K - (kf + $kk)))
+            :(gatherstage($cfg, $X, $g, $vstep, $r0 + $rr < $RT, K - (kf + $kk)))
         else
-            :(gather4($T, $X, $g, $vstep, kf + $kk < K, $RT - ($r0 + $rr)))
+            :(gatherstage($cfg, $X, $g, $vstep, kf + $kk < K, $RT - ($r0 + $rr)))
         end
         push!(fetch.args, :($v = $load))
         if vec
             for w in 1:W
-                push!(store.args, :(@inbounds $s[$si + off + $I($(w - 1))] = tosmem($T, $v[$w])))
+                push!(store.args, :(@inbounds $s[$si + off + $I($(w - 1))] = $v[$w]))
             end
         else
             push!(store.args, :(@inbounds $s[$si + off] = $v))
@@ -119,10 +141,10 @@ function legal(cfg, Tg; wide=true)
         # incorrect fragments on NVIDIA; it is not a portable tuning option.
         for (op, rows) in ((:A, atom_m(p.AT)), (:B, atom_k(p.AT)))
             alignment = min(16, rows * sizeof(Float16))
-            smem_ld(cfg, op) * sizeof(smemtype(p.AT)) % alignment == 0 || return false
+            smem_ld(cfg, op) * sizeof(smemtype(cfg)) % alignment == 0 || return false
         end
     end
-    for op in (:A, :B), V in (wide ? (4, 16 ÷ sizeof(Tg)) : (4,))
+    for op in (:A, :B), V in (wide ? (sharedwidth(cfg), 16 ÷ sizeof(Tg)) : (sharedwidth(cfg),))
         staginglegal(cfg, op, V) || return false
     end
     return true
