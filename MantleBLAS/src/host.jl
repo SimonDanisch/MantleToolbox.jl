@@ -66,7 +66,7 @@ function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing
     # `static`: the shape and strides as `Val`s, one kernel per shape (see the kernel)
     shape = (M, N, K, c[2], c[3], c[4], a[2], a[3], a[4], b[2], b[3], b[4],
              ksplit, splits == 1 ? 0 : M * N)
-    args = (c[1], a[1], b[1], bias, epi, Val(la), Val(lb), Val(va), Val(vb),
+    args = (c[1], a[1], b[1], bias, epi, Val(la), Val(lb), Val(va), Val(vb), Val(splits > 1),
             (static ? map(x -> Val(I(x)), shape) : map(I, shape))...,
             Float32(α), Float32(β))
     return ArrayLaunch(GemmKernel{cfg}(), args, splits * nblk * wgsize(cfg), wgsize(cfg))

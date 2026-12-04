@@ -10,6 +10,7 @@ function atomfor(caps, ::Type{Ta}, ::Type{Tb}) where {Ta,Tb}
 end
 
 supported(::Type{<:FMA}, caps, ::Type, ::Type) = true
+supported(::Type{OuterFMA{TM,TN}}, caps, ::Type, ::Type) where {TM,TN} = TM % 4 == TN % 4 == 0
 function supported(::Type{Cooperative{M,N,K}}, caps, ::Type{Ta}, ::Type{Tb}) where {M,N,K,Ta,Tb}
     Ta === Float16 && Tb === Float16 && caps.coopmatsubgroup == 32 &&
         Mantle.supports(caps, Mantle.MatrixShape(Float16, Float32, M, N, K, Mantle.SubgroupScope()))
@@ -17,6 +18,14 @@ end
 
 """Every tiling of `atom` the selector considers, exact and guarded."""
 function candidates(::Type{AT}) where {AT<:Cooperative}
+    if atom_m(AT) > 16 || atom_n(AT) > 16 || atom_k(AT) > 16
+        return [Config{AT,SM÷atom_m(AT),SN÷atom_n(AT),WM,WN,BK÷atom_k(AT),PAD,E,8,Int32,1}
+                for (SM,SN) in ((32,32),(32,64),(64,32),(64,64))
+                if SM % atom_m(AT) == SN % atom_n(AT) == 0
+                for (WM,WN) in ((2,2),(1,2),(2,1),(1,4),(4,1)) for BK in (32,64)
+                if BK % atom_k(AT) == 0
+                for PAD in ((2,2),(2,6)) for E in (true,false)]
+    end
     # Keep physical output tiles comparable across instruction shapes.
     sm, sn = max(1, 16 ÷ atom_m(AT)), max(1, 16 ÷ atom_n(AT))
     [Config{AT,sm*STM,sn*STN,WM,WN,KA,PAD,E,8,Int32,1}
@@ -29,10 +38,17 @@ end
 function candidates(caps, ::Type{Ta}, ::Type{Tb}) where {Ta,Tb}
     default = atomfor(caps, Ta, Tb)
     atoms = Any[default]
+    default === FMA && push!(atoms, OuterFMA)
     if default <: Cooperative
         for s in caps.shapes
             at = Cooperative{s.M,s.N,s.K}
             supported(at, caps, Ta, Tb) && !(at in atoms) && push!(atoms, at)
+        end
+        for r in caps.shape_ranges, M in (16,32,64), N in (16,32,64), K in (16,32,64)
+            s = Mantle.MatrixShape(Ta, Float32, M, N, K, Mantle.SubgroupScope())
+            Lava.supports(r, s) || continue
+            at = Cooperative{M,N,K}
+            at in atoms || push!(atoms, at)
         end
     end
     filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), vcat(candidates.(atoms)...))
@@ -43,17 +59,70 @@ function candidates(::Type{FMA})
      for KA in (4, 8) for E in (true, false)]
 end
 
+function candidates(::Type{OuterFMA})
+    [Config{OuterFMA{TM,TN},STM,STN,WM,WN,KA,(1,1),E,8,Int32,1}
+     for (TM,TN) in ((4,4),(8,4),(4,8))
+     for (STM,STN,WM,WN) in ((2,2,2,2),(1,1,2,2),(2,1,2,2),(1,2,2,2))
+     for KA in (8,16,32) for E in (true,false)]
+end
+
 isexact(cfg) = params(cfg).EXACT
 fitsdevice(cfg, caps, ::Type{T}) where {T} =
     smem_bytes(cfg) <= caps.sharedbudget && wgsize(cfg) <= caps.workgrouplimit && legal(cfg, T) &&
     supported(atomof(cfg), caps, T, T)
 tiles(cfg, M, N) = cld(M, bm(cfg)) * cld(N, bn(cfg))
 
+"""Measured starting points, expressed by matrix capability, subgroup width and
+problem geometry. Unsupported, ragged and small problems retain the general
+selector below; an explicit tuning ranking always takes precedence."""
+function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}) where {Ta,Tb}
+    c = if supported(Cooperative{64,64,16}, caps, Ta, Tb)
+        if N <= 64
+            Config{Cooperative{64,32,16},1,1,2,2,4,(2,2),true,8,Int32,1}
+        elseif M % 128 != 0
+            # A 64-row tile avoids a partially occupied final 128-row tile.
+            ka = K <= 1024 ? 4 : 2
+            Config{Cooperative{64,32,16},1,1,1,4,ka,(2,2),true,8,Int32,1}
+        elseif M * N <= 1024^2
+            Config{Cooperative{32,64,16},1,1,4,1,2,(2,2),true,8,Int32,1}
+        elseif K < 512
+            Config{Cooperative{64,64,16},1,1,2,1,2,(2,2),true,8,Int32,1}
+        else
+            Config{Cooperative{64,64,16},1,1,2,2,2,(2,2),true,8,Int32,1}
+        end
+    elseif Ta === Tb === Float32 && caps.cores > 0 && caps.subgroup >= 32 && min(M,N) >= 64
+        if caps.subgroup >= 64
+            if M % 128 != 0
+                ka = K >= 1024 ? 32 : 16
+                Config{OuterFMA{4,4},1,2,2,2,ka,(1,1),true,8,Int32,1}
+            elseif N <= 64 || M * N <= 2048^2
+                Config{OuterFMA{4,4},2,1,2,2,16,(1,1),true,8,Int32,1}
+            else
+                ka = K < 512 ? 8 : 16
+                Config{OuterFMA{4,8},2,1,2,2,ka,(1,1),true,8,Int32,1}
+            end
+        elseif N <= 64
+            Config{OuterFMA{4,4},2,1,2,2,16,(1,1),true,8,Int32,1}
+        elseif M % 128 != 0
+            return nothing
+        elseif M * N <= 1024^2
+            Config{OuterFMA{4,4},1,2,2,2,16,(1,1),true,8,Int32,2}
+        else
+            Config{OuterFMA{4,4},2,2,2,2,32,(1,1),true,8,Int32,1}
+        end
+    else
+        return nothing
+    end
+    M % bm(c) == N % bn(c) == K % bk(c) == 0 &&
+        fitsdevice(c, caps, Ta) && legal(c, Tb) && supported(atomof(c), caps, Ta, Tb) ? c : nothing
+end
+
 """
     choose(caps, M, N, K, Ta, Tb; ranking = nothing) -> Config
 
 The config for an `M x N x K` product: the first legal configuration in `ranking`,
-when supplied. Otherwise choose exact tilings when available, and the largest tile
+when supplied, then a measured capability/shape choice when one applies.
+Otherwise choose exact tilings when available, and the largest tile
 that still gives every core a workgroup, preferring K blocks up to 32 elements.
 With no reported core count, use a conservative 64 x 64 tile before measured tuning.
 """
@@ -69,6 +138,8 @@ function choose(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; ranking = nothing) where 
             fitsdevice(c, caps, Ta) && legal(c, Tb) && supported(atomof(c), caps, Ta, Tb) && return c
         end
     end
+    preferred = preferredconfig(caps, M, N, K, Ta, Tb)
+    preferred === nothing || return preferred
     AT = atomfor(caps, Ta, Tb)
     fit = filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), candidates(AT))
     exact = filter(c -> isexact(c) && M % bm(c) == 0 && N % bn(c) == 0 && K % bk(c) == 0, fit)

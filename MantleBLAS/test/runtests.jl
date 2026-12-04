@@ -63,9 +63,45 @@ function tuningtests(d)
     end
 end
 
+function outertests(d)
+    @testset "outer-product atom" begin
+        for (tm, tn, stm, stn, ka, stages) in ((4,4,2,1,16,1), (4,8,2,1,16,1), (4,4,2,2,8,2))
+            at = MantleBLAS.OuterFMA{tm,tn}
+            c = cfg(at, stm, stn, 2, 2, ka, (1,1), true, stages)
+            fits(d, c, Float32) || continue
+            m, n, k = bm(c), bn(c), 3bk(c)
+            @test gemmerr(d, c, m, k, n) < 1e-5
+            @test gemmerr(d, c, m, k, n; α=0.7f0, β=-0.2f0, bias=true) < 1e-5
+            @test gemmerr(d, c, m, 0, n; bias=true) < 1e-5
+            @test gemmerr(d, c, m, k, n; tA=true, tB=true) < 1e-5
+            stages == 1 || continue
+            guarded = MantleBLAS.guardedconfig(c)
+            @test gemmerr(d, guarded, m+1, k-3, n+7; tA=true, β=0.3f0) < 1e-5
+            @test gemmerr(d, guarded, m-3, k+5, n+1; splits=3, α=0.5f0, β=-0.5f0, bias=true) < 1e-5
+            @test gemmerr(d, guarded, m+3, k-1, n+5; Ta=Float16, Tc=Float16) < 2e-3
+        end
+    end
+end
+
 function blastests(d)
     caps = Mantle.caps(d)
     tuningtests(d)
+    outertests(d)
+    @testset "flexible matrix atoms" begin
+        for AT in (MantleBLAS.Cooperative{64,64,16}, MantleBLAS.Cooperative{32,32,32})
+            MantleBLAS.supported(AT, caps, Float16, Float16) || continue
+            c = cfg(AT, 1, 1, 2, 2, 2, (2,2), true, 1)
+            fits(d, c, Float16) || continue
+            m,n,k = bm(c),bn(c),3bk(c)
+            @test gemmerr(d,c,m,k,n; Ta=Float16,Tc=Float16,α=0.5f0,bias=true) < 2e-3
+            @test gemmerr(d,c,m,k,n; Ta=Float16,tA=true,tB=true) < 1e-5
+            @test gemmerr(d,c,m,k,n; Ta=Float16,Tc=Float16,splits=3) < 2e-3
+            guarded = MantleBLAS.guardedconfig(c)
+            if fits(d,guarded,Float16)
+                @test gemmerr(d,guarded,m-1,k+3,n+1; Ta=Float16,α=0.5f0,β=-0.3f0,bias=true) < 1e-5
+            end
+        end
+    end
     @testset "FMA atom" begin
         for c in FMA_CFGS
             fits(d, c, Float32) || continue

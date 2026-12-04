@@ -2,14 +2,14 @@
 
 struct GemmKernel{CFG} <: Function end
 
-function gemm_body(cfg, LA, LB, VA, VB, TA, TB)
+function gemm_body(cfg, LA, LB, VA, VB, TA, TB, SPLIT)
     p = params(cfg); AT = p.AT; I = p.I
     STM, STN, KA = p.STM, p.STN, p.KA
     BM, BN, BK = bm(cfg), bn(cfg), bk(cfg)
     LA_, LB_ = smem_len(cfg, :A), smem_len(cfg, :B)
     st = smemtype(AT)
     nexp(n, v, ex) = :(Base.Cartesian.@nexprs $n $v -> $ex)
-    lanesetup = AT <: FMA ? :((lr, lc) = splitidx(lane, Val(8))) : :()
+    lanesetup = AT <: RegisterTile ? :((lr, lc) = splitidx(lane, Val(8))) : :()
     # Interior blocks (the workgroup's tile inside C, a whole K block) stage with 16-byte
     # loads where the host found them aligned, else with unguarded element loads; an
     # inexact config adds a guarded staging for the blocks at the edges.
@@ -134,10 +134,15 @@ function gemm_body(cfg, LA, LB, VA, VB, TA, TB)
         nbm = (M + $I($(BM - 1))) ÷ $I($BM); nbn = (N + $I($(BN - 1))) ÷ $I($BN)
         # split K: the grid is the tiles times the splits; split `sp` multiplies K range
         # [kstart, kstart + ksplit) into its own plane of C, `ps` elements apart
-        sp, blk = divrem((KI.get_group_id().x - 1) % $I, nbm * nbn)
-        kstart = sp * ksplit
-        K = min(K, kstart + ksplit)
-        co = co + sp * ps
+        $(SPLIT ? quote
+            sp, blk = divrem((KI.get_group_id().x - 1) % $I, nbm * nbn)
+            kstart = sp * ksplit
+            K = min(K, kstart + ksplit)
+            co = co + sp * ps
+        end : quote
+            blk = (KI.get_group_id().x - 1) % $I
+            kstart = $I(0)
+        end)
         grp, r = divrem(blk, $I($(p.G)) * nbm)
         first = grp * $I($(p.G))
         gw = min($I($(p.G)), nbn - first)
@@ -168,14 +173,14 @@ end
 # Shape and stride arguments arrive as values, or as `Val`s for a kernel compiled for one
 # shape: those are bound as constants at the top of the body, so the compiler folds every
 # address computation they enter.
-@generated function (::GemmKernel{CFG})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB},
-        M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps, α, β) where {CFG,LA,LB,VA,VB}
+@generated function (::GemmKernel{CFG})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB}, ::Val{SPLIT},
+        M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps, α, β) where {CFG,LA,LB,VA,VB,SPLIT}
     I = params(CFG).I
     names = (:M, :N, :K, :co, :cr, :cc, :ao, :ar, :ac, :bo, :br, :bc, :ksplit, :ps)
     types = (M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps)
     statics = [:($n = $(I(t.parameters[1]))) for (n, t) in zip(names, types) if t <: Val]
     quote
         $(statics...)
-        $(gemm_body(CFG, LA, LB, VA, VB, eltype(A), eltype(B)))
+        $(gemm_body(CFG, LA, LB, VA, VB, eltype(A), eltype(B), SPLIT))
     end
 end

@@ -1,23 +1,31 @@
 # ── atoms ─────────────────────────────────────────────────────────────────────
 
 abstract type Atom end
+abstract type RegisterTile{TM,TN} <: Atom end
 
 """Scalar FMA: 64 lanes as 8 x 8, lane (r, c) holding rows `r + 8t` and columns
 `TN*c + u` of an (8TM) x (8TN) block; k in steps of 4, one shared vector."""
-struct FMA{TM,TN} <: Atom end
+struct FMA{TM,TN} <: RegisterTile{TM,TN} end
+
+"""Scalar outer products: each lane owns contiguous rows and columns. Shared vectors
+run along M and N, and each multiply advances K by one. Register extents are multiples
+of four so each fragment consists of whole shared vectors."""
+struct OuterFMA{TM,TN} <: RegisterTile{TM,TN} end
 
 """A subgroup matrix instruction with M x N x K shape, fp16 inputs and fp32 accumulation.
 The host must find this shape in the device's matrix capability table."""
 struct Cooperative{M,N,K} <: Atom end
 const Coop = Cooperative{16,16,16}
 
-atom_m(::Type{FMA{TM,TN}}) where {TM,TN} = 8TM
-atom_n(::Type{FMA{TM,TN}}) where {TM,TN} = 8TN
+atom_m(::Type{<:RegisterTile{TM,TN}}) where {TM,TN} = 8TM
+atom_n(::Type{<:RegisterTile{TM,TN}}) where {TM,TN} = 8TN
 atom_k(::Type{<:FMA}) = 4
-lanes(::Type{<:FMA}) = 64
-smemtype(::Type{<:FMA}) = V4f
+atom_k(::Type{<:OuterFMA}) = 1
+lanes(::Type{<:RegisterTile}) = 64
+smemtype(::Type{<:RegisterTile}) = V4f
 # The dimension a shared vector runs along, per operand: :k, or :r (m for A, n for B).
 vecdim(::Type{<:FMA}, ::Val) = :k
+vecdim(::Type{<:OuterFMA}, ::Val) = :r
 
 atom_m(::Type{Cooperative{M,N,K}}) where {M,N,K} = M
 atom_n(::Type{Cooperative{M,N,K}}) where {M,N,K} = N
