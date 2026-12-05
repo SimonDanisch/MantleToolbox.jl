@@ -2,9 +2,10 @@
     tune(C, A, B; configs=nothing, rounds=5, target_seconds=0.01)
 
 Measure legal configurations for this device, shape, input types and output type,
-each unsplit and with its heuristic split count. Return `(ranking, seconds)`,
+each unsplit and with its heuristic split count. Where supported, compare compiler
+defaults with a maximum matching the actual workgroup. Return `(ranking, seconds)`,
 sorted fastest first, where `ranking` contains [`ExecutionChoice`](@ref) values.
-Their `.config` and `.splits` describe the actual launches measured. Reuse with
+Their `.config`, `.splits` and `.workgroup_bound` describe the actual launches measured. Reuse with
 `gemm!(C, A, B; ranking=result.ranking)`. Compilation is excluded from measurements.
 
 Tuning writes to a separate output with the same strides as `C`; it preserves `C`,
@@ -29,21 +30,23 @@ function tune(C, A, B; configs=nothing, rounds::Int=5, target_seconds::Real=0.01
     available = configs === nothing ?
         tuningcandidates(caps, M, N, K, eltype(A), eltype(B), eltype(C); layouts) : collect(configs)
     pool = tuningchoices(available, caps, M, N, K, eltype(A), eltype(B);
-                         layouts, guarded_output=guardedoutput(output))
+                         layouts, guarded_output=guardedoutput(output),
+                         workgroup_bound_supported=Mantle.supports_workgroup_bound(dev))
     isempty(pool) && throw(ArgumentError("no supplied GEMM configurations fit this operation"))
     trials = []
     for choice in pool
         cfg, splits = choice.config, choice.splits
         launches = if splits > 1
             P = partials(dev, M, N, splits)
-            [launch(cfg, C, A, B; splits, partials=P), reduce_launch(C, P)]
+            [launch(cfg, C, A, B; splits, partials=P, workgroup_bound=choice.workgroup_bound), reduce_launch(C, P)]
         else
-            [launch(cfg, C, A, B)]
+            [launch(cfg, C, A, B; workgroup_bound=choice.workgroup_bound)]
         end
         # Both the GEMM and reduction put their output buffer first.
         lastlaunch = last(launches)
         launches[end] = ArrayLaunch(lastlaunch.kern,
-            (storage, Base.tail(lastlaunch.args)...), lastlaunch.ndrange, lastlaunch.group)
+            (storage, Base.tail(lastlaunch.args)...), lastlaunch.ndrange, lastlaunch.group;
+            workgroup_bound=lastlaunch.workgroup_bound)
         runlaunches!(dev, launches); KI.synchronize(dev)
         push!(trials, launches)
     end
@@ -66,11 +69,12 @@ end
 
 "Normalize and deduplicate the actual executions to measure, without fallback tiles."
 function tuningchoices(available, caps, M, N, K, Ta, Tb;
-                       layouts=(:r,:k), guarded_output=false)
+                       layouts=(:r,:k), guarded_output=false, workgroup_bound_supported=false)
     choices = ExecutionChoice[]
     for entry in available
         if entry isa ExecutionChoice
-            executionlegal(entry, caps, M, N, K, Ta, Tb, guarded_output) && push!(choices, entry)
+            executionlegal(entry, caps, M, N, K, Ta, Tb, guarded_output;
+                           workgroup_bound_supported) && push!(choices, entry)
             continue
         end
         cfg = operandconfig(entry, caps, Ta, Tb, layouts)
@@ -78,8 +82,11 @@ function tuningchoices(available, caps, M, N, K, Ta, Tb;
         for splits in unique((splitsfor(cfg, caps, M, N, K), 1))
             c = splits == 1 && atomof(cfg) <: Cooperative && isexact(cfg) && guarded_output ?
                 guardedconfig(cfg) : cfg
-            choice = ExecutionChoice(c, splits)
-            executionlegal(choice, caps, M, N, K, Ta, Tb, guarded_output) && push!(choices, choice)
+            for bound in (workgroup_bound_supported ? (nothing, wgsize(c)) : (nothing,))
+                choice = ExecutionChoice(c, splits; workgroup_bound=bound)
+                executionlegal(choice, caps, M, N, K, Ta, Tb, guarded_output;
+                               workgroup_bound_supported) && push!(choices, choice)
+            end
         end
     end
     return unique(choices)
@@ -108,8 +115,12 @@ function tuningcandidates(caps, Ta, Tb)
     append!(base, filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), packed))
     # A measured 128x128x16 prefetched tile uses no A padding. The general
     # packed sweep preserves its scalar tiles' padding and cannot discover it.
-    prefetched = Config{Coop,4,4,2,2,1,(0,1),true,8,Int32,Pipeline{1,true,true}}
-    fitsdevice(prefetched, caps, Ta) && legal(prefetched, Tb) && push!(base, prefetched)
+    # G=2 improved large native products by changing operand reuse across tiles;
+    # retain G=8 too, since the traversal winner depends on the operation.
+    for G in (8,2)
+        prefetched = Config{Coop,4,4,2,2,1,(0,1),true,G,Int32,Pipeline{1,true,true}}
+        fitsdevice(prefetched, caps, Ta) && legal(prefetched, Tb) && push!(base, prefetched)
+    end
     return base
 end
 

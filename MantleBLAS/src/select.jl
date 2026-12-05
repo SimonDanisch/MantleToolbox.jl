@@ -1,19 +1,25 @@
 # ── selection ────────────────────────────────────────────────────────────────
 
 """
-    ExecutionChoice(config, splits)
+    ExecutionChoice(config, splits; workgroup_bound=nothing)
 
 A kernel configuration and its measured split-K count. Entries of this type in
 `gemm!(...; ranking=...)` keep both choices exactly; an entry that is illegal for
 the current operation is skipped. Plain `Config` entries retain heuristic
-splitting and layout adaptation. Timing rankings apply to the operation measured.
+splitting and layout adaptation. `workgroup_bound` is an optional compiler maximum,
+separate from the actual launch size; `nothing` preserves compiler defaults.
+Timing rankings apply to the operation measured.
 """
 struct ExecutionChoice{C<:Config}
     config::Type{C}
     splits::Int
-    function ExecutionChoice(config::Type{C}, splits::Integer) where {C<:Config}
+    workgroup_bound::Union{Nothing,Int}
+    function ExecutionChoice(config::Type{C}, splits::Integer;
+                             workgroup_bound::Union{Nothing,Integer}=nothing) where {C<:Config}
         splits >= 1 || throw(ArgumentError("splits must be positive"))
-        new{C}(config, Int(splits))
+        workgroup_bound === nothing || workgroup_bound > 0 ||
+            throw(ArgumentError("workgroup_bound must be positive"))
+        new{C}(config, Int(splits), workgroup_bound === nothing ? nothing : Int(workgroup_bound))
     end
 end
 
@@ -224,7 +230,7 @@ end
 The config for an `M x N x K` product: the first legal configuration in `ranking`,
 when supplied, then a measured capability/shape choice when one applies.
 For `ExecutionChoice` entries this returns only their configuration; `gemm!`
-also preserves their split count.
+also validates and preserves their split count and compiler bound.
 Otherwise choose exact tilings when available, and the largest tile
 that still gives every core a workgroup, preferring K blocks up to 32 elements.
 With no reported core count, use a conservative 64 x 64 tile before measured tuning.
@@ -246,7 +252,8 @@ function rankedconfig(c::Type{<:Config}, caps, M, N, K, Ta, Tb)
     return fitsdevice(c, caps, Ta) && legal(c, Tb) && supported(atomof(c), caps, Ta, Tb) ? c : nothing
 end
 rankedconfig(c::ExecutionChoice, caps, M, N, K, Ta, Tb) =
-    executionlegal(c, caps, M, N, K, Ta, Tb, false) ? c : nothing
+    # Config-only inspection has no backend to query for compiler-option support.
+    executionlegal(c, caps, M, N, K, Ta, Tb, false; workgroup_bound_supported=true) ? c : nothing
 
 function chooseconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc, ranking, layouts) where {Ta,Tb}
     if ranking !== nothing
@@ -344,8 +351,11 @@ function executionconfig(cfg, caps, M, N, K, Ta, Tb, guarded_output)
 end
 
 "Whether an explicit execution choice can run unchanged for this operation."
-function executionlegal(choice::ExecutionChoice, caps, M, N, K, Ta, Tb, guarded_output)
+function executionlegal(choice::ExecutionChoice, caps, M, N, K, Ta, Tb, guarded_output;
+                        workgroup_bound_supported=false)
     cfg, splits = choice.config, choice.splits
+    bound = choice.workgroup_bound
+    bound === nothing || (workgroup_bound_supported && wgsize(cfg) <= bound <= caps.workgrouplimit) || return false
     fitsdevice(cfg, caps, Ta) && legal(cfg, Tb) && supported(atomof(cfg), caps, Ta, Tb) || return false
     isexact(cfg) && !(M % bm(cfg) == N % bn(cfg) == K % bk(cfg) == 0) && return false
     splits > 1 && params(cfg).ST != 1 && return false
@@ -354,11 +364,12 @@ function executionlegal(choice::ExecutionChoice, caps, M, N, K, Ta, Tb, guarded_
 end
 
 function chooseexecution(caps, M, N, K, Ta, Tb; Tc=nothing, ranking=nothing,
-                         layouts=(:r,:k), guarded_output=false)
+                         layouts=(:r,:k), guarded_output=false, workgroup_bound_supported=false)
     if ranking !== nothing
         for entry in ranking
             if entry isa ExecutionChoice
-                executionlegal(entry, caps, M, N, K, Ta, Tb, guarded_output) && return entry
+                executionlegal(entry, caps, M, N, K, Ta, Tb, guarded_output;
+                               workgroup_bound_supported) && return entry
             else
                 cfg = rankedconfig(entry, caps, M, N, K, Ta, Tb)
                 cfg === nothing && continue
@@ -395,17 +406,19 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
     output = gemmstrides(C)
     guarded_output = guardedoutput(output, β)
     layouts = inputlayouts(A, B)
-    choice = get!(CHOSEN, (:gemm_execution, objectid(dev), M, N, K, eltype(A), eltype(B), eltype(C), objectid(ranking), guarded_output, layouts)) do
+    choice = get!(CHOSEN, (:gemm_execution_policy, objectid(dev), M, N, K, eltype(A), eltype(B), eltype(C), objectid(ranking), guarded_output, layouts)) do
         caps = Mantle.caps(dev)
-        chooseexecution(caps, M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking, layouts, guarded_output)
+        chooseexecution(caps, M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking, layouts, guarded_output,
+                        workgroup_bound_supported=Mantle.supports_workgroup_bound(dev))
     end
     cfg, splits = choice.config, choice.splits
     if splits > 1
         P = partials(dev, M, N, splits)
-        runlaunches!(dev, [launch(cfg, C, A, B; splits, partials = P), reduce_launch(C, P; α, β, bias, epi)])
+        runlaunches!(dev, [launch(cfg, C, A, B; splits, partials = P, workgroup_bound=choice.workgroup_bound),
+                          reduce_launch(C, P; α, β, bias, epi)])
         return C
     end
-    runlaunches!(dev, [launch(cfg, C, A, B; α, β, bias, epi)])
+    runlaunches!(dev, [launch(cfg, C, A, B; α, β, bias, epi, workgroup_bound=choice.workgroup_bound)])
     return C
 end
 

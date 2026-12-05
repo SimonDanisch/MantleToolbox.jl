@@ -30,9 +30,12 @@ specializeshape(cfg, caps, ::Type{Tc}, layouts) where {Tc} =
 from `gemmstrides`; `EXACT` configs require exact tiles (checked here). `static=true`
 compiles the kernel for this shape and these strides. By default, use shape constants
 for measured packed matrix tiles; `static=false` always keeps runtime shapes.
+`workgroup_bound` optionally sets a compiler maximum for this kernel only;
+`nothing` keeps backend compiler defaults and does not change launch geometry.
 """
 function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity,
-                static::Union{Nothing,Bool} = nothing, splits::Int = 1, partials = nothing)
+                static::Union{Nothing,Bool} = nothing, splits::Int = 1, partials = nothing,
+                workgroup_bound::Union{Nothing,Int} = nothing)
     p = params(cfg)
     a = gemmstrides(A); b = gemmstrides(B); c = gemmstrides(C)
     M, N, K = checkdims(C, A, B)
@@ -79,7 +82,7 @@ function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing
     args = (c[1], a[1], b[1], bias, epi, Val(la), Val(lb), Val(va), Val(vb), Val(so), Val(splits > 1),
             (static ? map(x -> Val(I(x)), shape) : map(I, shape))...,
             Float32(α), Float32(β))
-    return ArrayLaunch(GemmKernel{cfg}(), args, splits * nblk * wgsize(cfg), wgsize(cfg))
+    return ArrayLaunch(GemmKernel{cfg}(), args, splits * nblk * wgsize(cfg), wgsize(cfg); workgroup_bound)
 end
 
 """`C = epi.(α * Σ_s P[:, :, s] + β * C .+ bias)`: the end of a split-K product."""

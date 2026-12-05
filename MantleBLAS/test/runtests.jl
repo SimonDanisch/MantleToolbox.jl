@@ -39,8 +39,8 @@ const COOP_CFGS = [cfg(Coop,4,4,2,2,2,(2,2),true,1), cfg(Coop,4,4,2,2,1,(2,6),tr
 
 function tuningtests(d)
     caps = Mantle.caps(d)
-    @testset "tuning includes the measured prefetched tile" begin
-        prefetched = cfg(Coop,4,4,2,2,1,(0,1),true,MantleBLAS.Pipeline{1,true,true})
+    @testset "tuning includes the measured prefetched tile G=$G" for G in (8,2)
+        prefetched = Config{Coop,4,4,2,2,1,(0,1),true,G,Int32,MantleBLAS.Pipeline{1,true,true}}
         for (Ta,Tb) in ((Float16,Float16),(Float32,Float32))
             available = MantleBLAS.tuningcandidates(caps,Ta,Tb)
             supported = MantleBLAS.fitsdevice(prefetched,caps,Ta) && legal(prefetched,Tb)
@@ -71,7 +71,8 @@ function tuningtests(d)
             original = Array(C)
             result = tune(output, A, B; configs=pool, rounds=1, target_seconds=0.001)
             expected = MantleBLAS.tuningchoices(pool,caps,128,128,128,T,T;
-                guarded_output=MantleBLAS.guardedoutput(Mantle.gemmstrides(output)))
+                guarded_output=MantleBLAS.guardedoutput(Mantle.gemmstrides(output)),
+                workgroup_bound_supported=Mantle.supports_workgroup_bound(d))
             @test Array(C) == original
             @test length(result.ranking) == length(expected) && issorted(result.seconds) && all(>(0), result.seconds)
             @test Set(result.ranking) == Set(expected)
