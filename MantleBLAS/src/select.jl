@@ -110,7 +110,9 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing) wher
         if caps.subgroup >= 64
             if M % 128 != 0
                 ka = K >= 1024 ? 32 : 16
-                Config{OuterFMA{4,4},1,2,2,2,ka,(1,1),true,8,Int32,1}
+                # The long-K 64-row tile benefits from overlapping operand reads;
+                # short products retain the smaller register footprint.
+                Config{OuterFMA{4,4},1,2,2,2,ka,(1,1),true,8,Int32,Pipeline{1,false,K >= 1024}}
             elseif N <= 64 || M * N <= 2048^2
                 Config{OuterFMA{4,4},2,1,2,2,16,(1,1),true,8,Int32,1}
             else
