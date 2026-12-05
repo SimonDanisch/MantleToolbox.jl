@@ -165,7 +165,10 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
         end)
         grp, r = divrem(blk, $I($(p.G)) * nbm)
         first = grp * $I($(p.G))
-        gw = min($I($(p.G)), nbn - first)
+        # Every dispatched group has at least one column tile. State that bound
+        # explicitly so division cannot introduce exception branches around the
+        # matrix operations that follow it.
+        gw = max($I(1), min($I($(p.G)), nbn - first))
         bi, bjr = divrem(r, gw)
         tm = bi * $I($BM); tn = (first + bjr) * $I($BN)
         s, lane = divrem(tid, $I($(lanes(AT))))
