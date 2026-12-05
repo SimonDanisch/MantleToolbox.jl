@@ -152,7 +152,14 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing, layo
             K >= 1024 && Tc === Float32 || return nothing
             Config{OuterFMA{4,4},1,2,2,2,32,(1,1),true,8,Int32,Pipeline{1,false,true}}
         elseif M * N <= 1024^2
-            Config{OuterFMA{4,4},1,2,2,2,16,(1,1),true,8,Int32,2}
+            if layouts == (:r,:k) && K >= 256 && N % 64 == 0 &&
+               (M ÷ 128) * (N ÷ 64) >= 2caps.cores
+                # More work per lane and a 32-lane grid improve operand reuse
+                # when the 128x64 tile still provides two workgroups per core.
+                Config{OuterProduct{4,4,8,4},2,2,2,2,16,(1,1),true,8,Int32,Pipeline{1,false,true}}
+            else
+                Config{OuterFMA{4,4},1,2,2,2,16,(1,1),true,8,Int32,2}
+            end
         elseif K >= 1024 && Tc === Float32
             Config{OuterProduct{4,8,8,4},2,2,2,2,16,(1,1),true,8,Int32,Pipeline{1,false,true}}
         else

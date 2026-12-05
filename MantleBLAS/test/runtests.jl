@@ -66,8 +66,8 @@ end
 
 function outertests(d)
     @testset "outer-product atom" begin
-        for (lm,ln) in ((8,4),(4,8))
-            at = MantleBLAS.OuterProduct{4,8,lm,ln}
+        for (tm,tn,lm,ln) in ((4,8,8,4),(4,8,4,8),(4,4,8,4))
+            at = MantleBLAS.OuterProduct{tm,tn,lm,ln}
             c = cfg(at,2,2,2,2,16,(1,1),true,MantleBLAS.Pipeline{1,false,true})
             fits(d,c,Float32) || continue
             m,n,k = bm(c),bn(c),3bk(c)
@@ -312,6 +312,10 @@ function blastests(d)
         @test gemmerr(d, nothing, 193, 97, 257; β = 0.5f0) < 1e-5
         @test gemmerr(d, nothing, 576, 2304, 1024; Ta = Float16) < 1e-4
         @test gemmerr(d, nothing, 129, 33, 65; Ta = Float16, Tc = Float16, bias = true) < 2e-3
+        if caps.subgroup == 32 && caps.cores > 0
+            @test gemmerr(d, nothing, 896, 768, 896; α=0.7f0, β=-0.3f0, bias=true) < 1e-5
+            @test gemmerr(d, nothing, 768, 512, 1024) < 1e-5
+        end
         if MantleBLAS.supported(MantleBLAS.Cooperative{64,64,16}, caps, Float16, Float16)
             measured = Mantle.DeviceCaps(caps; cores = 48)
             half = choose(measured, 1024, 1024, 1024, Float16, Float16; Tc = Float16)
