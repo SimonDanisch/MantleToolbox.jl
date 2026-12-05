@@ -45,7 +45,7 @@ stagingtype(cfg) = atomof(cfg) <: Cooperative ? Float16 : Float32
 sharedwidth(cfg) = sizeof(smemtype(cfg)) ÷ sizeof(stagingtype(cfg))
 
 """Shared vectors per row of operand `op`'s tile (R rows of its m or n, BK deep)."""
-function smem_ld(cfg, op::Symbol)
+@inline function smem_ld(cfg, op::Symbol)
     AT = atomof(cfg); pad = params(cfg).PAD[op === :A ? 1 : 2]
     R = op === :A ? bm(cfg) : bn(cfg)
     return vecdim(AT, Val(op)) === :k ? bk(cfg) ÷ sharedwidth(cfg) + pad : R ÷ sharedwidth(cfg) + pad
