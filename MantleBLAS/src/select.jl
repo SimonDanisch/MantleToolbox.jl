@@ -130,7 +130,8 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing) wher
         elseif N <= 64
             Config{OuterFMA{4,4},2,1,2,2,16,(1,1),true,8,Int32,1}
         elseif M % 128 != 0
-            return nothing
+            K >= 1024 && Tc === Float32 || return nothing
+            Config{OuterFMA{4,4},1,2,2,2,32,(1,1),true,8,Int32,Pipeline{1,false,true}}
         elseif M * N <= 1024^2
             Config{OuterFMA{4,4},1,2,2,2,16,(1,1),true,8,Int32,2}
         else
