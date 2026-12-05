@@ -24,8 +24,9 @@ include("kernel.jl")
 include("host.jl")
 include("gemv.jl")
 include("select.jl")
+include("tuning_cache.jl")
 include("tuning.jl")
 
-export gemm!, tune, ExecutionChoice
+export gemm!, tune, clear_tuning!, ExecutionChoice
 
 end # module

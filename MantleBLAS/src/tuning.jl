@@ -1,5 +1,5 @@
 """
-    tune(C, A, B; configs=nothing, rounds=5, target_seconds=0.01)
+    tune(C, A, B; configs=nothing, rounds=5, target_seconds=0.01, cache=false)
 
 Measure legal configurations for this device, shape, input types and output type,
 each unsplit and with its heuristic split count. Where supported, compare compiler
@@ -14,8 +14,13 @@ including any split-K reduction. Matrix-vector tuning is not supported. It can
 compile many kernels, so call it explicitly when a shape will be reused. `configs`
 restricts the search to a supplied collection of configurations or explicit
 execution choices. Legal guarded and exact candidates are both measured.
+
+With `cache=true`, install the winner for ordinary `gemm!` calls on the same
+device, shape, types, strides, offsets and alignment class. It applies only to
+the measured default operation; explicit rankings take precedence. No ordinary
+call benchmarks implicitly. Use [`clear_tuning!`](@ref) to discard installed choices.
 """
-function tune(C, A, B; configs=nothing, rounds::Int=5, target_seconds::Real=0.01)
+function tune(C, A, B; configs=nothing, rounds::Int=5, target_seconds::Real=0.01, cache::Bool=false)
     M, N, K = checkdims(C, A, B)
     M > 0 && N > 1 && K > 0 || throw(ArgumentError("tuning requires M,K > 0 and N > 1"))
     rounds > 0 && target_seconds > 0 || throw(ArgumentError("timing limits must be positive"))
@@ -64,6 +69,7 @@ function tune(C, A, B; configs=nothing, rounds::Int=5, target_seconds::Real=0.01
     end
     measurements = [sort!(samples[:, i])[cld(rounds, 2)] for i in eachindex(trials)]
     order = sortperm(measurements)
+    cache && installchoice!(dev,C,A,B,M,N,K,pool[first(order)])
     return (ranking=Tuple(pool[order]), seconds=measurements[order])
 end
 

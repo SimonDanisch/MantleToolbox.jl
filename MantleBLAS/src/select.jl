@@ -401,16 +401,7 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
         runlaunches!(dev, gemv_launches(C, A, B, S, P; α, β, bias, epi))
         return C
     end
-    # selection is a host-side search over ~100 candidates: once per device, shape,
-    # types and ranking (in Mantle this belongs in the device's state)
-    output = gemmstrides(C)
-    guarded_output = guardedoutput(output, β)
-    layouts = inputlayouts(A, B)
-    choice = get!(CHOSEN, (:gemm_execution_policy, objectid(dev), M, N, K, eltype(A), eltype(B), eltype(C), objectid(ranking), guarded_output, layouts)) do
-        caps = Mantle.caps(dev)
-        chooseexecution(caps, M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking, layouts, guarded_output,
-                        workgroup_bound_supported=Mantle.supports_workgroup_bound(dev))
-    end
+    choice = selectexecution(dev,C,A,B,M,N,K; α,β,bias,epi,ranking)
     cfg, splits = choice.config, choice.splits
     if splits > 1
         P = partials(dev, M, N, splits)
@@ -420,6 +411,21 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
     end
     runlaunches!(dev, [launch(cfg, C, A, B; α, β, bias, epi, workgroup_bound=choice.workgroup_bound)])
     return C
+end
+
+function selectexecution(dev,C,A,B,M,N,K; α=1f0,β=0f0,bias=nothing,epi=identity,ranking=nothing)
+    output = gemmstrides(C)
+    guarded_output = guardedoutput(output, β)
+    layouts = inputlayouts(A, B)
+    if ranking === nothing && defaultoperation(α,β,bias,epi)
+        measured = measuredchoice(dev,C,A,B,M,N,K)
+        measured === nothing || return measured
+    end
+    return get!(CHOSEN, (:gemm_execution_policy, objectid(dev), M, N, K, eltype(A), eltype(B), eltype(C), objectid(ranking), guarded_output, layouts)) do
+        caps = Mantle.caps(dev)
+        chooseexecution(caps, M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking, layouts, guarded_output,
+                        workgroup_bound_supported=Mantle.supports_workgroup_bound(dev))
+    end
 end
 
 """

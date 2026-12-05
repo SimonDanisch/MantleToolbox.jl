@@ -3,6 +3,8 @@ import KernelInterface as KI
 using MantleBLAS: Config, FMA, Coop, launch, choose, bm, bn, bk, smem_bytes, wgsize, legal
 include(joinpath(@__DIR__, "execution_choices.jl"))
 ExecutionChoiceTests.cpu()
+include(joinpath(@__DIR__, "tuning_cache.jl"))
+TuningCacheTests.cpu()
 
 """`C = α A B + β C + bias` on `d` with `cfg` (or the selector's choice), its error relative
 to a Float64 reference."""
@@ -208,6 +210,7 @@ function blastests(d)
     end
     tuningtests(d)
     ExecutionChoiceTests.gpu(d)
+    TuningCacheTests.gpu(d)
     outertests(d)
     localgemvtests(d)
     operandlayouttests(d)
