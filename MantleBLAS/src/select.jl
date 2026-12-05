@@ -84,7 +84,17 @@ tiles(cfg, M, N) = cld(M, bm(cfg)) * cld(N, bn(cfg))
 """Measured starting points, expressed by matrix capability, subgroup width and
 problem geometry. Unsupported, ragged and small problems retain the general
 selector below; an explicit tuning ranking always takes precedence."""
-function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing) where {Ta,Tb}
+function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing, layouts=(:r,:k)) where {Ta,Tb}
+    if Tc === Float16 && layouts != (:r,:k) && M >= 512 && M % 128 == 64 &&
+       N % 128 == 0 && K >= 512 && K % 64 == 0 &&
+       supported(Cooperative{64,32,16}, caps, Ta, Tb)
+        # Matching shared layouts makes wide input loads possible for transposes.
+        # A deeper prefetched tile then amortizes staging and barriers. Keep the
+        # existing tile when this geometry still needs a split-K reduction.
+        c = Config{Cooperative{64,32,16},1,1,1,4,4,(1,1),true,8,Int32,Pipeline{1,true,true}}
+        c = operandconfig(c, caps, Ta, Tb, layouts)
+        fitsdevice(c, caps, Ta) && legal(c, Tb) && splitsfor(c, caps, M, N, K) == 1 && return c
+    end
     c = if supported(Cooperative{64,64,16}, caps, Ta, Tb)
         if N <= 64
             Config{Cooperative{64,32,16},1,1,2,2,4,(2,2),true,8,Int32,1}
@@ -156,7 +166,7 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing) wher
 end
 
 """
-    choose(caps, M, N, K, Ta, Tb; Tc = nothing, ranking = nothing) -> Config
+    choose(caps, M, N, K, Ta, Tb; Tc = nothing, ranking = nothing, layouts = (:r,:k)) -> Config
 
 The config for an `M x N x K` product: the first legal configuration in `ranking`,
 when supplied, then a measured capability/shape choice when one applies.
@@ -164,8 +174,15 @@ Otherwise choose exact tilings when available, and the largest tile
 that still gives every core a workgroup, preferring K blocks up to 32 elements.
 With no reported core count, use a conservative 64 x 64 tile before measured tuning.
 `Tc` enables output-type-specific choices; omit it when the output type is unknown.
+`layouts` describes the contiguous input dimensions, as returned by `inputlayouts`.
+Shared operands follow these layouts where supported and within the device budget.
 """
-function choose(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc = nothing, ranking = nothing) where {Ta,Tb}
+function choose(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc = nothing, ranking = nothing, layouts = (:r,:k)) where {Ta,Tb}
+    c = chooseconfig(caps, M, N, K, Ta, Tb; Tc, ranking, layouts)
+    return operandconfig(c, caps, Ta, Tb, layouts)
+end
+
+function chooseconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc, ranking, layouts) where {Ta,Tb}
     if ranking !== nothing
         for c in ranking
             if isexact(c) && !(M % bm(c) == N % bn(c) == K % bk(c) == 0)
@@ -177,7 +194,7 @@ function choose(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc = nothing, ranking = n
             fitsdevice(c, caps, Ta) && legal(c, Tb) && supported(atomof(c), caps, Ta, Tb) && return c
         end
     end
-    preferred = preferredconfig(caps, M, N, K, Ta, Tb; Tc)
+    preferred = preferredconfig(caps, M, N, K, Ta, Tb; Tc, layouts)
     preferred === nothing || return preferred
     AT = atomfor(caps, Ta, Tb)
     fit = filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), candidates(AT))
@@ -287,8 +304,7 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
     layouts = inputlayouts(A, B)
     cfg, splits = get!(CHOSEN, (objectid(dev), M, N, K, eltype(A), eltype(B), eltype(C), objectid(ranking), guarded_output, layouts)) do
         caps = Mantle.caps(dev)
-        c = choose(caps, M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking)
-        c = operandconfig(c, caps, eltype(A), eltype(B), layouts)
+        c = choose(caps, M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking, layouts)
         executionconfig(c, caps, M, N, K, eltype(A), eltype(B), guarded_output)
     end
     if splits > 1

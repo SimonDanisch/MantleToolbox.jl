@@ -326,6 +326,21 @@ function blastests(d)
             @test gemmerr(d, nothing, 512, 512, 512; Ta = Float16, Tc = Float16, tB = true) < 2e-3
             @test gemmerr(d, nothing, 512, 256, 512; Ta = Float16, Tc = Float32,
                           tA = true, α = 0.7f0, β = -0.3f0, bias = true) < 1e-4
+            for (ta,tb) in ((true,false),(false,true),(true,true))
+                layouts = (ta ? :k : :r, tb ? :r : :k)
+                transposed = choose(measured, 576, 2048, 512, Float16, Float16; Tc=Float16, layouts)
+                @test (MantleBLAS.vecdim(transposed, Val(:A)), MantleBLAS.vecdim(transposed, Val(:B))) == layouts
+                @test gemmerr(d, nothing, 576, 512, 2048; Ta=Float16, Tc=Float16,
+                              tA=ta, tB=tb, α=0.7f0, bias=true) < 2e-3
+                # An explicit ranking keeps its tile despite the layout preference.
+                base = choose(measured, 576, 2048, 512, Float16, Float16; Tc=Float16)
+                ranked = choose(measured, 576, 2048, 512, Float16, Float16; Tc=Float16, layouts, ranking=(base,))
+                @test ranked == MantleBLAS.operandconfig(base, measured, Float16, Float16, layouts)
+                tight = Mantle.DeviceCaps(measured;sharedbudget=16384)
+                @test smem_bytes(choose(tight, 576, 2048, 512, Float16, Float16; Tc=Float16, layouts)) <= tight.sharedbudget
+            end
+            @test gemmerr(d, nothing, 576, 512, 2048; Ta=Float16, Tc=Float16,
+                          tA=true, α=0.7f0, β=-0.3f0, bias=true) < 2e-3
         end
     end
     @testset "dimensions and output strides" begin
