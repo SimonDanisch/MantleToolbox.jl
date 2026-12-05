@@ -83,6 +83,10 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing) wher
             # A 64-row tile avoids a partially occupied final 128-row tile.
             if Tc === Float16
                 Config{Cooperative{64,64,16},1,1,1,2,1,(1,1),true,1,Int32,1}
+            elseif Tc === Float32 && K >= 512
+                # Packed operands reduce staging traffic for the 64-row tile.
+                # A 32-deep block keeps more workgroups resident than BK=64.
+                Config{Cooperative{64,32,16},1,1,1,4,2,(1,1),true,8,Int32,Pipeline{1,true,false}}
             else
                 ka = K <= 1024 ? 4 : 2
                 Config{Cooperative{64,32,16},1,1,1,4,ka,(2,2),true,8,Int32,1}
