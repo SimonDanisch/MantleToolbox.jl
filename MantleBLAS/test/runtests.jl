@@ -438,10 +438,15 @@ function blastests(d)
     end
 end
 
-# Every Vulkan device this machine has, by the index `Mantle.devices()` gives it; one
-# outer testset so a failing device does not skip the rest.
+# Every platform device, plus native backends whose optional packages are loaded.
+# Retain all Vulkan devices rather than reducing the suite to its default adapter.
 @testset "MantleBLAS" begin
-    @testset "$(Mantle.devicename(d))" for d in [Mantle.Device(info.index) for info in Mantle.devices()]
+    ds = Mantle.Device[Mantle.Device(info.index) for info in Mantle.devices()]
+    for backend in Mantle.eachbackend()
+        d = Mantle.Device(backend)
+        any(x -> typeof(Mantle.syncbackend(x)) === typeof(Mantle.syncbackend(d)), ds) || push!(ds,d)
+    end
+    @testset "$(typeof(Mantle.syncbackend(d))): $(Mantle.devicename(d))" for d in ds
         blastests(d)
     end
 end

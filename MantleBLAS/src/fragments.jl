@@ -161,7 +161,8 @@ function shared_output(cfg, ::Type{T}, wide, K) where {T}
 end
 
 @inline store16!(p::Ptr, v::U4) = Core.Intrinsics.pointerset(reinterpret(Ptr{U4}, p), v, 1, 16)
-@inline store16!(p, v::U4) = unsafe_store!(Lava.reinterpret_pointer(U4, p), v)
+@inline store16!(p::Core.LLVMPtr, v::U4) = unsafe_store!(Mantle.retype_pointer(U4, p), v, 1, Val(16))
+@inline store16!(p, v::U4) = unsafe_store!(Mantle.retype_pointer(U4, p), v)
 @inline epivec(epi, v::V4h) = ntuple(i -> VecElement(Float16(epi(v[i].value))), Val(4))
 @inline function store_half8!(C, ci, a::V4h, b::V4h, epi)
     a, b = epivec(epi, a), epivec(epi, b)

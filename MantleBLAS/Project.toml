@@ -4,7 +4,6 @@ version = "0.1.0"
 
 [deps]
 KernelInterface = "4ee993da-d684-4d17-a7dd-4e58e78d92bf"
-Lava = "3a680b1f-cb25-4bee-9cf7-bc880b76dc8c"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Mantle = "8f4c1f2e-6a3d-4b71-9c05-2e7d8a1b6f34"
 
@@ -12,7 +11,6 @@ Mantle = "8f4c1f2e-6a3d-4b71-9c05-2e7d8a1b6f34"
 julia = "1.12"
 
 [sources]
-Lava = {url = "https://github.com/SimonDanisch/Lava.jl", rev = "main"}
 Mantle = {url = "https://github.com/SimonDanisch/Mantle.jl", rev = "main"}
 
 [extras]

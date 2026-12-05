@@ -17,11 +17,13 @@
 # The alignment is stated: derived from an fp16 element address it would only be 2,
 # and the load would be split.
 @inline load16(p::Ptr) = Core.Intrinsics.pointerref(reinterpret(Ptr{U4}, p), 1, 16)
-@inline load16(p) = unsafe_load(Lava.reinterpret_pointer(U4, p))
+@inline load16(p::Core.LLVMPtr) = unsafe_load(Mantle.retype_pointer(U4, p), 1, Val(16))
+@inline load16(p) = unsafe_load(Mantle.retype_pointer(U4, p))
 
 # GEMM operands remain unchanged during the dispatch. Read-only loads let the
 # native driver keep prefetched input vectors in its read cache.
-@inline readonly16(p::Ptr) = Lava.invariant_pointerref(reinterpret(Ptr{U4}, p), 0, Val(16))
+@inline readonly16(p::Union{Ptr,Core.LLVMPtr}) =
+    Mantle.invariant_pointerref(Mantle.retype_pointer(U4, p), 0, Val(16))
 @inline readonly16(p) = load16(p)
 
 "The four-element vectors sixteen bytes of `T` hold."

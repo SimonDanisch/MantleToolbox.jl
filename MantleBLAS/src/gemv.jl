@@ -169,7 +169,7 @@ end
 function gemv_launches(y,A,x,policy::LocalGemv{R,KP,U},::Nothing;
         α=1f0,β=0f0,bias=nothing,epi=identity) where {R,KP,U}
     a=gemmstrides(A);v=gemmstrides(x);c=gemmstrides(y)
-    dev=Mantle.KernelAbstractions.get_backend(c[1]); caps=Mantle.caps(dev)
+    dev=Mantle.Device(Mantle.KernelAbstractions.get_backend(c[1])); caps=Mantle.caps(dev)
     ispow2(R) && ispow2(KP) && U>=1 && caps.subgroup>=R && caps.subgroup%(R)==0 &&
         R*KP%caps.subgroup==0 && R*KP<=caps.workgrouplimit &&
         4R*KP*gemv_rows(eltype(A))<=caps.sharedbudget && KI.supports_shuffle(dev,Float32) ||

@@ -48,7 +48,7 @@ function candidates(caps, ::Type{Ta}, ::Type{Tb}) where {Ta,Tb}
         end
         for r in caps.shape_ranges, M in (16,32,64), N in (16,32,64), K in (16,32,64)
             s = Mantle.MatrixShape(Ta, Float32, M, N, K, Mantle.SubgroupScope())
-            Lava.supports(r, s) || continue
+            Mantle.supports(r, s) || continue
             at = Cooperative{M,N,K}
             at in atoms || push!(atoms, at)
         end
@@ -328,7 +328,7 @@ The output must not alias either input, which remains read-only during the produ
 function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, ranking = nothing)
     M, N, K = checkdims(C, A, B)
     (M == 0 || N == 0) && return C
-    dev = Mantle.KernelAbstractions.get_backend(gemmstrides(C)[1])
+    dev = Mantle.Device(Mantle.KernelAbstractions.get_backend(gemmstrides(C)[1]))
     if N == 1 && gemvok(A)
         S = get!(() -> gemvpolicy(dev, M, K, eltype(A)), CHOSEN, (:gemv_policy, objectid(dev), M, K, eltype(A)))
         P = S isa Int ? partials(dev, M, 1, S) : nothing

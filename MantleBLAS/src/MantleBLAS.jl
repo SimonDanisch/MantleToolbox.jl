@@ -9,7 +9,6 @@ module MantleBLAS
 
 import KernelInterface as KI
 using Mantle
-import Lava
 using Mantle: splitidx, gemmstrides, ArrayLaunch, runlaunches!, AcceleratedMatrix,
               MatrixA, MatrixB, Accumulator, coopmat_length, coopmat_getcomp, coopmat_setcomp
 

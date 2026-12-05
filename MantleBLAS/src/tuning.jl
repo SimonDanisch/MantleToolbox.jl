@@ -16,7 +16,7 @@ function tune(C, A, B; configs=nothing, rounds::Int=5, target_seconds::Real=0.01
     M > 0 && N > 1 && K > 0 || throw(ArgumentError("tuning requires M,K > 0 and N > 1"))
     rounds > 0 && target_seconds > 0 || throw(ArgumentError("timing limits must be positive"))
     c, _, rs, _ = gemmstrides(C)
-    dev = Mantle.KernelAbstractions.get_backend(c)
+    dev = Mantle.Device(Mantle.KernelAbstractions.get_backend(c))
     caps = Mantle.caps(dev)
     # Keep C's layout (including transpose/views) without touching its parent.
     # The kernel accepts the storage and strides directly, so replace only storage.
