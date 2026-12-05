@@ -1,8 +1,8 @@
 # Measured profiles own no arrays or devices. Mantle's concrete GPU devices are
 # mutable identity objects, including their native context, and weak keys let
 # retired/unreferenced devices disappear without recycling objectid entries.
-struct MeasuredChoice{C<:Config}
-    choice::ExecutionChoice{C}
+struct MeasuredChoice{C<:ExecutionChoice}
+    choice::C
     shared_bytes::Int
     workgroup_size::Int
 end
@@ -24,12 +24,14 @@ Profiles are process-local and are never benchmarked or loaded implicitly.
 function clear_tuning!()
     lock(TUNED.lock) do
         empty!(TUNED.devices)
+        empty!(PLAN_RANKED.devices)
     end
     nothing
 end
 function clear_tuning!(dev::Mantle.Device)
     lock(TUNED.lock) do
         delete!(TUNED.devices,dev)
+        delete!(PLAN_RANKED.devices,dev)
     end
     nothing
 end
@@ -45,15 +47,15 @@ function operandkey(A)
 end
 function measuredkey(dev,C,A,B,M,N,K)
     (M,N,K,operandkey(C),operandkey(A),operandkey(B),guardedoutput(gemmstrides(C)),
-     capabilitykey(Mantle.caps(dev)),Mantle.supports_workgroup_bound(dev))
+     capabilitykey(Mantle.caps(dev)),Mantle.supports_workgroup_bound(dev),
+     Mantle.address_index_type(dev),mapped_capability(dev),KI.supports_compiler_phase_boundary(dev))
 end
 function installchoice!(dev,C,A,B,M,N,K,choice::ExecutionChoice)
     Mantle.refuseretired(dev)
-    executionlegal(choice,Mantle.caps(dev),M,N,K,eltype(A),eltype(B),guardedoutput(gemmstrides(C));
-                   workgroup_bound_supported=Mantle.supports_workgroup_bound(dev)) ||
-        throw(ArgumentError("measured GEMM choice is no longer legal for this operation"))
+    validated=prepare_execution(choice,dev,C,A,B,M,N,K)
+    validated===nothing && throw(ArgumentError("measured GEMM choice is no longer legal for this operation"))
     key = measuredkey(dev,C,A,B,M,N,K)
-    measured = MeasuredChoice(choice,smem_bytes(choice.config),wgsize(choice.config))
+    measured = measured_entry(validated)
     lock(TUNED.lock) do
         entries = get!(() -> Dict{Any,MeasuredChoice}(),TUNED.devices,dev)
         entries[key] = measured

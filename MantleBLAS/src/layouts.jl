@@ -86,6 +86,88 @@ function layout_span(l::ComposedLayout,runtime::Tuple=())
 end
 layout_span(l::ComposedLayout{<:BlockPad},runtime::Tuple=()) = l.outer(layout_span(l.inner,runtime)-1)+1
 
+_layout_static_stride(::Integer)=true
+_layout_static_stride(::RuntimeStride)=false
+_layout_static_stride(d::Tuple)=all(_layout_static_stride,d)
+_blockpad_remainder_span(s::Integer,d::Integer,b)=big(s-1)*rem(d,b)
+_blockpad_remainder_span(s::Tuple,d::Tuple,b)=sum(map((x,y)->_blockpad_remainder_span(x,y,b),s,d))
+_blockpad_affine_stride(d::Integer,b,p)=big(d)+big(p)*div(d,b)
+_blockpad_affine_stride(d::Tuple,b,p)=map(x->_blockpad_affine_stride(x,b,p),d)
+_layout_machine_stride(d::Integer)=d<=typemax(Int)
+_layout_machine_stride(d::Tuple)=all(_layout_machine_stride,d)
+_layout_int_stride(d::Integer)=Int(d)
+_layout_int_stride(d::Tuple)=map(_layout_int_stride,d)
+
+"""Simplify a layout while preserving offsets within its declared coordinate domain.
+
+For `BlockPad ∘ Layout`, an affine result exists when the sum of all bounded
+stride remainders cannot carry into another padding block. The proof uses the
+static nested shape, not assumptions about a GPU's lanes or matrix fragments.
+Runtime strides and domains that may carry retain the original composition.
+This is a construction-time transformation; it performs no per-access checks.
+"""
+simplify_layout(l)=l
+function simplify_layout(l::ComposedLayout{BlockPad{B,P},Layout{S,D}}) where {B,P,S,D}
+    P==0 && return l.inner
+    _layout_static_stride(D) || return l
+    _blockpad_remainder_span(S,D,B)<B || return l
+    strides=_blockpad_affine_stride(D,B,P)
+    _layout_machine_stride(strides) || return l
+    Layout(S,_layout_int_stride(strides))
+end
+
+"Composition of independent logical coordinate maps with a physical memory map."
+struct CoordinateLayout{Memory,Maps}
+    memory::Memory
+    maps::Maps
+end
+@inline (l::CoordinateLayout)(coord,runtime::Tuple=()) =
+    l.memory(map(m->m(coord,runtime),l.maps),runtime)
+layout_shape(l::CoordinateLayout)=layout_shape(first(l.maps))
+layout_size(l::CoordinateLayout)=_layout_size(layout_shape(l))
+layout_coords(l::CoordinateLayout,i::Integer)=_layout_coords(layout_shape(l),i)
+layout_inbounds(l::CoordinateLayout,c)=_coord_inbounds(layout_shape(l),c)
+function layout_span(l::CoordinateLayout,runtime::Tuple=())
+    all(s->s>=0,runtime) || throw(ArgumentError("negative runtime strides are not supported by this layout plan"))
+    maximum(l(i,runtime) for i in 0:layout_size(l)-1)+1
+end
+
+_layout_strides(::Layout{S,D}) where {S,D}=D
+function _weighted_layout_strides(strides::Tuple,weights::Tuple)
+    first(strides) isa Integer && return sum(map((d,w)->big(d)*w,strides,weights))
+    ntuple(i->_weighted_layout_strides(map(d->d[i],strides),weights),length(first(strides)))
+end
+
+"""Compose scalar coordinate maps into a physical layout over their common domain.
+
+All coordinate maps accept the same input coordinates. Their scalar outputs
+are the top-level logical coordinates of `memory`. Static affine memory axes
+and coordinate maps combine into one stride tree; blocked padding is then
+simplified when its domain proves there are no remainder carries. Other cases
+retain a callable composition with identical semantics. Runtime stride slots
+refer to the same runtime tuple in both memory and coordinate maps.
+"""
+function compose_coordinate_layout(memory,maps::Tuple)
+    isempty(maps) && throw(ArgumentError("coordinate composition requires at least one map"))
+    shape=layout_shape(first(maps))
+    all(m->layout_shape(m)==shape,maps) || throw(ArgumentError("coordinate maps must share an input domain"))
+    memoryshape=layout_shape(memory)
+    memoryshape isa Tuple && length(memoryshape)==length(maps) ||
+        throw(ArgumentError("coordinate map count must match physical layout modes"))
+    _compose_coordinate_layout(memory,maps)
+end
+_compose_coordinate_layout(memory,maps)=CoordinateLayout(memory,maps)
+function _compose_coordinate_layout(memory::Layout{S,D},maps) where {S,D}
+    all(x->x isa Integer,D) && all(m->m isa Layout && _layout_static_stride(_layout_strides(m)),maps) ||
+        return CoordinateLayout(memory,maps)
+    strides=_weighted_layout_strides(map(_layout_strides,maps),D)
+    _layout_machine_stride(strides) || return CoordinateLayout(memory,maps)
+    Layout(layout_shape(first(maps)),_layout_int_stride(strides))
+end
+function _compose_coordinate_layout(memory::ComposedLayout,maps)
+    simplify_layout(compose_layout(memory.outer,compose_coordinate_layout(memory.inner,maps)))
+end
+
 """Permute the top-level coordinate modes; does not rearrange stored values."""
 function permute_layout(::Layout{S,D},order::Tuple) where {S,D}
     S isa Tuple && sort(collect(order)) == collect(1:length(S)) ||

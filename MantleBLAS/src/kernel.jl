@@ -2,11 +2,11 @@
 
 struct GemmKernel{CFG} <: Function end
 
-function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=staging)
+function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=staging, multiply_body=nothing, store_body=nothing, shared_lengths=nothing, scratch_size=scratch_bytes(cfg), kloop_body=nothing, epilogue_body=nothing)
     p = params(cfg); AT = p.AT; I = p.I
     STM, STN, KA = p.STM, p.STN, p.KA
     BM, BN, BK = bm(cfg), bn(cfg), bk(cfg)
-    LA_, LB_ = smem_len(cfg, :A), smem_len(cfg, :B)
+    LA_, LB_ = shared_lengths===nothing ? (smem_len(cfg, :A),smem_len(cfg, :B)) : shared_lengths
     # Shared output can span both operands' former storage after the main loop.
     BBASE = SO ? p.ST * LA_ : 0
     st = smemtype(cfg)
@@ -20,7 +20,8 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=stagi
     setupB, fetchB, storeB = staging_emitter(cfg, :B, LB, modeB, TB)
     edgesetupA, edgefetchA, edgestoreA = p.EXACT ? (nothing, nothing, nothing) : staging_emitter(cfg, :A, LA, :guarded, TA)
     edgesetupB, edgefetchB, edgestoreB = p.EXACT ? (nothing, nothing, nothing) : staging_emitter(cfg, :B, LB, :guarded, TB)
-    multiplybody = quote
+    multiplybody = if multiply_body===nothing
+        quote
         Base.Cartesian.@nexprs $KA kt -> begin
             $(nexp(STM, :i, load_a_expr(AT, cfg)))
             Base.Cartesian.@nexprs $STN j -> begin
@@ -28,6 +29,9 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=stagi
                 Base.Cartesian.@nexprs $STM i -> c_i_j = mma($AT, a_i, b_j, c_i_j)
             end
         end
+    end
+    else
+        multiply_body
     end
     multiply(buf) = quote
         oA = $I($(buf * LA_)); oB = $I($(BBASE + buf * LB_))
@@ -38,7 +42,9 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=stagi
         off = $I($(BBASE + buf * LB_)); $storeB
     end
     @assert p.ST == 1 || p.EXACT "a double-buffered config must tile exactly"
-    kloop = if prefetch_staging(cfg)
+    kloop = if kloop_body!==nothing
+        kloop_body
+    elseif prefetch_staging(cfg)
         # Fetch the next block while the current shared tile is multiplied.
         # The final multiply does not need another shared-memory overwrite.
         quote
@@ -148,7 +154,7 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=stagi
     quote
         sA = KI.localmemory($st, Val(($(p.ST * (LA_ + (SO ? LB_ : 0))),)))
         $(SO ? :(sB = sA) : :(sB = KI.localmemory($st, Val(($(p.ST * LB_),)))))
-        $(scratch_bytes(cfg) > 0 ? :(sC = KI.localmemory(Float32, Val(($(scratch_bytes(cfg) ÷ 4),)))) : nothing)
+        $(scratch_size > 0 ? :(sC = KI.localmemory(Float32, Val(($(scratch_size ÷ 4),)))) : nothing)
         tid = (KI.get_local_id().x - 1) % $I
         # tile order: groups of G column blocks share a row block's A tile in cache
         nbm = (M + $I($(BM - 1))) ÷ $I($BM); nbn = (N + $I($(BN - 1))) ÷ $I($BN)
@@ -183,9 +189,11 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=stagi
         if kstart < K
             $kloop
         end
-        Base.Cartesian.@nexprs $STN j -> Base.Cartesian.@nexprs $STM i -> begin
-            $(SO ? shared_store_expr(cfg) : store_expr(AT, cfg))
-        end
+        $(epilogue_body===nothing ? quote
+            Base.Cartesian.@nexprs $STN j -> Base.Cartesian.@nexprs $STM i -> begin
+                $(store_body===nothing ? (SO ? shared_store_expr(cfg) : store_expr(AT, cfg)) : store_body)
+            end
+        end : epilogue_body)
         return nothing
     end
 end

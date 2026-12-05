@@ -76,5 +76,55 @@ function cpu()
         @test all(c->0<=c[1]<128 && 0<=c[2]<16,(a(t,v,f) for t=0:127,v=0:15,f=0:3))
         @test all(c->0<=c[1]<128 && 0<=c[2]<16,(b(t,v,f) for t=0:127,v=0:15,f=0:3))
     end
+    @testset "bounded affine composition" begin
+        # Expanded logical coordinate modes: row, wave, nested fragment,
+        # phase, column. Bounds prove that low parts sum to at most63.
+        raw=MB.Layout((16,2,(2,2),2,16),(64,1024,(32,2048),16,1))
+        blocked=MB.compose_layout(MB.BlockPad(64,8),raw)
+        simple=MB.simplify_layout(blocked)
+        @test simple===MB.Layout((16,2,(2,2),2,16),(72,1152,(32,2304),16,1))
+        @test isbitstype(typeof(simple))
+        @test MB.layout_shape(simple)==MB.layout_shape(blocked)
+        @test MB.layout_span(simple)==MB.layout_span(blocked)
+        @test all(i->simple(i)==blocked(i),0:MB.layout_size(raw)-1)
+        @test simple((Int32(3),Int32(1),Int32(2),Int32(1),Int32(7))) isa Int32
+        @test simple((3,1,2,1,7))==72*3+1152+2304+16+7
+        # Mixed residuals crossing a block cannot be folded independently.
+        carry=MB.compose_layout(MB.BlockPad(8,2),MB.Layout((4,4),(2,3)))
+        @test MB.simplify_layout(carry)===carry
+        runtime=MB.compose_layout(MB.BlockPad(8,2),MB.Layout((4,4),(1,MB.RuntimeStride(1))))
+        @test MB.simplify_layout(runtime)===runtime
+        @test MB.simplify_layout(MB.compose_layout(MB.BlockPad(8,0),runtime.inner))===runtime.inner
+        @test MB.simplify_layout(raw)===raw
+        overflow=MB.compose_layout(MB.BlockPad(1,1),MB.Layout(2,typemax(Int)))
+        @test MB.simplify_layout(overflow)===overflow
+        domain=(16,16,2,(2,2),2)
+        row=MB.Layout(domain,(2,0,32,(1,64),0))
+        column=MB.Layout(domain,(0,1,0,(0,0),16))
+        memory=MB.compose_layout(MB.BlockPad(64,8),MB.Layout((128,32),(32,1)))
+        composed=MB.compose_coordinate_layout(memory,(row,column))
+        @test composed===MB.Layout(domain,(72,1,1152,(32,2304),16))
+        @test all(i->composed(i)==memory((row(i),column(i))),0:MB.layout_size(row)-1)
+        @test composed((Int32(1),Int32(2),Int32(1),Int32(3),Int32(1))) isa Int32
+        dynamicmemory=MB.Layout((128,32),(MB.RuntimeStride(1),1))
+        dynamic=MB.compose_coordinate_layout(dynamicmemory,(row,column))
+        @test dynamic isa MB.CoordinateLayout
+        @test all(i->dynamic(i,(40,))==dynamicmemory((row(i),column(i)),(40,)),0:MB.layout_size(row)-1)
+        @test MB.layout_span(dynamic,(40,))==maximum(dynamic(i,(40,)) for i in 0:MB.layout_size(row)-1)+1
+        nestedmemory=MB.Layout(((2,64),32),((1,5),700))
+        nested=MB.compose_coordinate_layout(nestedmemory,(row,column))
+        @test nested isa MB.CoordinateLayout
+        @test all(i->nested(i)==nestedmemory((row(i),column(i))),0:MB.layout_size(row)-1)
+        @test_throws ArgumentError MB.compose_coordinate_layout(memory,())
+        @test_throws ArgumentError MB.compose_coordinate_layout(memory,(row,))
+        @test_throws ArgumentError MB.compose_coordinate_layout(memory,(row,MB.Layout((1,),(1,))))
+        # Independent small-domain enumeration exercises multiple block sizes,
+        # zero strides, exact-boundary remainders and nested coordinate modes.
+        for block in (2,4,8),pad in (1,3),d1 in 0:8,d2 in 0:8
+            original=MB.compose_layout(MB.BlockPad(block,pad),MB.Layout(((2,2),3),((d1,2d1),d2)))
+            reduced=MB.simplify_layout(original)
+            @test all(i->reduced(i)==original(i),0:11)
+        end
+    end
 end
 end

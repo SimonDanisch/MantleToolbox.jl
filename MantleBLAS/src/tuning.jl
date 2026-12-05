@@ -12,8 +12,9 @@ Tuning writes to a separate output with the same strides as `C`; it preserves `C
 `A`, and `B`. It measures the complete default operation (α=1, β=0, no epilogue),
 including any split-K reduction. Matrix-vector tuning is not supported. It can
 compile many kernels, so call it explicitly when a shape will be reused. `configs`
-restricts the search to a supplied collection of configurations or explicit
-execution choices. Legal guarded and exact candidates are both measured.
+restricts the search to a supplied collection of configurations, GemmPlans or
+explicit execution choices. Plans are preserved unchanged and tested against
+the actual operation and backend capabilities. Legal guarded and exact candidates are both measured.
 
 With `cache=true`, install the winner for ordinary `gemm!` calls on the same
 device, shape, types, strides, offsets and alignment class. It applies only to
@@ -34,13 +35,11 @@ function tune(C, A, B; configs=nothing, rounds::Int=5, target_seconds::Real=0.01
     layouts = inputlayouts(A, B)
     available = configs === nothing ?
         tuningcandidates(caps, M, N, K, eltype(A), eltype(B), eltype(C); layouts) : collect(configs)
-    pool = tuningchoices(available, caps, M, N, K, eltype(A), eltype(B);
-                         layouts, guarded_output=guardedoutput(output),
-                         workgroup_bound_supported=Mantle.supports_workgroup_bound(dev))
+    pool = operation_tuningchoices(available,dev,C,A,B,M,N,K)
     isempty(pool) && throw(ArgumentError("no supplied GEMM configurations fit this operation"))
     trials = []
     for choice in pool
-        cfg, splits = choice.config, choice.splits
+        cfg, splits = execution_recipe(choice), choice.splits
         launches = if splits > 1
             P = partials(dev, M, N, splits)
             [launch(cfg, C, A, B; splits, partials=P, workgroup_bound=choice.workgroup_bound), reduce_launch(C, P)]

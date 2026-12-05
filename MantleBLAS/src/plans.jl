@@ -19,7 +19,7 @@ TraversalPlan(; group=1, stagger=0, stagger_stride=0) = TraversalPlan{group,stag
 
 traversal_params(::TraversalPlan{G,S,D}) where {G,S,D} = (;group=G,stagger=S,stagger_stride=D)
 
-struct GemmPlan{Config,A,B,Matrix,Pipeline,Traversal}
+struct GemmPlan{Config,A,B,Matrix,Pipeline,Traversal,Storage}
     copy_a::A
     copy_b::B
     matrix::Matrix
@@ -27,11 +27,14 @@ struct GemmPlan{Config,A,B,Matrix,Pipeline,Traversal}
     traversal::Traversal
 end
 plan_config(::GemmPlan{C}) where C = C
+plan_storage(::GemmPlan{C,A,B,M,P,T,S}) where {C,A,B,M,P,T,S} = S
+plan_smem_len(plan,op) = plan_storage(plan)[op===:A ? 1 : 2]÷sharedwidth(plan_config(plan))
 function GemmPlan(cfg::Type{<:Config}, a::CopyPlan, b::CopyPlan;
                   matrix=MatrixPlan(atomof(cfg);replication=(params(cfg).STM,params(cfg).STN,params(cfg).KA)),
                   pipeline=PipelinePlan(buffers=params(cfg).ST,phases=params(cfg).KA,
-                      prefetch=prefetch_staging(cfg)), traversal=TraversalPlan(group=params(cfg).G))
-    GemmPlan{cfg,typeof(a),typeof(b),typeof(matrix),typeof(pipeline),typeof(traversal)}(
+                      prefetch=prefetch_staging(cfg)), traversal=TraversalPlan(group=params(cfg).G),
+                  storage_elements=(smem_len(cfg,:A)*sharedwidth(cfg),smem_len(cfg,:B)*sharedwidth(cfg)))
+    GemmPlan{cfg,typeof(a),typeof(b),typeof(matrix),typeof(pipeline),typeof(traversal),storage_elements}(
         a,b,matrix,pipeline,traversal)
 end
 
@@ -71,10 +74,10 @@ end
 Base.showerror(io::IO,e::UnsupportedPlan)=print(io,"unsupported GEMM plan: ",e.reason)
 
 "Exact reference memory maps and matrix/pipeline requirements; not an approximation."
-function reference_plan(; depth=32, buffers=1, group=8, stagger=depth==32 ? 32 : 0)
+function reference_plan(; depth=32, buffers=1, group=8, stagger=depth==32 ? 32 : 0, exact=true)
     buffers==1 || throw(UnsupportedPlan("reference double-buffer placement requires explicit storage offsets"))
     depth in (16,32) || throw(ArgumentError("reference depth must be 16 or 32"))
-    cfg=Config{Coop,4,4,2,2,depth÷16,(0,1),true,group,Int32,Pipeline{buffers,true,true}}
+    cfg=Config{Coop,4,4,2,2,depth÷16,(0,1),exact,group,Int32,Pipeline{buffers,true,true}}
     base=GemmPlan(cfg)
     width=depth÷4
     amap=depth==16 ? LogicalMap(Layout(((32,4),4,4),((4,512),1,128)),(128,16)) :
@@ -82,13 +85,14 @@ function reference_plan(; depth=32, buffers=1, group=8, stagger=depth==32 ? 32 :
     bmap=LogicalMap(Layout((((4,8),4),width,4),(((128*width,1),32),128,8)),(128,depth))
     shared_a=Layout((128,depth),(1,128))
     shared_b=compose_layout(BlockPad(64,8),Layout((128,depth),(depth,1)))
-    a=CopyPlan(amap,base.copy_a.source,shared_a;width=width,alignment_bytes=16)
-    b=CopyPlan(bmap,base.copy_b.source,shared_b;width=width,alignment_bytes=16)
+    a=CopyPlan(amap,base.copy_a.source,shared_a;width=width,alignment_bytes=2width)
+    b=CopyPlan(bmap,base.copy_b.source,shared_b;width=width,alignment_bytes=2width)
     atom_a=LogicalMap(Layout((((16,2),(2,2)),16,4),(((4,0),(64,0)),128,1)),(128,16))
     atom_b=LogicalMap(Layout((((16,2),(2,2)),16,(2,2)),(((2,0),(0,32)),128,(1,64))),(128,16))
     atom_c=LogicalMap(Layout((((16,2),(2,2)),8,(4,(2,2))),
         (((4,256),(64,4096)),512,(1,(128,8192)))),(128,128))
     GemmPlan(cfg,a,b;matrix=MatrixPlan(Coop;replication=(4,4,depth÷16),orientation=:transpose_product,interleave=(4,2),ownership=(atom_a,atom_b,atom_c)),
-        pipeline=PipelinePlan(buffers=buffers,phases=depth÷16,operand_slots=1,prefetch=true),
-        traversal=TraversalPlan(group=group,stagger=stagger,stagger_stride=256))
+        pipeline=PipelinePlan(buffers=buffers,phases=depth÷16,operand_slots=1,prefetch=exact),
+        traversal=TraversalPlan(group=group,stagger=stagger,stagger_stride=stagger==0 ? 0 : 256),
+        storage_elements=(128*depth,128*depth+8*(128*depth÷64)))
 end

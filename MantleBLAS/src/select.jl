@@ -3,25 +3,37 @@
 """
     ExecutionChoice(config, splits; workgroup_bound=nothing)
 
-A kernel configuration and its measured split-K count. Entries of this type in
+A Config type or immutable GemmPlan and its measured split-K count. Entries of this type in
 `gemm!(...; ranking=...)` keep both choices exactly; an entry that is illegal for
 the current operation is skipped. Plain `Config` entries retain heuristic
 splitting and layout adaptation. `workgroup_bound` is an optional compiler maximum,
 separate from the actual launch size; `nothing` preserves compiler defaults.
-Timing rankings apply to the operation measured.
+Timing rankings apply to the operation measured. The `.config` field preserves
+the supplied recipe; internal preparation metadata is not part of choice identity.
 """
-struct ExecutionChoice{C<:Config}
-    config::Type{C}
+struct ExecutionChoice{Recipe,Proof}
+    config::Recipe
     splits::Int
     workgroup_bound::Union{Nothing,Int}
-    function ExecutionChoice(config::Type{C}, splits::Integer;
-                             workgroup_bound::Union{Nothing,Integer}=nothing) where {C<:Config}
+    prepared::Proof
+    function ExecutionChoice{R,P}(recipe,splits,bound,proof) where {R,P}
         splits >= 1 || throw(ArgumentError("splits must be positive"))
-        workgroup_bound === nothing || workgroup_bound > 0 ||
-            throw(ArgumentError("workgroup_bound must be positive"))
-        new{C}(config, Int(splits), workgroup_bound === nothing ? nothing : Int(workgroup_bound))
+        bound === nothing || bound > 0 || throw(ArgumentError("workgroup_bound must be positive"))
+        new{R,P}(recipe,Int(splits),bound===nothing ? nothing : Int(bound),proof)
     end
 end
+ExecutionChoice(config::Type{C},splits::Integer;workgroup_bound::Union{Nothing,Integer}=nothing) where {C<:Config} =
+    ExecutionChoice{Type{C},Nothing}(config,splits,workgroup_bound,nothing)
+ExecutionChoice(plan::GemmPlan,splits::Integer;workgroup_bound::Union{Nothing,Integer}=nothing) =
+    ExecutionChoice{typeof(plan),Nothing}(plan,splits,workgroup_bound,nothing)
+Base.:(==)(a::ExecutionChoice,b::ExecutionChoice) =
+    a.config==b.config && a.splits==b.splits && a.workgroup_bound==b.workgroup_bound
+Base.isequal(a::ExecutionChoice,b::ExecutionChoice) =
+    isequal(a.config,b.config) && a.splits==b.splits && isequal(a.workgroup_bound,b.workgroup_bound)
+Base.hash(c::ExecutionChoice,h::UInt) = hash((c.config,c.splits,c.workgroup_bound),h)
+execution_recipe(choice::ExecutionChoice)=choice.prepared===nothing ? choice.config : choice.prepared
+recipe_config(c::Type{<:Config})=c
+recipe_config(p::GemmPlan)=plan_config(p)
 
 """Default instruction from the device's fp16-to-fp32 matrix table, or scalar FMA."""
 function atomfor(caps, ::Type{Ta}, ::Type{Tb}) where {Ta,Tb}
@@ -351,7 +363,7 @@ function executionconfig(cfg, caps, M, N, K, Ta, Tb, guarded_output)
 end
 
 "Whether an explicit execution choice can run unchanged for this operation."
-function executionlegal(choice::ExecutionChoice, caps, M, N, K, Ta, Tb, guarded_output;
+function executionlegal(choice::ExecutionChoice{<:Type{<:Config}}, caps, M, N, K, Ta, Tb, guarded_output;
                         workgroup_bound_supported=false)
     cfg, splits = choice.config, choice.splits
     bound = choice.workgroup_bound
@@ -402,7 +414,7 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
         return C
     end
     choice = selectexecution(dev,C,A,B,M,N,K; α,β,bias,epi,ranking)
-    cfg, splits = choice.config, choice.splits
+    cfg, splits = execution_recipe(choice), choice.splits
     if splits > 1
         P = partials(dev, M, N, splits)
         runlaunches!(dev, [launch(cfg, C, A, B; splits, partials = P, workgroup_bound=choice.workgroup_bound),
@@ -414,6 +426,12 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
 end
 
 function selectexecution(dev,C,A,B,M,N,K; α=1f0,β=0f0,bias=nothing,epi=identity,ranking=nothing)
+    if ranking !== nothing
+        # A stateful iterator must be consumed once, not by both plan detection
+        # and selection. Existing tuple/vector rankings keep their fast path.
+        ranking=reusable_ranking(ranking)
+        has_plan_ranking(ranking) && return select_plan_ranking(dev,C,A,B,M,N,K,ranking;α,β,bias,epi)
+    end
     output = gemmstrides(C)
     guarded_output = guardedoutput(output, β)
     layouts = inputlayouts(A, B)

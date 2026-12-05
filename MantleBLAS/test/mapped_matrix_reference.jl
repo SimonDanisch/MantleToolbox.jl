@@ -1,0 +1,186 @@
+module MappedMatrixReferenceTests
+using Test, LinearAlgebra
+using Random, Mantle
+import KernelInterface as KI
+import MantleBLAS as MB
+
+# Independent equations from the pinned SourceSwap=1 reference. These tests
+# exercise production logical maps, not native lane/component reconstruction.
+expected_m(wm,i,physical_column)=64wm+4physical_column+i
+expected_n(wn,j,physical_row)=32wn+2physical_row+(j%2)+64*(j÷2)
+
+function cpu(B=MB)
+    @testset "Mapped reference operand coordinates" begin
+        for depth in (16,32)
+            la=B.Layout((128,depth),(1,128))
+            lb=B.compose_layout(B.BlockPad(64,8),B.Layout((128,depth),(depth,1)))
+            ca=B.reference_operand_layout(la,:A)
+            cb=B.reference_operand_layout(lb,:B)
+            @test ca isa B.Layout
+            @test cb isa B.Layout
+            @test B.layout_shape(ca)==B.layout_shape(cb)==((2,8),16,2,(2,2),depth÷16)
+            for wave in 0:3,fragment in 0:3,phase in 0:depth÷16-1
+                ma=B.ReferenceAMap(la,Int32(wave%2),Int32(fragment),Int32(phase),Int32(256))
+                mb=B.ReferenceBMap(lb,Int32(wave÷2),Int32(fragment),Int32(phase),Int32(512))
+                @test all(ma(r,c)==256+expected_m(wave%2,fragment,c)+128*(16phase+r)
+                          for r in 0:15,c in 0:15)
+                @test all(begin
+                    dense=(16phase+c)+depth*expected_n(wave÷2,fragment,r)
+                    mb(r,c)==512+dense+8*(dense÷64)
+                end for r in 0:15,c in 0:15)
+                @test ma(Int32(1),Int32(2)) isa Int32
+                @test mb(Int32(1),Int32(2)) isa Int32
+                generic_a=B.MatrixMemoryMap(ca,(Int32(wave%2),Int32(fragment),Int32(phase)),Int32(256))
+                generic_b=B.MatrixMemoryMap(cb,(Int32(wave÷2),Int32(fragment),Int32(phase)),Int32(512))
+                @test all(generic_a(r,c)==ma(r,c) for r in 0:15,c in 0:15)
+                @test all(generic_b(r,c)==mb(r,c) for r in 0:15,c in 0:15)
+                @test generic_a(Int32(1),Int32(2)) isa Int32
+                @test generic_b(Int32(1),Int32(2)) isa Int32
+            end
+            wide=B.MatrixMemoryMap(cb,(Int64(1),Int64(3),Int64(depth÷16-1)),Int64(1)<<32)
+            reference=B.ReferenceBMap(lb,Int64(1),Int64(3),Int64(depth÷16-1),Int64(1)<<32)
+            @test all(wide(r,c)==reference(r,c) for r in 0:15,c in 0:15)
+            @test wide(Int32(1),Int32(2)) isa Int64
+        end
+    end
+    @testset "Mapped output, bias, tails and large offsets" begin
+        offsets=Int[]
+        for wave in 0:3,i in 0:3,j in 0:3
+            cm=B.ReferenceCMap(Int64(0),Int64(0),Int64(wave%2),Int64(wave÷2),
+                              Int64(i),Int64(j),Int64(5),Int64(1),Int64(137))
+            bias=B.ReferenceBiasMap(cm)
+            mask=B.ReferenceBounds(cm,Int64(119),Int64(113))
+            @test all(B.matrix_coordinates(cm,r,c)==(expected_m(wave%2,i,c),expected_n(wave÷2,j,r))
+                      for r in 0:15,c in 0:15)
+            @test all(bias(r,c)==expected_m(wave%2,i,c) for r in 0:15,c in 0:15)
+            @test all(mask(r,c)==(expected_m(wave%2,i,c)<119 && expected_n(wave÷2,j,r)<113)
+                      for r in 0:15,c in 0:15)
+            append!(offsets,(cm(r,c) for r in 0:15,c in 0:15))
+        end
+        @test length(unique(offsets))==128*128
+        @test Set(offsets)==Set(5+m+137n for m in 0:127,n in 0:127)
+        wide=B.ReferenceCMap(Int64(0),Int64(0),Int64(0),Int64(0),Int64(0),Int64(0),
+                            Int64(1)<<30,Int64(1),Int64(137))
+        @test wide(Int32(1),Int32(1))==(Int64(1)<<30)+4+274
+        @test 2*wide(Int32(1),Int32(1))>typemax(Int32)
+        @test wide(Int32(1),Int32(1)) isa Int64
+        # Four fragments, not four components of one fragment, form the reference
+        # fp16 store group. The adapter may exploit this without exposing lanes.
+        maps=ntuple(i->B.ReferenceCMap(Int64(0),Int64(0),Int64(0),Int64(0),
+            Int64(i-1),Int64(0),Int64(0),Int64(1),Int64(128)),4)
+        @test all(maps[i](r,c)==maps[1](r,c)+i-1 for i in 1:4,r in 0:15,c in 0:15)
+    end
+    @testset "Transposed physical product preserves logical GEMM" begin
+        depth=32
+        # Integer fractions are exactly representable in half, with signed,
+        # nonsymmetric inputs so swapping or transposing a logical axis fails.
+        a=[Float32(mod(3m+5k,17)-8)/16 for m in 0:127,k in 0:depth-1]
+        b=[Float32(mod(7k+11n,19)-9)/16 for k in 0:depth-1,n in 0:127]
+        la=B.Layout((128,depth),(1,128))
+        lb=B.compose_layout(B.BlockPad(64,8),B.Layout((128,depth),(depth,1)))
+        sa=zeros(Float32,B.layout_span(la)); sb=zeros(Float32,B.layout_span(lb))
+        for m in 0:127,k in 0:depth-1; sa[la((m,k))+1]=a[m+1,k+1]; end
+        for n in 0:127,k in 0:depth-1; sb[lb((n,k))+1]=b[k+1,n+1]; end
+        actual=zeros(Float32,128*128)
+        for wave in 0:3,i in 0:3,j in 0:3
+            physical=zeros(Float32,16,16)
+            for phase in 0:1
+                ma=B.ReferenceAMap(la,Int32(wave%2),Int32(i),Int32(phase),Int32(0))
+                mb=B.ReferenceBMap(lb,Int32(wave÷2),Int32(j),Int32(phase),Int32(0))
+                # Physical A = logical B transpose; physical B = logical A transpose.
+                for c in 0:15,r in 0:15,k in 0:15
+                    physical[r+1,c+1]=muladd(sb[mb(r,k)+1],sa[ma(k,c)+1],physical[r+1,c+1])
+                end
+            end
+            cm=B.ReferenceCMap(Int64(0),Int64(0),Int64(wave%2),Int64(wave÷2),
+                Int64(i),Int64(j),Int64(0),Int64(1),Int64(128))
+            for c in 0:15,r in 0:15; actual[cm(r,c)+1]=physical[r+1,c+1]; end
+        end
+        @test reshape(actual,128,128)==a*b
+        prior=[Float32(m-n)/1024 for m in 0:127,n in 0:127]
+        bias=Float32.(0:127)./256
+        # Logical-half conversion precedes the epilogue, matching the API.
+        epi(x)=x*x
+        expected=epi.(Float16.(0.75f0.*(a*b).+0.25f0.*prior.+bias))
+        @test epi.(Float16.(0.75f0.*reshape(actual,128,128).+0.25f0.*prior.+bias))==expected
+    end
+end
+
+function upload(d,x)
+    uploaded=KI.allocate(d,eltype(x),size(x))
+    copyto!(uploaded,x)
+    uploaded
+end
+
+function gpu_case(d,p,shape;output=Float32,ta=false,tb=false,β=.25f0,offset=true,splits=1)
+    m,n,k=shape; α=.75f0; epi=abs
+    cfg=MB.plan_config(p)
+    bytes=MB.params(cfg).ST*sum(MB.plan_storage(p))*sizeof(MB.stagingtype(cfg))+MB.plan_scratch_bytes(p)
+    if bytes>Mantle.caps(d).sharedbudget || MB.wgsize(cfg)>Mantle.caps(d).workgrouplimit
+        @test_skip bytes<=Mantle.caps(d).sharedbudget && MB.wgsize(cfg)<=Mantle.caps(d).workgrouplimit
+        return nothing
+    end
+    rng=MersenneTwister(3100+m+n+k)
+    ah=Float16.(rand(rng,Float32,m,k).-0.5f0)
+    bh=Float16.(rand(rng,Float32,k,n).-0.5f0)
+    ch=output.(rand(rng,Float32,m,n).-0.5f0)
+    bias_h=rand(rng,Float32,m).-0.5f0
+    ar=upload(d,ta ? permutedims(ah) : ah); br=upload(d,tb ? permutedims(bh) : bh)
+    a=ta ? transpose(ar) : ar; b=tb ? transpose(br) : br
+    bias=upload(d,bias_h)
+    storage=KI.allocate(d,output,(m*n+2,)); fill!(storage,output(-7))
+    c=offset ? reshape(view(storage,2:m*n+1),m,n) : KI.allocate(d,output,(m,n))
+    copyto!(c,ch)
+    if splits==1
+        Mantle.runlaunches!(d,(MB.launch(p,c,a,b;α,β,bias,epi,static=false),))
+    else
+        partial=MB.partials(d,m,n,splits)
+        main=MB.launch(p,c,a,b;splits,partials=partial,static=false)
+        reduce=MB.reduce_launch(c,partial;α,β,bias,epi)
+        Mantle.runlaunches!(d,(main,reduce))
+    end
+    KI.synchronize(d)
+    expected=epi.(output.(α.*(Float32.(ah)*Float32.(bh)).+β.*Float32.(ch).+bias_h))
+    tolerance=output===Float16 ? .0015 : 3e-5
+    @test isapprox(Float32.(Array(c)),Float32.(expected);rtol=tolerance,atol=2e-5)
+    offset && (@test Array(storage)[[1,end]]==[output(-7),output(-7)])
+    @test Array(ar)==(ta ? permutedims(ah) : ah)
+    @test Array(br)==(tb ? permutedims(bh) : bh)
+    nothing
+end
+
+function gpu(d)
+    supported=KI.supports_coopmat_mapped(d,KI.MatrixShape(Float16,Float32,16,16,16,KI.SubgroupScope()))
+    @testset "Mapped reference backend $(typeof(d))" begin
+        if !supported
+            @test_skip supported
+            return nothing
+        end
+        exact=MB.reference_plan(depth=16,stagger=0)
+        guarded=MB.reference_plan(depth=16,stagger=0,exact=false)
+        @testset "K16 exact $output $ta $tb" for output in (Float16,Float32),ta in (false,true),tb in (false,true)
+            gpu_case(d,exact,(128,128,64);output,ta,tb)
+        end
+        @testset "K16 ragged $output" for output in (Float16,Float32)
+            gpu_case(d,guarded,(137,131,35);output,ta=true,tb=true)
+        end
+        @testset "K16 zero K" begin
+            gpu_case(d,guarded,(17,13,0))
+        end
+        @testset "K16 split K" begin
+            gpu_case(d,exact,(128,128,64);splits=3)
+        end
+        @testset "K32 layout only exact=$isexact" for isexact in (false,true)
+            original=MB.reference_plan(depth=32,stagger=0,exact=isexact)
+            # This explicit two-slot control isolates the mapped layout from
+            # the bounded one-slot operand schedule.
+            p=MB.GemmPlan(MB.plan_config(original),original.copy_a,original.copy_b;
+                matrix=original.matrix,traversal=original.traversal,
+                pipeline=MB.PipelinePlan(buffers=1,phases=2,operand_slots=2,prefetch=isexact),
+                storage_elements=MB.plan_storage(original))
+            gpu_case(d,p,isexact ? (128,128,64) : (137,131,35);output=isexact ? Float16 : Float32)
+        end
+    end
+    nothing
+end
+end

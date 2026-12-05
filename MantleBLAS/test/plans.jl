@@ -8,6 +8,30 @@ struct PlanSmokeDevice <: Mantle.Device end
 struct PlanSmokeAllocation <: Exception end
 Mantle.caps(::PlanSmokeDevice)=Mantle.DeviceCaps(true,16,32,32,65536,1024,20,32)
 KI.allocate(::PlanSmokeDevice,::Type{T},dims::Tuple) where T = throw(PlanSmokeAllocation())
+struct PlanHostDevice <: Mantle.Device
+    limits::Mantle.DeviceCaps
+    mapped::Bool
+    phase_boundary::Bool
+end
+PlanHostDevice(limits,mapped)=PlanHostDevice(limits,mapped,false)
+Mantle.caps(d::PlanHostDevice)=d.limits
+Mantle.address_index_type(::Type{PlanHostDevice})=Int64
+KI.supports_coopmat_mapped(d::PlanHostDevice,::KI.MatrixShape)=d.mapped
+KI.supports_compiler_phase_boundary(d::PlanHostDevice)=d.phase_boundary
+struct PlanHostArray{T} <: AbstractMatrix{T}
+    dims::Tuple{Int,Int}
+    steps::Tuple{Int,Int}
+    offset::Int
+    alignment::Int
+    device::PlanHostDevice
+end
+PlanHostArray(::Type{T},dims,d;steps=(1,dims[1]),offset=1,alignment=16) where T =
+    PlanHostArray{T}(dims,steps,offset,alignment,d)
+Base.size(a::PlanHostArray)=a.dims
+Base.getindex(::PlanHostArray,args...)=error("host launch tests must not access array data")
+Mantle.gemmstrides(a::PlanHostArray)=(a,a.offset,a.steps...)
+Mantle.basealignment(a::PlanHostArray)=a.alignment
+Mantle.KernelAbstractions.get_backend(a::PlanHostArray)=a.device
 function cpu()
     @testset "GEMM plan lowering contracts" begin
         cfg=B.Config{B.Coop,4,4,2,2,1,(0,1),true,2,Int32,B.Pipeline{1,true,true}}
@@ -44,7 +68,7 @@ function cpu()
             @test length(Set(cmap(t,v,f) for t in 0:127,v in 0:7,f in 0:15))==128*128
             @test B.validate_copy(ref.copy_a;runtime_strides=(1,128))
             @test B.validate_copy(ref.copy_b;runtime_strides=(depth,1))
-            @test_throws B.UnsupportedPlan B.validate_plan(ref)
+            @test B.validate_plan(ref)
         end
         @test_throws B.UnsupportedPlan B.reference_plan(buffers=2)
         badsource=B.compose_layout(B.BlockPad(128*16,8),p.copy_a.source)
@@ -54,6 +78,62 @@ function cpu()
         # submitting GPU work. In particular, its local B operand must not shadow
         # the module namespace used by fitsdevice/plan construction.
         @test_throws PlanSmokeAllocation checkcase(PlanSmokeDevice(),cfg,(1,1,1))
+    end
+end
+
+"Host descriptor construction only; fake arrays cannot allocate, read or submit GPU work."
+function host_launch()
+    caps=Mantle.DeviceCaps(true,16,32,32,65536,1024,20,32)
+    d=PlanHostDevice(caps,true)
+    cfg=B.Config{B.Coop,4,4,2,2,1,(0,1),true,2,Int32,B.Pipeline{1,true,true}}
+    p=B.GemmPlan(cfg)
+    a=PlanHostArray(Float16,(128,64),d)
+    b=PlanHostArray(Float16,(64,128),d)
+    c=PlanHostArray(Float16,(128,128),d)
+    @testset "Plan host construction and validation" begin
+        for na in (false,true),nb in (false,true),offset in (1,2)
+            aa=PlanHostArray(Float16,(128,64),d;steps=(1,na ? 128 : 1<<30),offset)
+            bb=PlanHostArray(Float16,(64,128),d;steps=(1,nb ? 64 : 1<<30),offset)
+            old=B.launch(cfg,c,aa,bb;static=false,workgroup_bound=256)
+            planned=B.launch(p,c,aa,bb;static=false,workgroup_bound=256)
+            @test planned.args===old.args
+            @test (planned.ndrange,planned.group,planned.workgroup_bound)==(old.ndrange,old.group,old.workgroup_bound)
+            @test typeof(planned.kern)===B.PlannedGemmKernel{p,na,nb,Int64}
+        end
+        @test_throws DimensionMismatch B.launch(p,c,a,PlanHostArray(Float16,(63,128),d))
+        @test_throws ArgumentError B.launch(p,c,a,b;splits=0)
+        @test_throws ArgumentError B.launch(cfg,c,a,b;β=.5f0)
+        @test_throws ArgumentError B.launch(p,c,a,b;β=.5f0)
+        misaligned=PlanHostArray(Float16,(128,128),d;offset=2)
+        @test_throws ArgumentError B.launch(cfg,misaligned,a,b)
+        @test_throws ArgumentError B.launch(p,misaligned,a,b)
+        @test_throws B.UnsupportedPlan B.launch(p,c,PlanHostArray(Float16,(128,64),d;steps=(1,-128)),b)
+        @test_throws B.UnsupportedPlan B.launch(p,c,PlanHostArray(Float16,(128,64),d;steps=(1,Int(typemax(Int32))+1)),b)
+        small=PlanHostDevice(Mantle.DeviceCaps(caps;sharedbudget=1024),true)
+        @test_throws ArgumentError B.launch(p,PlanHostArray(Float16,(128,128),small),
+            PlanHostArray(Float16,(128,64),small),PlanHostArray(Float16,(64,128),small))
+        mapped=B.reference_plan(depth=16,stagger=0)
+        accepted=B.launch(mapped,misaligned,a,b;β=.5f0,static=false)
+        @test accepted.args[end]==.5f0
+        @test accepted.args[10]===Val(false)
+        @test_throws ArgumentError B.launch(mapped,PlanHostArray(Float64,(128,128),d),a,b)
+        unavailable=PlanHostDevice(caps,false)
+        @test_throws B.UnsupportedPlan B.launch(mapped,PlanHostArray(Float16,(128,128),unavailable),
+            PlanHostArray(Float16,(128,64),unavailable),PlanHostArray(Float16,(64,128),unavailable))
+        bounded=B.reference_plan(depth=32,stagger=0)
+        @test B.validate_plan(bounded)
+        @test_throws B.UnsupportedPlan B.launch(bounded,c,a,b;static=false)
+        qualified=PlanHostDevice(caps,true,true)
+        boundedlaunch=B.launch(bounded,PlanHostArray(Float16,(128,128),qualified),
+            PlanHostArray(Float16,(128,64),qualified),PlanHostArray(Float16,(64,128),qualified);static=false)
+        @test typeof(boundedlaunch.kern).parameters[1]===bounded
+        staggered=B.reference_plan(depth=32)
+        @test_throws B.UnsupportedPlan B.launch(staggered,PlanHostArray(Float16,(128,128),qualified),
+            PlanHostArray(Float16,(128,256),qualified),PlanHostArray(Float16,(256,128),qualified);splits=2)
+        # 8-byte copy eligibility uses actual declared alignment and tile origins.
+        copy=mapped.copy_a
+        @test first(B.plan_copy_access_static(Val(copy),(1,128),8,1,Float16))
+        @test !first(B.plan_copy_access_static(Val(copy),(1,128),8,2,Float16))
     end
 end
 

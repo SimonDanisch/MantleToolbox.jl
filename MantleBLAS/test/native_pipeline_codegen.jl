@@ -1,0 +1,141 @@
+module NativePipelineCodegenTests
+using Test
+using Mantle, MantleBLAS
+import KernelInterface as KI
+const MB=MantleBLAS
+
+# Offline contract: a bounded two-phase recipe must retain its compiler boundary.
+# This fixture uses only KI operations; the backend selects instruction lowering.
+struct PhaseKernel{Hint} <: Function end
+@generated function (::PhaseKernel{Hint})(C,A,B) where Hint
+    plan=MB.reference_plan(depth=32)
+    la=QuoteNode(plan.copy_a.destination);lb=QuoteNode(plan.copy_b.destination)
+    phases=Expr(:block)
+    for phase in 0:1
+        for i in 0:3
+            a=Symbol(:a_,i)
+            push!(phases.args,quote
+                map_a=MB.ReferenceAMap($la,wave%Int32(2),Int32($i),Int32($phase),Int32(0))
+                $a=KI.coopmat_load_mapped(KI.AcceleratedMatrix{Float16,16,16,KI.MatrixB},
+                    pointer(sA),map_a)
+            end)
+        end
+        for j in 0:3
+            b=Symbol(:b_,j)
+            push!(phases.args,quote
+                map_b=MB.ReferenceBMap($lb,wave÷Int32(2),Int32($j),Int32($phase),Int32(0))
+                $b=KI.coopmat_load_mapped(KI.AcceleratedMatrix{Float16,16,16,KI.MatrixA},
+                    pointer(sB),map_b)
+            end)
+        end
+        for j in 0:3,i in 0:3
+            c=Symbol(:c_,i,:_,j);a=Symbol(:a_,i);b=Symbol(:b_,j)
+            push!(phases.args,:($c=muladd($b,$a,$c)))
+        end
+        Hint && phase==0 && push!(phases.args,:(KI.compiler_phase_boundary()))
+    end
+    init=Expr(:block);store=Expr(:block)
+    for j in 0:3,i in 0:3
+        c=Symbol(:c_,i,:_,j)
+        push!(init.args,:($c=KI.coopmat_zero(KI.AcceleratedMatrix{Float32,16,16,KI.Accumulator})))
+        push!(store.args,quote
+            map_c=MB.ReferenceCMap(Int32(0),Int32(0),wave%Int32(2),wave÷Int32(2),
+                Int32($i),Int32($j),Int32(0),Int32(1),Int32(128))
+            KI.coopmat_store_mapped(pointer(C),$c,map_c)
+        end)
+    end
+    quote
+        sA=KI.localmemory(Float16,Val((4096,)))
+        sB=KI.localmemory(Float16,Val((4608,)))
+        tid=(KI.get_local_id().x-1)%Int32;wave=tid÷Int32(32)
+        for q in Int32(0):Int32(31)
+            idx=tid+Int32(128)*q+Int32(1)
+            @inbounds sA[idx]=A[idx]
+        end
+        for q in Int32(0):Int32(35)
+            idx=tid+Int32(128)*q+Int32(1)
+            @inbounds sB[idx]=B[idx]
+        end
+        KI.barrier(KI.LOCAL_MEM_FENCE)
+        $init
+        $phases
+        $store
+        nothing
+    end
+end
+
+function llvm_phase_loads(ir)
+    definitions=Dict{String,Vector{String}}(); positions=Dict{String,Int}()
+    loads=Set{String}(); products=Vector{Vector{String}}(); boundary=0
+    for (line,text) in enumerate(split(ir,'\n'))
+        assignment=match(r"^\s*(%[-\w.]+) = (.*)",text)
+        if assignment!==nothing
+            name,rhs=assignment.captures
+            definitions[name]=[m.match for m in eachmatch(r"%[-\w.]+",rhs)]
+            positions[name]=line
+            occursin("load ",rhs) && occursin("addrspace(3)",rhs) && push!(loads,name)
+        end
+        occursin("call void @llvm.amdgcn.sched.barrier",text) && (boundary=line)
+        if occursin(" = call <8 x float> @llvm.amdgcn.wmma",text)
+            push!(products,[m.captures[1] for m in eachmatch(r"<16 x half> (%[-\w.]+)",text)])
+        end
+    end
+    function roots(name,seen=Set{String}())
+        name in seen && return Set{String}()
+        push!(seen,name)
+        name in loads && return Set((name,))
+        result=Set{String}()
+        for dependency in get(definitions,name,String[])
+            union!(result,roots(dependency,seen))
+        end
+        result
+    end
+    phase_roots=[Set{String}() for _ in 1:2]
+    length(products)==32 || error("expected32 representative matrix instructions")
+    for (i,operands) in enumerate(products)
+        length(operands)==2 || error("unexpected matrix intrinsic operand schema")
+        for operand in operands
+            union!(phase_roots[(i-1)÷16+1],roots(operand))
+        end
+    end
+    (;boundary,positions,phase_roots)
+end
+
+function cpu(;artifact_dir=nothing)
+    gc=Mantle.GPUCompiler;amd=Base.get_extension(Mantle,:MantleROCmExt).AMDGPU
+    target=gc.GCNCompilerTarget(;dev_isa="gfx1151",features="+wavefrontsize32,-wavefrontsize64",maxthreads=128)
+    config=gc.CompilerConfig(target,amd.Compiler.HIPCompilerParams(false,true,true);kernel=true,always_inline=true)
+    half=amd.ROCDeviceArray{Float16,1,amd.AS.Global}
+    single=amd.ROCDeviceArray{Float32,1,amd.AS.Global}
+    tt=Tuple{single,half,half}
+    @testset "Native compiler operand phase boundary" begin
+        for hint in (false,true)
+            world=Base.get_world_counter()
+            job=gc.CompilerJob(gc.methodinstance(PhaseKernel{hint},tt,world),config,world)
+            asm=sprint(io->gc.code_native(io,job));ir=sprint(io->gc.code_llvm(io,job;dump_module=true,raw=true))
+            if artifact_dir!==nothing
+                mkpath(artifact_dir)
+                name=joinpath(artifact_dir,hint ? "hint" : "plain")
+                write(name*".s",asm);write(name*".ll",ir)
+            end
+            @test count("v_wmma",asm)==32
+            @test count(r"(?m)^\s*s_barrier\s*$",asm)==1
+            @test occursin(r"\.private_segment_fixed_size:\s*0",asm)
+            proof=llvm_phase_loads(ir)
+            @test isempty(intersect(proof.phase_roots...))
+            if hint
+                @test proof.boundary>0
+                @test !isempty(proof.phase_roots[2])
+                @test all(proof.positions[x]>proof.boundary for x in proof.phase_roots[2])
+                sections=split(asm,"; sched_barrier")
+                @test length(sections)==2
+                @test count("v_wmma",sections[1])==16
+                @test count("v_wmma",sections[2])==16
+            else
+                @test proof.boundary==0
+            end
+        end
+    end
+    nothing
+end
+end

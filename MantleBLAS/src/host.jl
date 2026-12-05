@@ -33,9 +33,20 @@ for measured packed matrix tiles; `static=false` always keeps runtime shapes.
 `workgroup_bound` optionally sets a compiler maximum for this kernel only;
 `nothing` keeps backend compiler defaults and does not change launch geometry.
 """
-function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity,
+@inline function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity,
                 static::Union{Nothing,Bool} = nothing, splits::Int = 1, partials = nothing,
                 workgroup_bound::Union{Nothing,Int} = nothing)
+    launch_configuration(cfg,C,A,B,Val(false),smem_bytes(cfg);
+        α,β,bias,epi,static,splits,partials,workgroup_bound)
+end
+
+# Both launch paths share shape, datatype, workgroup, split and argument checks.
+# A validated mapped plan supplies its own shared extent and masked epilogue;
+# the Config path retains its affine matrix-load/storage restrictions.
+function launch_configuration(cfg::Type{<:Config}, C, A, B, ::Val{Mapped}, shared_bytes;
+                α = 1f0, β = 0f0, bias = nothing, epi = identity,
+                static::Union{Nothing,Bool} = nothing, splits::Int = 1, partials = nothing,
+                workgroup_bound::Union{Nothing,Int} = nothing) where Mapped
     p = params(cfg)
     a = gemmstrides(A); b = gemmstrides(B); c = gemmstrides(C)
     M, N, K = checkdims(C, A, B)
@@ -47,16 +58,21 @@ function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing
         (M % bm(cfg) == 0 && N % bn(cfg) == 0 && K % bk(cfg) == 0) ||
             throw(ArgumentError("$(M)x$(N)x$(K) does not tile exactly by $(bm(cfg))x$(bn(cfg))x$(bk(cfg))"))
     end
-    p.AT <: Cooperative && p.EXACT && !iszero(β) &&
+    !Mapped && p.AT <: Cooperative && p.EXACT && !iszero(β) &&
         throw(ArgumentError("an exact cooperative-matrix config does not read C (β = $β)"))
-    p.AT <: Cooperative && p.EXACT && !wideok(c, (c[3], c[4])) && splits == 1 &&
+    !Mapped && p.AT <: Cooperative && p.EXACT && !wideok(c, (c[3], c[4])) && splits == 1 &&
         throw(ArgumentError("an exact cooperative-matrix config requires unit row stride and 16-byte aligned columns in C"))
     dev = Mantle.Device(Mantle.KernelAbstractions.get_backend(c[1]))
     caps = Mantle.caps(dev)
     supported(p.AT, caps, eltype(A), eltype(B)) || throw(ArgumentError("unsupported matrix instruction $(p.AT)"))
-    legal(cfg, eltype(A); wide=false) && legal(cfg, eltype(B); wide=false) ||
-        throw(ArgumentError("invalid GEMM staging configuration"))
-    smem_bytes(cfg) <= caps.sharedbudget && wgsize(cfg) <= caps.workgrouplimit ||
+    if Mapped
+        (p.ST == 1 || (p.ST == 2 && p.EXACT)) || throw(ArgumentError("invalid GEMM staging configuration"))
+        eltype(C) in (Float16,Float32) || throw(ArgumentError("mapped matrix output must be Float16 or Float32"))
+    else
+        legal(cfg, eltype(A); wide=false) && legal(cfg, eltype(B); wide=false) ||
+            throw(ArgumentError("invalid GEMM staging configuration"))
+    end
+    shared_bytes <= caps.sharedbudget && wgsize(cfg) <= caps.workgrouplimit ||
         throw(ArgumentError("GEMM configuration exceeds the device's shared-memory or workgroup limit"))
     va = la === vecdim(cfg, Val(:A)) && staginglegal(cfg, :A, 16 ÷ sizeof(eltype(A))) &&
          wideok(a, la === :r ? (a[3], a[4]) : (a[4], a[3]))
@@ -74,7 +90,7 @@ function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing
         α, β, bias, epi = 1f0, 0f0, nothing, identity
     end
     static === nothing && (static = va && vb && specializeshape(cfg, caps, eltype(C), (la,lb)))
-    so = shared_output(cfg, eltype(C), wideok(c, (c[3], c[4])), K)
+    so = !Mapped && shared_output(cfg, eltype(C), wideok(c, (c[3], c[4])), K)
     # gemmstrides' offsets are 1-based: element (i, j), from 0, at base[o + i*rs + j*cs]
     # `static`: the shape and strides as `Val`s, one kernel per shape (see the kernel)
     shape = (M, N, K, c[2], c[3], c[4], a[2], a[3], a[4], b[2], b[3], b[4],
