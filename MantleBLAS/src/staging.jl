@@ -132,7 +132,9 @@ end
 Whether `cfg`'s staging spreads evenly over its lanes for operands of element type `Tg`,
 with element loads and with 16-byte ones: what `staging` asserts, asked up front.
 """
-function legal(cfg, Tg; wide=true)
+# The configuration and element type are compile-time values at launch. Keep
+# these checks inline so each call does not re-evaluate the tile layout.
+@inline function legal(cfg, Tg; wide=true)
     p = params(cfg)
     (p.ST == 1 || (p.ST == 2 && p.EXACT)) || return false
     packed_staging(cfg) && !(p.AT <: Cooperative) && return false
@@ -151,7 +153,7 @@ function legal(cfg, Tg; wide=true)
     return true
 end
 
-function staginglegal(cfg, op, V)
+@inline function staginglegal(cfg, op, V)
     R = op === :A ? bm(cfg) : bn(cfg)
     BK = bk(cfg); vd = vecdim(atomof(cfg), Val(op))
     (vd === :k ? BK % V == 0 : R % V == 0) && (R * BK ÷ V) % wgsize(cfg) == 0
