@@ -1,11 +1,17 @@
 # Measured profiles own no arrays or devices. Mantle's concrete GPU devices are
 # mutable identity objects, including their native context, and weak keys let
 # retired/unreferenced devices disappear without recycling objectid entries.
+struct MeasuredChoice{C<:Config}
+    choice::ExecutionChoice{C}
+    shared_bytes::Int
+    workgroup_size::Int
+end
+
 struct TuningCache
     lock::ReentrantLock
-    devices::WeakKeyDict{Mantle.Device,Dict{Any,ExecutionChoice}}
+    devices::WeakKeyDict{Mantle.Device,Dict{Any,MeasuredChoice}}
 end
-const TUNED = TuningCache(ReentrantLock(),WeakKeyDict{Mantle.Device,Dict{Any,ExecutionChoice}}())
+const TUNED = TuningCache(ReentrantLock(),WeakKeyDict{Mantle.Device,Dict{Any,MeasuredChoice}}())
 
 """
     clear_tuning!([device])
@@ -47,9 +53,10 @@ function installchoice!(dev,C,A,B,M,N,K,choice::ExecutionChoice)
                    workgroup_bound_supported=Mantle.supports_workgroup_bound(dev)) ||
         throw(ArgumentError("measured GEMM choice is no longer legal for this operation"))
     key = measuredkey(dev,C,A,B,M,N,K)
+    measured = MeasuredChoice(choice,smem_bytes(choice.config),wgsize(choice.config))
     lock(TUNED.lock) do
-        entries = get!(() -> Dict{Any,ExecutionChoice}(),TUNED.devices,dev)
-        entries[key] = choice
+        entries = get!(() -> Dict{Any,MeasuredChoice}(),TUNED.devices,dev)
+        entries[key] = measured
     end
     choice
 end
@@ -60,10 +67,17 @@ function measuredchoice(dev,C,A,B,M,N,K)
         entries === nothing && return nothing
         isempty(entries) && return nothing
         key = measuredkey(dev,C,A,B,M,N,K)
-        choice = get(entries,key,nothing)
-        choice === nothing && return nothing
-        if !executionlegal(choice,Mantle.caps(dev),M,N,K,eltype(A),eltype(B),guardedoutput(gemmstrides(C));
-                           workgroup_bound_supported=Mantle.supports_workgroup_bound(dev))
+        measured = get(entries,key,nothing)
+        measured === nothing && return nothing
+        # Full layout/type legality was checked on installation. The immutable
+        # choice and exact operation/capability key preserve that proof; rebuilding
+        # staging layouts here costs more than some small GEMMs. Only limits need
+        # cheap checks. Source/compiler changes require clear_tuning!, as documented.
+        caps = Mantle.caps(dev)
+        choice = measured.choice
+        bound = choice.workgroup_bound
+        if !(measured.shared_bytes <= caps.sharedbudget && measured.workgroup_size <= caps.workgrouplimit &&
+             (bound === nothing || (measured.workgroup_size <= bound <= caps.workgrouplimit && Mantle.supports_workgroup_bound(dev))))
             delete!(entries,key)
             return nothing
         end

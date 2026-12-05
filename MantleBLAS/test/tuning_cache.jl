@@ -50,11 +50,10 @@ function cpu()
         @test MB.measuredchoice(d,a,a,a,128,128,128) === nothing
         d.caps = other.caps
         @test MB.measuredchoice(d,a,a,a,128,128,128) === winner
-        # A stale/invalid entry is removed instead of falling through to launch.
-        MB.TUNED.devices[d][key] = ExecutionChoice(cfg,2;workgroup_bound=1)
-        @test MB.measuredchoice(d,a,a,a,128,128,128) === nothing
-        @test !haskey(MB.TUNED.devices[d],key)
-        MB.installchoice!(d,a,a,a,128,128,128,winner)
+        # Invalid choices cannot replace the immutable validated entry.
+        @test_throws ArgumentError MB.installchoice!(d,a,a,a,128,128,128,
+            ExecutionChoice(cfg,2;workgroup_bound=1))
+        @test MB.measuredchoice(d,a,a,a,128,128,128) === winner
         clear_tuning!(other)
         @test MB.measuredchoice(d,a,a,a,128,128,128) === winner
         clear_tuning!(d)
