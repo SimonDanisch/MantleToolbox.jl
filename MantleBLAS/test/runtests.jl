@@ -330,6 +330,17 @@ function blastests(d)
             @test gemmerr(d, nothing, 512, 512, 512; Ta = Float16, Tc = Float16, tB = true) < 2e-3
             @test gemmerr(d, nothing, 512, 256, 512; Ta = Float16, Tc = Float32,
                           tA = true, α = 0.7f0, β = -0.3f0, bias = true) < 1e-4
+            for (m,n,k,ta,tb,beta) in ((576,1024,1024,false,false,0f0),
+                    (512,512,1024,true,false,0.3f0),(896,512,768,false,true,-0.2f0),
+                    (4096,64,512,true,true,0f0),(64,4096,512,false,false,0f0))
+                layouts = (ta ? :k : :r, tb ? :r : :k)
+                short = choose(measured,m,n,k,Float16,Float16;Tc=Float16,layouts)
+                @test MantleBLAS.splitsfor(short,measured,m,n,k) == 1
+                @test gemmerr(d,nothing,m,k,n;Ta=Float16,Tc=Float16,tA=ta,tB=tb,
+                              α=0.7f0,β=beta,bias=true) < 2e-3
+            end
+            # A larger output already fills the device with the existing tile.
+            @test MantleBLAS.atomof(half) === MantleBLAS.Cooperative{32,64,16}
             for (ta,tb) in ((true,false),(false,true),(true,true))
                 layouts = (ta ? :k : :r, tb ? :r : :k)
                 transposed = choose(measured, 576, 2048, 512, Float16, Float16; Tc=Float16, layouts)

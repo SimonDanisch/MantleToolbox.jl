@@ -85,6 +85,16 @@ tiles(cfg, M, N) = cld(M, bm(cfg)) * cld(N, bn(cfg))
 problem geometry. Unsupported, ragged and small problems retain the general
 selector below; an explicit tuning ranking always takes precedence."""
 function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing, layouts=(:r,:k)) where {Ta,Tb}
+    if Tc === Float16 && caps.cores > 0 && 256 <= K <= 1024 && K % 32 == 0 &&
+       M % 64 == N % 64 == 0 && caps.cores <= (M ÷ 64) * (N ÷ 64) < 4caps.cores &&
+       supported(Cooperative{32,32,16}, caps, Ta, Tb)
+        # A small tile supplies enough independent work for short products.
+        # Keeping their accumulation in one dispatch avoids partial output and
+        # a separate reduction, including for narrow and transposed operands.
+        c = Config{Cooperative{32,32,16},1,1,2,2,2,(1,1),true,1,Int32,Pipeline{1,true,true}}
+        c = operandconfig(c, caps, Ta, Tb, layouts)
+        fitsdevice(c, caps, Ta) && legal(c, Tb) && return c
+    end
     if Tc === Float16 && layouts != (:r,:k) && M >= 512 && M % 128 == 64 &&
        N % 128 == 0 && K >= 512 && K % 64 == 0 &&
        supported(Cooperative{64,32,16}, caps, Ta, Tb)
@@ -231,7 +241,7 @@ function splitsfor(cfg, caps, M, N, K)
     t = tiles(cfg, M, N); cores = max(caps.cores, 1)
     # Short products already filling every core lose more to partial writes and
     # reduction than they gain from additional workgroups with this small atom.
-    atomof(cfg) === Cooperative{32,32,16} && 256 <= K <= 512 && t >= cores && return 1
+    atomof(cfg) === Cooperative{32,32,16} && 256 <= K <= 1024 && t >= cores && return 1
     # Large tiles carry enough work to avoid additional partial writes/reduction
     # once every core is occupied. Small tiles need more groups to hide latency:
     # 4096x64x4096 on the RTX drops from 22 to 16 TFLOPS without splitting.
