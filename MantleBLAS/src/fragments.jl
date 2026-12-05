@@ -45,11 +45,17 @@ function zero_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
 end
 function load_a_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
     LD = smem_ld(cfg, :A); I = params(cfg).I
+    vecdim(cfg, Val(:A)) === :k && return :(a_i = AcceleratedMatrix{Float16,$M,$K,MatrixA}(
+        sA, oA + $I(1) + (am + $I((i - 1) * $M)) * $I($LD) +
+        $I((kt - 1) * $(K ÷ sharedwidth(cfg))), $I($LD), Val(true)))
     :(a_i = AcceleratedMatrix{Float16,$M,$K,MatrixA}(
         sA, oA + $I(1) + (am + $I((i - 1) * $M)) ÷ $I($(sharedwidth(cfg))) + $I((kt - 1) * $(K * LD)), $I($LD)))
 end
 function load_b_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
     LD = smem_ld(cfg, :B); I = params(cfg).I
+    vecdim(cfg, Val(:B)) === :r && return :(b_j = AcceleratedMatrix{Float16,$K,$N,MatrixB}(
+        sB, oB + $I(1) + (an + $I((j - 1) * $N)) ÷ $I($(sharedwidth(cfg))) +
+        $I((kt - 1) * $(K * LD)), $I($LD), Val(true)))
     :(b_j = AcceleratedMatrix{Float16,$K,$N,MatrixB}(
         sB, oB + $I(1) + $I((kt - 1) * $(K ÷ sharedwidth(cfg))) + (an + $I((j - 1) * $N)) * $I($LD), $I($LD)))
 end

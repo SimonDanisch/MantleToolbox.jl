@@ -127,6 +127,51 @@ function localgemvtests(d)
     end
 end
 
+function operandlayouttests(d)
+    caps = Mantle.caps(d)
+    MantleBLAS.supported(Coop, caps, Float16, Float16) || return
+    @testset "operand shared layouts" begin
+        for stages in (1,2), (ta,tb) in ((false,false),(true,false),(false,true),(true,true))
+            base = cfg(Coop,4,4,2,2,2,(1,1),true,MantleBLAS.Pipeline{stages,true,false})
+            layouts = (ta ? :k : :r, tb ? :r : :k)
+            c = MantleBLAS.operandconfig(base,caps,Float16,Float16,layouts)
+            @test (MantleBLAS.vecdim(c,Val(:A)),MantleBLAS.vecdim(c,Val(:B))) == layouts
+            m,n,k = bm(c),bn(c),3bk(c)
+            @test gemmerr(d,c,m,k,n;Ta=Float16,Tc=Float16,tA=ta,tB=tb,α=0.7f0,bias=true,epi=abs)<2e-3
+            @test gemmerr(d,c,m,k,n;Ta=Float16,tA=ta,tB=tb,static=true)<1e-5
+            g = MantleBLAS.guardedconfig(c)
+            @test gemmerr(d,g,m-3,k+1,n+1;Ta=Float16,tA=ta,tB=tb,α=0.7f0,β=-0.3f0,bias=true,epi=abs)<1e-5
+            if stages == 1
+                @test gemmerr(d,c,m,k,n;Ta=Float16,tA=ta,tB=tb,splits=5)<1e-5
+                @test gemmerr(d,c,m,0,n;Ta=Float16,tA=ta,tB=tb,bias=true)<1e-5
+            end
+        end
+        # Matching dimensions must not share a cached configuration across layouts.
+        for (ta,tb) in ((false,false),(true,false),(false,true),(true,true),(false,false))
+            @test gemmerr(d,nothing,256,256,256;Ta=Float16,Tc=Float16,tA=ta,tB=tb)<2e-3
+        end
+        base = cfg(Coop,4,4,2,2,2,(1,1),true,MantleBLAS.Pipeline{2,true,false})
+        tight = Mantle.DeviceCaps(caps;sharedbudget=smem_bytes(base))
+        @test MantleBLAS.operandconfig(base,tight,Float16,Float16,(:k,:k)) === base
+        both = MantleBLAS.operandconfig(base,tight,Float16,Float16,(:k,:r))
+        @test MantleBLAS.vecdim(both,Val(:A)) === :k
+        @test smem_bytes(both) <= tight.sharedbudget
+        unpadded = cfg(Coop,4,4,2,2,2,(0,1),true,MantleBLAS.Pipeline{1,true,false})
+        padded = MantleBLAS.operandconfig(unpadded,caps,Float16,Float16,(:k,:k))
+        @test MantleBLAS.params(padded).PAD == (1,1)
+        fixed = cfg(FMA{2,2},2,2,2,2,4,(1,1),true,MantleBLAS.OperandLayouts{1,:r,:k})
+        @test !legal(fixed,Float32)
+        A = transpose(Mantle.devicearray(d,rand(Float16,128,128)))
+        B = transpose(Mantle.devicearray(d,rand(Float16,128,128)))
+        C = Mantle.devicearray(d,fill(7f0,128,128))
+        tuned = tune(C,A,B;configs=(base,),rounds=1,target_seconds=0.001)
+        @test all(==(7f0),Array(C))
+        @test (MantleBLAS.vecdim(first(tuned.ranking),Val(:A)),MantleBLAS.vecdim(first(tuned.ranking),Val(:B))) == (:k,:r)
+        gemm!(C,A,B;ranking=tuned.ranking);KI.synchronize(d)
+        @test Array(C) ≈ Float32.(Array(A))*Float32.(Array(B)) rtol=1e-5
+    end
+end
+
 function blastests(d)
     caps = Mantle.caps(d)
     @testset "matrix staging alignment" begin
@@ -140,6 +185,7 @@ function blastests(d)
     tuningtests(d)
     outertests(d)
     localgemvtests(d)
+    operandlayouttests(d)
     @testset "flexible matrix atoms" begin
         for AT in (MantleBLAS.Cooperative{64,64,16}, MantleBLAS.Cooperative{32,32,32})
             MantleBLAS.supported(AT, caps, Float16, Float16) || continue

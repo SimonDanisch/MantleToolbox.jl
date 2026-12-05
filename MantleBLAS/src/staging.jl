@@ -77,7 +77,7 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg)
     vec = mode === :vec
     p = params(cfg); AT = p.AT; I = p.I
     R = op === :A ? bm(cfg) : bn(cfg); BK = bk(cfg); WG = wgsize(cfg)
-    vd = vecdim(AT, Val(op)); LD = smem_ld(cfg, op)
+    vd = vecdim(cfg, Val(op)); LD = smem_ld(cfg, op)
     s, X = op === :A ? (:sA, :A) : (:sB, :B)
     xo, xr, xk, r0, RT = op === :A ? (:ao, :ar, :ac, :tm, :M) : (:bo, :bc, :br, :tn, :N)
     V = vec ? 16 ÷ sizeof(Tg) : sharedwidth(cfg)
@@ -138,6 +138,11 @@ with element loads and with 16-byte ones: what `staging` asserts, asked up front
     p = params(cfg)
     (p.ST == 1 || (p.ST == 2 && p.EXACT)) || return false
     packed_staging(cfg) && !(p.AT <: Cooperative) && return false
+    # Register tiles have a fixed fragment layout; only matrix loads can select
+    # either row- or column-major shared operands.
+    if !(p.AT <: Cooperative)
+        all(op -> vecdim(cfg, op) === vecdim(p.AT, op), (Val(:A), Val(:B))) || return false
+    end
     if p.AT <: Cooperative
         # VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986 applies to shared
         # memory too. An eight-byte stride happened to work on RADV but read
@@ -155,6 +160,6 @@ end
 
 @inline function staginglegal(cfg, op, V)
     R = op === :A ? bm(cfg) : bn(cfg)
-    BK = bk(cfg); vd = vecdim(atomof(cfg), Val(op))
+    BK = bk(cfg); vd = vecdim(cfg, Val(op))
     (vd === :k ? BK % V == 0 : R % V == 0) && (R * BK ÷ V) % wgsize(cfg) == 0
 end

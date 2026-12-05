@@ -47,9 +47,9 @@ function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing
         throw(ArgumentError("invalid GEMM staging configuration"))
     smem_bytes(cfg) <= caps.sharedbudget && wgsize(cfg) <= caps.workgrouplimit ||
         throw(ArgumentError("GEMM configuration exceeds the device's shared-memory or workgroup limit"))
-    va = la === vecdim(p.AT, Val(:A)) && staginglegal(cfg, :A, 16 ÷ sizeof(eltype(A))) &&
+    va = la === vecdim(cfg, Val(:A)) && staginglegal(cfg, :A, 16 ÷ sizeof(eltype(A))) &&
          wideok(a, la === :r ? (a[3], a[4]) : (a[4], a[3]))
-    vb = lb === vecdim(p.AT, Val(:B)) && staginglegal(cfg, :B, 16 ÷ sizeof(eltype(B))) &&
+    vb = lb === vecdim(cfg, Val(:B)) && staginglegal(cfg, :B, 16 ÷ sizeof(eltype(B))) &&
          wideok(b, lb === :r ? (b[4], b[3]) : (b[3], b[4]))
     nblk = cld(M, bm(cfg)) * cld(N, bn(cfg))
     # split K into `splits` ranges of whole K blocks, each into its own fp32 plane of

@@ -229,6 +229,28 @@ function guardedconfig(cfg)
     Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,p.PAD,false,p.G,p.I,guarded_pipeline(p.PIPE)}
 end
 
+function inputlayouts(A, B)
+    a = gemmstrides(A); b = gemmstrides(B)
+    # Strided operands keep the default shared orientation and element gathers.
+    la = contiguous(a[3], a[4]); lb = contiguous(b[4], b[3])
+    return (la === :none ? :r : la, lb === :none ? :k : lb)
+end
+
+"Match cooperative staging to input strides when the resulting tile fits."
+function operandconfig(cfg, caps, Ta, Tb, layouts)
+    p = params(cfg)
+    p.AT <: Cooperative || return cfg
+    # A supplied layout policy is explicit, including in an autotuned ranking.
+    p.PIPE isa Type && p.PIPE <: OperandLayouts && return cfg
+    la, lb = layouts
+    la === vecdim(cfg, Val(:A)) && lb === vecdim(cfg, Val(:B)) && return cfg
+    policy = OperandLayouts{p.PIPE,la,lb}
+    # Row-major A must not inherit the unpadded column-major tile's bank stride.
+    pad = (la === :k ? max(1, p.PAD[1]) : p.PAD[1], p.PAD[2])
+    c = Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,pad,p.EXACT,p.G,p.I,policy}
+    return fitsdevice(c, caps, Ta) && legal(c, Tb) ? c : cfg
+end
+
 function executionconfig(cfg, caps, M, N, K, Ta, Tb, guarded_output)
     splits = splitsfor(cfg, caps, M, N, K)
     if splits == 1 && atomof(cfg) <: Cooperative && isexact(cfg) && guarded_output
@@ -262,9 +284,11 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
     # types and ranking (in Mantle this belongs in the device's state)
     output = gemmstrides(C)
     guarded_output = !iszero(β) || !wideok(output, (output[3], output[4]))
-    cfg, splits = get!(CHOSEN, (objectid(dev), M, N, K, eltype(A), eltype(B), eltype(C), objectid(ranking), guarded_output)) do
+    layouts = inputlayouts(A, B)
+    cfg, splits = get!(CHOSEN, (objectid(dev), M, N, K, eltype(A), eltype(B), eltype(C), objectid(ranking), guarded_output, layouts)) do
         caps = Mantle.caps(dev)
         c = choose(caps, M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking)
+        c = operandconfig(c, caps, eltype(A), eltype(B), layouts)
         executionconfig(c, caps, M, N, K, eltype(A), eltype(B), guarded_output)
     end
     if splits > 1

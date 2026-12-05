@@ -4,10 +4,14 @@
 and register prefetch for a single-buffered exact loop. Integer buffer counts
 in `Config` retain the default policy for that instruction and tile."""
 struct Pipeline{Buffers,Packed,Prefetch} end
+"A staging policy with explicit contiguous dimensions for shared A and B tiles."
+struct OperandLayouts{Policy,A,B} end
 stagebuffers(n::Integer) = n
 stagebuffers(::Type{Pipeline{B,P,F}}) where {B,P,F} = B
+stagebuffers(::Type{OperandLayouts{P,A,B}}) where {P,A,B} = stagebuffers(P)
 guarded_pipeline(::Integer) = 1
 guarded_pipeline(::Type{Pipeline{B,P,F}}) where {B,P,F} = Pipeline{1,P,false}
+guarded_pipeline(::Type{OperandLayouts{P,A,B}}) where {P,A,B} = OperandLayouts{guarded_pipeline(P),A,B}
 
 """
     Config{AT,STM,STN,WM,WN,KA,PAD,EXACT,G,I,ST}
@@ -17,6 +21,8 @@ atoms deep per K block, `PAD = (a, b)` shared vectors of padding per row of A an
 `EXACT` whether the problem tiles exactly (no guards), `G` column blocks per group of
 workgroups (tile order), `I` the index type, `ST` a `Pipeline` policy or shared buffers (1, or 2: the next
 block is fetched into registers while this one is multiplied, one barrier per block).
+`OperandLayouts{policy,LA,LB}` additionally specifies each shared tile's contiguous
+dimension, `:r` (output rows/columns) or `:k`, independently of the matrix instruction.
 """
 struct Config{AT,STM,STN,WM,WN,KA,PAD,EXACT,G,I,ST} end
 
@@ -37,22 +43,29 @@ function packed_staging(::Integer, cfg)
         p.STM == p.STN == 1 && p.ST == 1 && p.EXACT
 end
 packed_staging(::Type{Pipeline{B,P,F}}, cfg) where {B,P,F} = P
+packed_staging(::Type{OperandLayouts{P,A,B}}, cfg) where {P,A,B} = packed_staging(P, cfg)
 prefetch_staging(cfg) = prefetch_staging(params(cfg).PIPE, cfg)
 prefetch_staging(::Integer, cfg) = packed_staging(cfg) && bk(cfg) >= 32
 prefetch_staging(::Type{Pipeline{B,P,F}}, cfg) where {B,P,F} = F && B == 1 && params(cfg).EXACT
+prefetch_staging(::Type{OperandLayouts{P,A,B}}, cfg) where {P,A,B} = prefetch_staging(P, cfg)
 smemtype(cfg::Type{<:Config}) = packed_staging(cfg) ? U4 : smemtype(atomof(cfg))
 stagingtype(cfg) = atomof(cfg) <: Cooperative ? Float16 : Float32
 sharedwidth(cfg) = sizeof(smemtype(cfg)) ÷ sizeof(stagingtype(cfg))
+
+@inline vecdim(cfg::Type{<:Config}, op::Val) = shared_dim(params(cfg).PIPE, atomof(cfg), op)
+@inline shared_dim(policy, atom, op) = vecdim(atom, op)
+@inline shared_dim(::Type{OperandLayouts{P,A,B}}, atom, ::Val{:A}) where {P,A,B} = A
+@inline shared_dim(::Type{OperandLayouts{P,A,B}}, atom, ::Val{:B}) where {P,A,B} = B
 
 """Shared vectors per row of operand `op`'s tile (R rows of its m or n, BK deep)."""
 @inline function smem_ld(cfg, op::Symbol)
     AT = atomof(cfg); pad = params(cfg).PAD[op === :A ? 1 : 2]
     R = op === :A ? bm(cfg) : bn(cfg)
-    return vecdim(AT, Val(op)) === :k ? bk(cfg) ÷ sharedwidth(cfg) + pad : R ÷ sharedwidth(cfg) + pad
+    return vecdim(cfg, Val(op)) === :k ? bk(cfg) ÷ sharedwidth(cfg) + pad : R ÷ sharedwidth(cfg) + pad
 end
 """Shared vectors one buffer of operand `op` takes."""
 function smem_len(cfg, op::Symbol)
     R = op === :A ? bm(cfg) : bn(cfg)
-    return vecdim(atomof(cfg), Val(op)) === :k ? R * smem_ld(cfg, op) : bk(cfg) * smem_ld(cfg, op)
+    return vecdim(cfg, Val(op)) === :k ? R * smem_ld(cfg, op) : bk(cfg) * smem_ld(cfg, op)
 end
 smem_bytes(cfg) = params(cfg).ST * (smem_len(cfg, :A) + smem_len(cfg, :B)) * sizeof(smemtype(cfg)) + scratch_bytes(cfg)

@@ -22,6 +22,8 @@ function tune(C, A, B; configs=nothing, rounds::Int=5, target_seconds::Real=0.01
     # The kernel accepts the storage and strides directly, so replace only storage.
     storage = KI.allocate(dev, eltype(C), size(c))
     available = configs === nothing ? tuningcandidates(caps, eltype(A), eltype(B)) : collect(configs)
+    layouts = inputlayouts(A, B)
+    available = unique(operandconfig(c, caps, eltype(A), eltype(B), layouts) for c in available)
     pool = filter(available) do cfg
         fitsdevice(cfg, caps, eltype(A)) && legal(cfg, eltype(B)) &&
         supported(atomof(cfg), caps, eltype(A), eltype(B)) &&
