@@ -97,6 +97,36 @@ function outertests(d)
     end
 end
 
+function localgemvtests(d)
+    caps = Mantle.caps(d)
+    (caps.subgroup >= 8 && 256 % caps.subgroup == 0 && caps.workgrouplimit >= 256 &&
+     caps.sharedbudget >= 8192 && KI.supports_shuffle(d, Float32)) || return
+    policy = MantleBLAS.LocalGemv{8,32,8}()
+    @testset "local matrix-vector reduction" begin
+        for (T, Tc) in ((Float32,Float32), (Float16,Float16), (Float16,Float32)),
+            (m, k) in ((17,0), (17,19), (128,129), (1024,73)), strided in (false,true)
+            width = 16 ÷ sizeof(T); mp = cld(m, width) * width
+            ah = rand(T,mp,k) .- T(0.5); xh = rand(T,k) .- T(0.5)
+            ch = rand(Tc,m) .- Tc(0.5); bh = rand(Float32,m) .- 0.5f0
+            off, step = strided ? (3,2) : (1,1)
+            xi = off:step:off+step*(k-1); ci = off:step:off+step*(m-1)
+            xb = zeros(T,strided ? 2k+3 : k); xb[xi] = xh
+            cb = zeros(Tc,strided ? 2m+3 : m); cb[ci] = ch
+            A = Mantle.devicearray(d,ah); x = Mantle.devicearray(d,xb)
+            C = Mantle.devicearray(d,cb); bias = Mantle.devicearray(d,bh)
+            # Raw metadata exercises the kernel's partial rows and strides without
+            # depending on support for arbitrary two-dimensional SubArray views.
+            args = (C,A,x,bias,abs,policy,Int32(m),Int32(k),Int32(1),Int32(mp),
+                    Int32(off),Int32(step),Int32(off),Int32(step),0.7f0,-0.3f0)
+            l = Mantle.ArrayLaunch(MantleBLAS.gemv_local_kernel!,args,cld(m,8width)*256,256)
+            Mantle.runlaunches!(d,[l]); KI.synchronize(d)
+            ref = abs.(Tc.(Float64(0.7f0) .* (Float64.(ah[1:m,:]) * Float64.(xh)) .+
+                          Float64(-0.3f0) .* Float64.(ch) .+ Float64.(bh)))
+            @test Array(C)[ci] ≈ ref rtol=(Tc === Float16 ? 2e-3 : 1e-5) atol=(Tc === Float16 ? 5e-4 : 1e-6)
+        end
+    end
+end
+
 function blastests(d)
     caps = Mantle.caps(d)
     @testset "matrix staging alignment" begin
@@ -109,6 +139,7 @@ function blastests(d)
     end
     tuningtests(d)
     outertests(d)
+    localgemvtests(d)
     @testset "flexible matrix atoms" begin
         for AT in (MantleBLAS.Cooperative{64,64,16}, MantleBLAS.Cooperative{32,32,32})
             MantleBLAS.supported(AT, caps, Float16, Float16) || continue

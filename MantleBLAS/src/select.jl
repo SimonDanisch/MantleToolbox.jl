@@ -253,8 +253,9 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
     (M == 0 || N == 0) && return C
     dev = Mantle.KernelAbstractions.get_backend(gemmstrides(C)[1])
     if N == 1 && gemvok(A)
-        S = get!(() -> gemvsplits(Mantle.caps(dev), M, K, eltype(A)), CHOSEN, (:gemv, objectid(dev), M, K, eltype(A)))
-        runlaunches!(dev, gemv_launches(C, A, B, S, partials(dev, M, 1, S); α, β, bias, epi))
+        S = get!(() -> gemvpolicy(dev, M, K, eltype(A)), CHOSEN, (:gemv_policy, objectid(dev), M, K, eltype(A)))
+        P = S isa Int ? partials(dev, M, 1, S) : nothing
+        runlaunches!(dev, gemv_launches(C, A, B, S, P; α, β, bias, epi))
         return C
     end
     # selection is a host-side search over ~100 candidates: once per device, shape,
