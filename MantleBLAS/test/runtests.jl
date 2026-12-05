@@ -5,6 +5,10 @@ include(joinpath(@__DIR__, "execution_choices.jl"))
 ExecutionChoiceTests.cpu()
 include(joinpath(@__DIR__, "tuning_cache.jl"))
 TuningCacheTests.cpu()
+include(joinpath(@__DIR__, "layouts.jl"))
+LayoutTests.cpu()
+include(joinpath(@__DIR__, "plans.jl"))
+PlanTests.cpu()
 
 """`C = α A B + β C + bias` on `d` with `cfg` (or the selector's choice), its error relative
 to a Float64 reference."""
@@ -211,6 +215,7 @@ function blastests(d)
     tuningtests(d)
     ExecutionChoiceTests.gpu(d)
     TuningCacheTests.gpu(d)
+    PlanTests.gpu(d)
     outertests(d)
     localgemvtests(d)
     operandlayouttests(d)

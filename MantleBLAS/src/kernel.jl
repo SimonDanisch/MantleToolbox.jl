@@ -2,7 +2,7 @@
 
 struct GemmKernel{CFG} <: Function end
 
-function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
+function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=staging)
     p = params(cfg); AT = p.AT; I = p.I
     STM, STN, KA = p.STM, p.STN, p.KA
     BM, BN, BK = bm(cfg), bn(cfg), bk(cfg)
@@ -16,10 +16,10 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
     # loads where the host found them aligned, else with unguarded element loads; an
     # inexact config adds a guarded staging for the blocks at the edges.
     modeA = VA ? :vec : :plain; modeB = VB ? :vec : :plain
-    setupA, fetchA, storeA = staging(cfg, :A, LA, modeA, TA)
-    setupB, fetchB, storeB = staging(cfg, :B, LB, modeB, TB)
-    edgesetupA, edgefetchA, edgestoreA = p.EXACT ? (nothing, nothing, nothing) : staging(cfg, :A, LA, :guarded, TA)
-    edgesetupB, edgefetchB, edgestoreB = p.EXACT ? (nothing, nothing, nothing) : staging(cfg, :B, LB, :guarded, TB)
+    setupA, fetchA, storeA = staging_emitter(cfg, :A, LA, modeA, TA)
+    setupB, fetchB, storeB = staging_emitter(cfg, :B, LB, modeB, TB)
+    edgesetupA, edgefetchA, edgestoreA = p.EXACT ? (nothing, nothing, nothing) : staging_emitter(cfg, :A, LA, :guarded, TA)
+    edgesetupB, edgefetchB, edgestoreB = p.EXACT ? (nothing, nothing, nothing) : staging_emitter(cfg, :B, LB, :guarded, TB)
     multiplybody = quote
         Base.Cartesian.@nexprs $KA kt -> begin
             $(nexp(STM, :i, load_a_expr(AT, cfg)))
