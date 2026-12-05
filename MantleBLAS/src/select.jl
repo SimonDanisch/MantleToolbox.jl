@@ -81,10 +81,22 @@ fitsdevice(cfg, caps, ::Type{T}) where {T} =
     supported(atomof(cfg), caps, T, T)
 tiles(cfg, M, N) = cld(M, bm(cfg)) * cld(N, bn(cfg))
 
+# The 64x64 prefetched tile avoids a reduction on these short products, even
+# with fewer output tiles than reported cores. Larger products keep their
+# greater operand reuse; narrow products retain the general split policy.
+short64product(caps, M, N, K) = caps.cores > 0 && caps.subgroup >= 64 &&
+    min(M,N) >= 512 && M * N <= 1024^2 && M % 64 == N % 64 == 0 &&
+    256 <= K <= 1024 && K % 32 == 0 && (M ÷ 64) * (N ÷ 64) >= cld(caps.cores, 2)
+
 """Measured starting points, expressed by matrix capability, subgroup width and
 problem geometry. Unsupported, ragged and small problems retain the general
 selector below; an explicit tuning ranking always takes precedence."""
 function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing, layouts=(:r,:k)) where {Ta,Tb}
+    if Tc === Float16 && short64product(caps, M, N, K) && supported(Coop, caps, Ta, Tb)
+        c = Config{Coop,2,2,2,2,2,(0,1),true,4,Int32,Pipeline{1,true,true}}
+        c = operandconfig(c, caps, Ta, Tb, layouts)
+        fitsdevice(c, caps, Ta) && legal(c, Tb) && return c
+    end
     if Tc === Float16 && caps.cores > 0 && 256 <= K <= 1024 && K % 32 == 0 &&
        M % 64 == N % 64 == 0 && caps.cores <= (M ÷ 64) * (N ÷ 64) < 4caps.cores &&
        supported(Cooperative{32,32,16}, caps, Ta, Tb)
@@ -142,7 +154,8 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing, layo
     elseif supported(Coop, caps, Ta, Tb) && caps.subgroup >= 64 &&
            Tc === Float16 && min(M,N) >= 2048 && K >= 1024
         # Packed shared tiles reduce staging instructions for large products.
-        Config{Coop,4,4,2,2,2,(0,1),true,8,Int32,Pipeline{1,true,false}}
+        group = layouts == (:r,:k) ? 4 : 8
+        Config{Coop,4,4,2,2,2,(0,1),true,group,Int32,Pipeline{1,true,false}}
     elseif Ta === Tb === Float32 && caps.cores > 0 && caps.subgroup >= 32 && min(M,N) >= 64
         if caps.subgroup >= 64
             if M % 128 != 0
@@ -239,6 +252,8 @@ configs only. One workgroup per core was too few: 4096x64x4096 in fp16 on a 7900
 function splitsfor(cfg, caps, M, N, K)
     params(cfg).ST == 1 || return 1
     t = tiles(cfg, M, N); cores = max(caps.cores, 1)
+    atomof(cfg) === Coop && bm(cfg) == bn(cfg) == 64 && prefetch_staging(cfg) &&
+        short64product(caps, M, N, K) && return 1
     # Short products already filling every core lose more to partial writes and
     # reduction than they gain from additional workgroups with this small atom.
     atomof(cfg) === Cooperative{32,32,16} && 256 <= K <= 1024 && t >= cores && return 1

@@ -316,6 +316,23 @@ function blastests(d)
             @test gemmerr(d, nothing, 896, 768, 896; α=0.7f0, β=-0.3f0, bias=true) < 1e-5
             @test gemmerr(d, nothing, 768, 512, 1024) < 1e-5
         end
+        if caps.subgroup >= 64 && MantleBLAS.supported(Coop, caps, Float16, Float16)
+            measured = Mantle.DeviceCaps(caps; cores=96)
+            for (m,n,k,ta,tb,beta) in ((512,512,512,false,false,0f0),
+                    (640,640,256,true,false,0.3f0),(896,512,768,false,true,-0.2f0),
+                    (1024,1024,1024,true,true,0f0))
+                layouts = (ta ? :k : :r, tb ? :r : :k)
+                short = choose(measured,m,n,k,Float16,Float16;Tc=Float16,layouts)
+                @test (bm(short),bn(short)) == (64,64)
+                @test MantleBLAS.splitsfor(short,measured,m,n,k) == 1
+                @test gemmerr(d,nothing,m,k,n;Ta=Float16,Tc=Float16,tA=ta,tB=tb,
+                              α=0.7f0,β=beta,bias=true,epi=abs) < 2e-3
+            end
+            # Ragged, narrow, and long-K products retain the existing policies.
+            for shape in ((513,512,512),(64,4096,512),(1024,1024,2048))
+                @test !MantleBLAS.short64product(measured,shape...)
+            end
+        end
         if MantleBLAS.supported(MantleBLAS.Cooperative{64,64,16}, caps, Float16, Float16)
             measured = Mantle.DeviceCaps(caps; cores = 48)
             half = choose(measured, 1024, 1024, 1024, Float16, Float16; Tc = Float16)
