@@ -91,6 +91,10 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing) wher
                 ka = K <= 1024 ? 4 : 2
                 Config{Cooperative{64,32,16},1,1,1,4,ka,(2,2),true,8,Int32,1}
             end
+        elseif M * N <= 512^2 && 256 <= K <= 512 && M % 64 == N % 64 == 0 &&
+               (M ÷ 64) * (N ÷ 64) >= max(caps.cores, 1)
+            # A 64x64 tile fills the device without paying for split-K partials.
+            Config{Cooperative{32,32,16},1,1,2,2,2,(1,1),true,1,Int32,Pipeline{1,true,true}}
         elseif M * N <= 1024^2
             # Packed reads also help smaller matrix atoms. Prefetching benefits
             # half output; fp32 output and split-K partials prefer fewer registers.
@@ -189,6 +193,9 @@ configs only. One workgroup per core was too few: 4096x64x4096 in fp16 on a 7900
 function splitsfor(cfg, caps, M, N, K)
     params(cfg).ST == 1 || return 1
     t = tiles(cfg, M, N); cores = max(caps.cores, 1)
+    # Short products already filling every core lose more to partial writes and
+    # reduction than they gain from additional workgroups with this small atom.
+    atomof(cfg) === Cooperative{32,32,16} && 256 <= K <= 512 && t >= cores && return 1
     # Large tiles carry enough work to avoid additional partial writes/reduction
     # once every core is occupied. Small tiles need more groups to hide latency:
     # 4096x64x4096 on the RTX drops from 22 to 16 TFLOPS without splitting.

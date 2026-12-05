@@ -231,6 +231,11 @@ function blastests(d)
             @test MantleBLAS.packed_staging(mixed)
             @test !MantleBLAS.prefetch_staging(mixed)
             @test gemmerr(d, nothing, 256, 64, 256; Ta = Float16, Tc = Float16, β = 0.5f0, bias = true) < 2e-3
+            # Short products with enough output tiles use one pass; exercise its
+            # normal and guarded epilogues through the public selector.
+            @test gemmerr(d, nothing, 512, 512, 512; Ta = Float16, Tc = Float16, tB = true) < 2e-3
+            @test gemmerr(d, nothing, 512, 256, 512; Ta = Float16, Tc = Float32,
+                          tA = true, α = 0.7f0, β = -0.3f0, bias = true) < 1e-4
         end
     end
     @testset "dimensions and output strides" begin
