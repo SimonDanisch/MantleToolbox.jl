@@ -16,15 +16,23 @@ function wideok(x, (unit, other))
     unit == 1 && (x[2] - 1) % V == 0 && other % V == 0 && Mantle.basealignment(x[1]) >= 16
 end
 
+# Shape constants improve address generation for this packed matrix tile.
+# Keep runtime shapes for other atoms, epilogues and operand layouts.
+specializeshape(cfg, caps, ::Type{Tc}, layouts) where {Tc} =
+    Tc === Float16 && caps.subgroup >= 64 && atomof(cfg) === Coop &&
+    isexact(cfg) && bm(cfg) == bn(cfg) == 128 && bk(cfg) == 32 &&
+    params(cfg).ST == 1 && packed_staging(cfg) && !prefetch_staging(cfg) && layouts == (:r,:k)
+
 """
     launch(cfg, C, A, B; α=1, β=0, bias=nothing, epi=identity) -> ArrayLaunch
 
 `C = epi.(α * A * B + β * C .+ bias)` with config `cfg`. Operand offsets and strides
-from `gemmstrides`; `EXACT` configs require exact tiles (checked here). `static` compiles
-the kernel for this one shape and these strides.
+from `gemmstrides`; `EXACT` configs require exact tiles (checked here). `static=true`
+compiles the kernel for this shape and these strides. By default, use shape constants
+for measured packed matrix tiles; `static=false` always keeps runtime shapes.
 """
 function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity,
-                static::Bool = false, splits::Int = 1, partials = nothing)
+                static::Union{Nothing,Bool} = nothing, splits::Int = 1, partials = nothing)
     p = params(cfg)
     a = gemmstrides(A); b = gemmstrides(B); c = gemmstrides(C)
     M, N, K = checkdims(C, A, B)
@@ -62,6 +70,7 @@ function launch(cfg::Type{<:Config}, C, A, B; α = 1f0, β = 0f0, bias = nothing
         C = partials; c = (partials, 1, 1, M)      # dense planes, element (i, j, s) at 1 + i + j*M + s*M*N
         α, β, bias, epi = 1f0, 0f0, nothing, identity
     end
+    static === nothing && (static = va && vb && specializeshape(cfg, caps, eltype(C), (la,lb)))
     so = shared_output(cfg, eltype(C), wideok(c, (c[3], c[4])), K)
     # gemmstrides' offsets are 1-based: element (i, j), from 0, at base[o + i*rs + j*cs]
     # `static`: the shape and strides as `Val`s, one kernel per shape (see the kernel)

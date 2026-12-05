@@ -332,6 +332,10 @@ function blastests(d)
             for shape in ((513,512,512),(64,4096,512),(1024,1024,2048))
                 @test !MantleBLAS.short64product(measured,shape...)
             end
+            @test gemmerr(d,nothing,1152,288,2048;Ta=Float16,Tc=Float16,
+                          α=0.7f0,bias=true,epi=abs) < 2e-3
+            @test gemmerr(d,nothing,1024,256,2048;Ta=Float16,Tc=Float16,
+                          β=0.3f0,bias=true) < 2e-3
         end
         if MantleBLAS.supported(MantleBLAS.Cooperative{64,64,16}, caps, Float16, Float16)
             measured = Mantle.DeviceCaps(caps; cores = 48)
