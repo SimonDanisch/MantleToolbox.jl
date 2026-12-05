@@ -88,7 +88,11 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing) wher
                 Config{Cooperative{64,32,16},1,1,1,4,ka,(2,2),true,8,Int32,1}
             end
         elseif M * N <= 1024^2
-            Config{Cooperative{32,64,16},1,1,4,1,2,(2,2),true,8,Int32,1}
+            # Packed reads also help smaller matrix atoms. Prefetching benefits
+            # half output; fp32 output and split-K partials prefer fewer registers.
+            packed = Config{Cooperative{32,64,16},1,1,4,1,2,(1,1),true,8,Int32,Pipeline{1,true,false}}
+            prefetch = Tc === Float16 && splitsfor(packed, caps, M, N, K) == 1
+            Config{Cooperative{32,64,16},1,1,4,1,2,(1,1),true,8,Int32,Pipeline{1,true,prefetch}}
         else
             # Large products benefit from reusing B across consecutive row tiles.
             group = K >= 1024 && M * N >= 4096^2 ? 1 : 8

@@ -222,6 +222,16 @@ function blastests(d)
         @test gemmerr(d, nothing, 193, 97, 257; β = 0.5f0) < 1e-5
         @test gemmerr(d, nothing, 576, 2304, 1024; Ta = Float16) < 1e-4
         @test gemmerr(d, nothing, 129, 33, 65; Ta = Float16, Tc = Float16, bias = true) < 2e-3
+        if MantleBLAS.supported(MantleBLAS.Cooperative{64,64,16}, caps, Float16, Float16)
+            measured = Mantle.DeviceCaps(caps; cores = 48)
+            half = choose(measured, 1024, 1024, 1024, Float16, Float16; Tc = Float16)
+            mixed = choose(measured, 1024, 1024, 1024, Float16, Float16; Tc = Float32)
+            @test MantleBLAS.packed_staging(half)
+            @test MantleBLAS.prefetch_staging(half)
+            @test MantleBLAS.packed_staging(mixed)
+            @test !MantleBLAS.prefetch_staging(mixed)
+            @test gemmerr(d, nothing, 256, 64, 256; Ta = Float16, Tc = Float16, β = 0.5f0, bias = true) < 2e-3
+        end
     end
     @testset "dimensions and output strides" begin
         A = KI.allocate(d, Float16, (128, 128)); copyto!(A, rand(Float16, 128, 128))
