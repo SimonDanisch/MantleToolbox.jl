@@ -37,6 +37,16 @@ const COOP_CFGS = [cfg(Coop,4,4,2,2,2,(2,2),true,1), cfg(Coop,4,4,2,2,1,(2,6),tr
 
 function tuningtests(d)
     caps = Mantle.caps(d)
+    @testset "tuning includes the measured prefetched tile" begin
+        prefetched = cfg(Coop,4,4,2,2,1,(0,1),true,MantleBLAS.Pipeline{1,true,true})
+        for (Ta,Tb) in ((Float16,Float16),(Float32,Float32))
+            available = MantleBLAS.tuningcandidates(caps,Ta,Tb)
+            supported = MantleBLAS.fitsdevice(prefetched,caps,Ta) && legal(prefetched,Tb)
+            @test (prefetched in available) == supported
+        end
+        tight = Mantle.DeviceCaps(caps;sharedbudget=smem_bytes(prefetched)-1)
+        @test prefetched ∉ MantleBLAS.tuningcandidates(tight,Float16,Float16)
+    end
     @testset "tuning includes the default" begin
         for T in (Float16,Float32), Tc in (Float16,Float32),
             (m,n,k) in ((1024,1024,1024),(1152,16384,288),(2048,2048,2048)),

@@ -92,7 +92,7 @@ function gemv_body(T,R,KP,U,localreduce)
         end
         $(localreduce ? quote
         $(gemv_shuffle_expr(accs,R,KP,W))
-        KI.barrier()
+        KI.barrier(KI.LOCAL_MEM_FENCE)
         if tid<Int32($R)
             for q in Int32(1):(Int32($(R*KP))÷sg-Int32(1))
                 $([quote

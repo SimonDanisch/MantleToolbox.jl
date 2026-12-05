@@ -46,14 +46,14 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
             kf = k0; $fetchA; $fetchB
             while k0 + $I($BK) < K
                 $(stage(0))
-                KI.barrier()
+                KI.barrier(KI.LOCAL_MEM_FENCE)
                 kf = k0 + $I($BK); $fetchA; $fetchB
                 $(multiply(0))
-                KI.barrier()
+                KI.barrier(KI.LOCAL_MEM_FENCE)
                 k0 += $I($BK)
             end
             $(stage(0))
-            KI.barrier()
+            KI.barrier(KI.LOCAL_MEM_FENCE)
             $(multiply(0))
         end
     elseif p.ST == 1 && p.EXACT
@@ -62,9 +62,9 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
             while k0 < K
                 kf = k0; $fetchA; $fetchB
                 $(stage(0))
-                KI.barrier()
+                KI.barrier(KI.LOCAL_MEM_FENCE)
                 $(multiply(0))
-                KI.barrier()
+                KI.barrier(KI.LOCAL_MEM_FENCE)
                 k0 += $I($BK)
             end
         end
@@ -79,9 +79,9 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
             $edgesetupA; $edgesetupB
             kf = k0; off = $I(0)
             $edgefetchA; $edgefetchB; $edgestoreA; $edgestoreB
-            KI.barrier()
+            KI.barrier(KI.LOCAL_MEM_FENCE)
             $(multiply(0))
-            KI.barrier()
+            KI.barrier(KI.LOCAL_MEM_FENCE)
         end
         quote
             k0 = kstart
@@ -89,9 +89,9 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
                 while k0 + $I($BK) <= K
                     kf = k0; off = $I(0)
                     $fetchA; $fetchB; $storeA; $storeB
-                    KI.barrier()
+                    KI.barrier(KI.LOCAL_MEM_FENCE)
                     $(multiply(0))
-                    KI.barrier()
+                    KI.barrier(KI.LOCAL_MEM_FENCE)
                     k0 += $I($BK)
                 end
                 if k0 < K
@@ -118,27 +118,27 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
             if nb > $I(1)
                 $fetchA; $fetchB
             end
-            KI.barrier()
+            KI.barrier(KI.LOCAL_MEM_FENCE)
             b = $I(0)
             while b + $I(2) < nb
                 $(stage(1))
                 kf = (b + $I(2)) * $I($BK)
                 $fetchA; $fetchB
                 $(multiply(0))
-                KI.barrier()
+                KI.barrier(KI.LOCAL_MEM_FENCE)
                 $(stage(0))
                 kf = (b + $I(3)) * $I($BK)
                 if b + $I(3) < nb
                     $fetchA; $fetchB
                 end
                 $(multiply(1))
-                KI.barrier()
+                KI.barrier(KI.LOCAL_MEM_FENCE)
                 b += $I(2)
             end
             if b + $I(1) < nb
                 $(stage(1))
                 $(multiply(0))
-                KI.barrier()
+                KI.barrier(KI.LOCAL_MEM_FENCE)
                 $(multiply(1))
             else
                 $(multiply(0))

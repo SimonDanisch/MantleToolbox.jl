@@ -128,7 +128,7 @@ function store_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
             $direct
         else
         copyto!(sC, Int(s * $I($(M * N))) + 1, $M, c_i_j)
-        KI.barrier()
+        KI.barrier(KI.LOCAL_MEM_FENCE)
         Base.Cartesian.@nexprs $(M * N ÷ 32) q -> begin
             e = lane + $I(32) * $I(q - 1)
             er, ec = splitidx(e, Val($M))
@@ -138,7 +138,7 @@ function store_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
                 @inbounds C[ci] = outval(C, ci, sC[s * $I($(M * N)) + e + $I(1)], α, β, bias, gi, epi)
             end
         end
-        KI.barrier()
+        KI.barrier(KI.LOCAL_MEM_FENCE)
         end
     end
 end
@@ -189,7 +189,7 @@ function shared_store_expr(cfg)
     end : :(@inbounds store_half8!(C, ci, sA[v + $I(1)], sA[v + $I(2)], epi))
     quote
         for sw in $I(0):$I($(ns ÷ batch - 1))
-            KI.barrier()
+            KI.barrier(KI.LOCAL_MEM_FENCE)
             if s ÷ $I($batch) == sw
                 acc = scale(c_i_j, α)
                 bias === nothing || (acc = Mantle.coopmat_add(acc,
@@ -198,7 +198,7 @@ function shared_store_expr(cfg)
                 copyto!(sA, $I(1) + (s % $I($batch)) * $I($(M * N ÷ width)), $I($(M ÷ width)),
                     convert(AcceleratedMatrix{Float16,$M,$N,Accumulator}, acc))
             end
-            KI.barrier()
+            KI.barrier(KI.LOCAL_MEM_FENCE)
             for q in $I(0):$I($(batch * M * N ÷ (nt * 8) - 1))
                 x = tid * $I(8) + q * $I($(nt * 8))
                 ri, cj = x % $I($M), (x % $I($(M * N))) ÷ $I($M)

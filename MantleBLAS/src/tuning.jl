@@ -87,6 +87,10 @@ function tuningcandidates(caps, Ta, Tb)
               for policy in (Pipeline{1,true,false}, Pipeline{1,true,true}, Pipeline{2,true,false})]
     append!(base, filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), buffered))
     append!(base, filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), packed))
+    # A measured 128x128x16 prefetched tile uses no A padding. The general
+    # packed sweep preserves its scalar tiles' padding and cannot discover it.
+    prefetched = Config{Coop,4,4,2,2,1,(0,1),true,8,Int32,Pipeline{1,true,true}}
+    fitsdevice(prefetched, caps, Ta) && legal(prefetched, Tb) && push!(base, prefetched)
     return base
 end
 
