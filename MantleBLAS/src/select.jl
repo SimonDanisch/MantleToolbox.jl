@@ -106,6 +106,10 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing) wher
         # A 192-row tile fills these products without a partial 128-row tile.
         # Its wider K block overlaps the next operand fetch with matrix work.
         Config{Coop,3,4,4,2,4,(0,1),true,8,Int32,Pipeline{1,true,true}}
+    elseif supported(Coop, caps, Ta, Tb) && caps.subgroup >= 64 &&
+           Tc === Float16 && min(M,N) >= 2048 && K >= 1024
+        # Packed shared tiles reduce staging instructions for large products.
+        Config{Coop,4,4,2,2,2,(0,1),true,8,Int32,Pipeline{1,true,false}}
     elseif Ta === Tb === Float32 && caps.cores > 0 && caps.subgroup >= 32 && min(M,N) >= 64
         if caps.subgroup >= 64
             if M % 128 != 0
