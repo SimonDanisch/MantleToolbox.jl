@@ -21,8 +21,9 @@ function tune(C, A, B; configs=nothing, rounds::Int=5, target_seconds::Real=0.01
     # Keep C's layout (including transpose/views) without touching its parent.
     # The kernel accepts the storage and strides directly, so replace only storage.
     storage = KI.allocate(dev, eltype(C), size(c))
-    available = configs === nothing ? tuningcandidates(caps, eltype(A), eltype(B)) : collect(configs)
     layouts = inputlayouts(A, B)
+    available = configs === nothing ?
+        tuningcandidates(caps, M, N, K, eltype(A), eltype(B), eltype(C); layouts) : collect(configs)
     available = unique(operandconfig(c, caps, eltype(A), eltype(B), layouts) for c in available)
     pool = filter(available) do cfg
         fitsdevice(cfg, caps, eltype(A)) && legal(cfg, eltype(B)) &&
@@ -63,6 +64,14 @@ function tune(C, A, B; configs=nothing, rounds::Int=5, target_seconds::Real=0.01
     measurements = [sort!(samples[:, i])[cld(rounds, 2)] for i in eachindex(trials)]
     order = sortperm(measurements)
     return (ranking=Tuple(pool[order]), seconds=measurements[order])
+end
+
+function tuningcandidates(caps, M, N, K, Ta, Tb, Tc; layouts=(:r,:k))
+    # Measured starting points can use padding, tile order or pipelines that the
+    # general search does not enumerate. Always measure the untuned choice too.
+    base = tuningcandidates(caps, Ta, Tb)
+    pushfirst!(base, choose(caps, M, N, K, Ta, Tb; Tc, layouts))
+    return base
 end
 
 function tuningcandidates(caps, Ta, Tb)

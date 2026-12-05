@@ -37,6 +37,14 @@ const COOP_CFGS = [cfg(Coop,4,4,2,2,2,(2,2),true,1), cfg(Coop,4,4,2,2,1,(2,6),tr
 
 function tuningtests(d)
     caps = Mantle.caps(d)
+    @testset "tuning includes the default" begin
+        for T in (Float16,Float32), Tc in (Float16,Float32),
+            (m,n,k) in ((1024,1024,1024),(1152,16384,288),(2048,2048,2048)),
+            layouts in ((:r,:k),(:k,:r))
+            available = MantleBLAS.tuningcandidates(caps,m,n,k,T,T,Tc;layouts)
+            @test choose(caps,m,n,k,T,T;Tc,layouts) in available
+        end
+    end
     T = MantleBLAS.atomfor(caps, Float16, Float16) <: MantleBLAS.Cooperative ? Float16 : Float32
     A = KI.allocate(d, T, (128, 128)); copyto!(A, rand(T, 128, 128))
     B = KI.allocate(d, T, (128, 128)); copyto!(B, rand(T, 128, 128))
@@ -52,6 +60,7 @@ function tuningtests(d)
             result = tune(output, A, B; configs=pool, rounds=1, target_seconds=0.001)
             @test Array(C) == original
             @test length(result.ranking) == length(pool) && issorted(result.seconds) && all(>(0), result.seconds)
+            @test Set(result.ranking) == Set(pool)
             @test choose(caps, 128, 128, 128, T, T; ranking=result.ranking) == first(result.ranking)
             gemm!(output, A, B; ranking=result.ranking); KI.synchronize(d)
             @test Array(output) ≈ Float32.(Array(A)) * Float32.(Array(B)) rtol=1e-5
