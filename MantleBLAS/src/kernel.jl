@@ -11,7 +11,7 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT)
     BBASE = SO ? p.ST * LA_ : 0
     st = smemtype(cfg)
     nexp(n, v, ex) = :(Base.Cartesian.@nexprs $n $v -> $ex)
-    lanesetup = AT <: RegisterTile ? :((lr, lc) = splitidx(lane, Val(8))) : :()
+    lanesetup = AT <: RegisterTile ? :((lr, lc) = splitidx(lane, Val($(lane_rows(AT))))) : :()
     # Interior blocks (the workgroup's tile inside C, a whole K block) stage with 16-byte
     # loads where the host found them aligned, else with unguarded element loads; an
     # inexact config adds a guarded staging for the blocks at the edges.

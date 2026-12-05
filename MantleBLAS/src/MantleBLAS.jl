@@ -1,6 +1,6 @@
 # One GEMM kernel for every math unit: a workgroup tile of WM x WN subgroups, each owning
 # STM x STN atoms, K in blocks of KA atoms. An atom is the unit a subgroup multiplies
-# with: scalar FMA (64 lanes, register blocks) or a cooperative matrix (32 lanes,
+# with: scalar FMA (a configured lane grid and register block) or a cooperative matrix (32 lanes,
 # dimensions from the device capability table). The body is written once; an atom
 # contributes its shared-memory layout and five expressions (zero, load_a, load_b,
 # mma, store). Which configuration runs is chosen

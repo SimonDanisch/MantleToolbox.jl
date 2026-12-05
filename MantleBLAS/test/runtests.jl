@@ -66,6 +66,19 @@ end
 
 function outertests(d)
     @testset "outer-product atom" begin
+        for (lm,ln) in ((8,4),(4,8))
+            at = MantleBLAS.OuterProduct{4,8,lm,ln}
+            c = cfg(at,2,2,2,2,16,(1,1),true,MantleBLAS.Pipeline{1,false,true})
+            fits(d,c,Float32) || continue
+            m,n,k = bm(c),bn(c),3bk(c)
+            for (ta,tb) in ((false,false),(true,false),(false,true),(true,true))
+                @test gemmerr(d,c,m,k,n;tA=ta,tB=tb,α=0.7f0,β=-0.3f0,bias=true)<1e-5
+            end
+            @test gemmerr(d,c,m,0,n;bias=true)<1e-5
+            @test gemmerr(d,c,m,k,n;splits=5)<1e-5
+            g = MantleBLAS.guardedconfig(c)
+            @test gemmerr(d,g,m-3,k-1,n+1;α=0.7f0,β=0.3f0,bias=true)<1e-5
+        end
         for (tm, tn, stm, stn, ka, stages) in ((4,4,2,1,16,1), (4,8,2,1,16,1), (4,4,2,2,8,2))
             at = MantleBLAS.OuterFMA{tm,tn}
             c = cfg(at, stm, stn, 2, 2, ka, (1,1), true, stages)

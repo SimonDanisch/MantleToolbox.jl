@@ -10,7 +10,9 @@ function atomfor(caps, ::Type{Ta}, ::Type{Tb}) where {Ta,Tb}
 end
 
 supported(::Type{<:FMA}, caps, ::Type, ::Type) = true
-supported(::Type{OuterFMA{TM,TN}}, caps, ::Type, ::Type) where {TM,TN} = TM % 4 == TN % 4 == 0
+supported(::Type{OuterProduct{TM,TN,LM,LN}}, caps, ::Type, ::Type) where {TM,TN,LM,LN} =
+    TM > 0 && TN > 0 && TM % 4 == TN % 4 == 0 &&
+    ispow2(LM) && ispow2(LN) && LM * LN in (32,64)
 function supported(::Type{Cooperative{M,N,K}}, caps, ::Type{Ta}, ::Type{Tb}) where {M,N,K,Ta,Tb}
     Ta === Float16 && Tb === Float16 && caps.coopmatsubgroup == 32 &&
         Mantle.supports(caps, Mantle.MatrixShape(Float16, Float32, M, N, K, Mantle.SubgroupScope()))
@@ -38,7 +40,7 @@ end
 function candidates(caps, ::Type{Ta}, ::Type{Tb}) where {Ta,Tb}
     default = atomfor(caps, Ta, Tb)
     atoms = Any[default]
-    default === FMA && push!(atoms, OuterFMA)
+    default === FMA && push!(atoms, OuterProduct)
     if default <: Cooperative
         for s in caps.shapes
             at = Cooperative{s.M,s.N,s.K}
@@ -64,6 +66,13 @@ function candidates(::Type{OuterFMA})
      for (TM,TN) in ((4,4),(8,4),(4,8))
      for (STM,STN,WM,WN) in ((2,2,2,2),(1,1,2,2),(2,1,2,2),(1,2,2,2))
      for KA in (8,16,32) for E in (true,false)]
+end
+
+function candidates(::Type{OuterProduct})
+    vcat(candidates(OuterFMA),
+        [Config{OuterProduct{TM,TN,LM,LN},STM,STN,2,2,KA,(1,1),E,8,Int32,Pipeline{1,false,true}}
+         for (LM,LN) in ((8,4),(4,8)) for (TM,TN) in ((4,4),(4,8),(8,4))
+         for (STM,STN) in ((2,2),(1,2),(2,1)) for KA in (16,32) for E in (true,false)])
 end
 
 isexact(cfg) = params(cfg).EXACT
@@ -134,6 +143,8 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing) wher
             Config{OuterFMA{4,4},1,2,2,2,32,(1,1),true,8,Int32,Pipeline{1,false,true}}
         elseif M * N <= 1024^2
             Config{OuterFMA{4,4},1,2,2,2,16,(1,1),true,8,Int32,2}
+        elseif K >= 1024 && Tc === Float32
+            Config{OuterProduct{4,8,8,4},2,2,2,2,16,(1,1),true,8,Int32,Pipeline{1,false,true}}
         else
             Config{OuterFMA{4,4},2,2,2,2,32,(1,1),true,8,Int32,1}
         end

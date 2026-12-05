@@ -25,19 +25,19 @@ end
 @inline mma(::Type{FMA{TM,TN}}, a, b, c) where {TM,TN} =
     ntuple(q -> (t = (q - 1) % TM + 1; u = (q - 1) ÷ TM + 1; dot4(a[t], b[u], c[q])), Val(TM * TN))
 
-function load_a_expr(::Type{OuterFMA{TM,TN}}, cfg) where {TM,TN}
+function load_a_expr(::Type{AT}, cfg) where {TM,TN,AT<:OuterProduct{TM,TN}}
     LD = smem_ld(cfg, :A); I = params(cfg).I
-    rows = [:((@inbounds sA[oA + $I(1) + (am + $I((i - 1) * $(8TM)) + lr * $I($TM)) ÷ $I(4) +
+    rows = [:((@inbounds sA[oA + $I(1) + (am + $I((i - 1) * $(atom_m(AT))) + lr * $I($TM)) ÷ $I(4) +
                           $I($(div(t - 1, 4))) + $I(kt - 1) * $I($LD)])[$(mod(t - 1, 4) + 1)]) for t in 1:TM]
     :(a_i = $(Expr(:tuple, rows...)))
 end
-function load_b_expr(::Type{OuterFMA{TM,TN}}, cfg) where {TM,TN}
+function load_b_expr(::Type{AT}, cfg) where {TM,TN,AT<:OuterProduct{TM,TN}}
     LD = smem_ld(cfg, :B); I = params(cfg).I
-    cols = [:((@inbounds sB[oB + $I(1) + (an + $I((j - 1) * $(8TN)) + lc * $I($TN)) ÷ $I(4) +
+    cols = [:((@inbounds sB[oB + $I(1) + (an + $I((j - 1) * $(atom_n(AT))) + lc * $I($TN)) ÷ $I(4) +
                           $I($(div(u - 1, 4))) + $I(kt - 1) * $I($LD)])[$(mod(u - 1, 4) + 1)]) for u in 1:TN]
     :(b_j = $(Expr(:tuple, cols...)))
 end
-@inline mma(::Type{OuterFMA{TM,TN}}, a, b, c) where {TM,TN} =
+@inline mma(::Type{<:OuterProduct{TM,TN}}, a, b, c) where {TM,TN} =
     ntuple(q -> (t = (q - 1) % TM + 1; u = (q - 1) ÷ TM + 1; muladd(a[t].value, b[u].value, c[q])), Val(TM * TN))
 
 function zero_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
@@ -82,12 +82,12 @@ end
 
 function store_expr(::Type{AT}, cfg) where {TM,TN,AT<:RegisterTile{TM,TN}}
     p = params(cfg); I = p.I
-    row = AT <: OuterFMA ? :(lr * $I($TM) + $I(t - 1)) : :(lr + $I(8 * (t - 1)))
+    row = AT <: OuterProduct ? :(lr * $I($TM) + $I(t - 1)) : :(lr + $I(8 * (t - 1)))
     quote
         Base.Cartesian.@nexprs $TN u -> Base.Cartesian.@nexprs $TM t -> begin
             q = (u - 1) * $TM + t
-            gi = tm + am + $I((i - 1) * $(8TM)) + $row
-            gj = tn + an + $I((j - 1) * $(8TN)) + lc * $I($TN) + $I(u - 1)
+            gi = tm + am + $I((i - 1) * $(atom_m(AT))) + $row
+            gj = tn + an + $I((j - 1) * $(atom_n(AT))) + lc * $I($TN) + $I(u - 1)
             if interior || ((gi < M) & (gj < N))
                 ci = co + gi * cr + gj * cc
                 @inbounds C[ci] = outval(C, ci, c_i_j[q], α, β, bias, gi, epi)
