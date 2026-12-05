@@ -1,5 +1,22 @@
 # ── selection ────────────────────────────────────────────────────────────────
 
+"""
+    ExecutionChoice(config, splits)
+
+A kernel configuration and its measured split-K count. Entries of this type in
+`gemm!(...; ranking=...)` keep both choices exactly; an entry that is illegal for
+the current operation is skipped. Plain `Config` entries retain heuristic
+splitting and layout adaptation. Timing rankings apply to the operation measured.
+"""
+struct ExecutionChoice{C<:Config}
+    config::Type{C}
+    splits::Int
+    function ExecutionChoice(config::Type{C}, splits::Integer) where {C<:Config}
+        splits >= 1 || throw(ArgumentError("splits must be positive"))
+        new{C}(config, Int(splits))
+    end
+end
+
 """Default instruction from the device's fp16-to-fp32 matrix table, or scalar FMA."""
 function atomfor(caps, ::Type{Ta}, ::Type{Tb}) where {Ta,Tb}
     if Ta === Float16 && Tb === Float16 && caps.coopmat && caps.coopmatsubgroup == 32
@@ -206,6 +223,8 @@ end
 
 The config for an `M x N x K` product: the first legal configuration in `ranking`,
 when supplied, then a measured capability/shape choice when one applies.
+For `ExecutionChoice` entries this returns only their configuration; `gemm!`
+also preserves their split count.
 Otherwise choose exact tilings when available, and the largest tile
 that still gives every core a workgroup, preferring K blocks up to 32 elements.
 With no reported core count, use a conservative 64 x 64 tile before measured tuning.
@@ -215,19 +234,25 @@ Shared operands follow these layouts where supported and within the device budge
 """
 function choose(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc = nothing, ranking = nothing, layouts = (:r,:k)) where {Ta,Tb}
     c = chooseconfig(caps, M, N, K, Ta, Tb; Tc, ranking, layouts)
+    c isa ExecutionChoice && return c.config
     return operandconfig(c, caps, Ta, Tb, layouts)
 end
 
+function rankedconfig(c::Type{<:Config}, caps, M, N, K, Ta, Tb)
+    if isexact(c) && !(M % bm(c) == N % bn(c) == K % bk(c) == 0)
+        params(c).ST == 1 || return nothing
+        c = guardedconfig(c)
+    end
+    return fitsdevice(c, caps, Ta) && legal(c, Tb) && supported(atomof(c), caps, Ta, Tb) ? c : nothing
+end
+rankedconfig(c::ExecutionChoice, caps, M, N, K, Ta, Tb) =
+    executionlegal(c, caps, M, N, K, Ta, Tb, false) ? c : nothing
+
 function chooseconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc, ranking, layouts) where {Ta,Tb}
     if ranking !== nothing
-        for c in ranking
-            if isexact(c) && !(M % bm(c) == N % bn(c) == K % bk(c) == 0)
-                # Double buffering has no guarded variant yet.
-                p = params(c)
-                p.ST == 1 || continue
-                c = guardedconfig(c)
-            end
-            fitsdevice(c, caps, Ta) && legal(c, Tb) && supported(atomof(c), caps, Ta, Tb) && return c
+        for entry in ranking
+            c = rankedconfig(entry, caps, M, N, K, Ta, Tb)
+            c === nothing || return c
         end
     end
     preferred = preferredconfig(caps, M, N, K, Ta, Tb; Tc, layouts)
@@ -318,6 +343,36 @@ function executionconfig(cfg, caps, M, N, K, Ta, Tb, guarded_output)
     return cfg, splits
 end
 
+"Whether an explicit execution choice can run unchanged for this operation."
+function executionlegal(choice::ExecutionChoice, caps, M, N, K, Ta, Tb, guarded_output)
+    cfg, splits = choice.config, choice.splits
+    fitsdevice(cfg, caps, Ta) && legal(cfg, Tb) && supported(atomof(cfg), caps, Ta, Tb) || return false
+    isexact(cfg) && !(M % bm(cfg) == N % bn(cfg) == K % bk(cfg) == 0) && return false
+    splits > 1 && params(cfg).ST != 1 && return false
+    splits == 1 && atomof(cfg) <: Cooperative && isexact(cfg) && guarded_output && return false
+    return true
+end
+
+function chooseexecution(caps, M, N, K, Ta, Tb; Tc=nothing, ranking=nothing,
+                         layouts=(:r,:k), guarded_output=false)
+    if ranking !== nothing
+        for entry in ranking
+            if entry isa ExecutionChoice
+                executionlegal(entry, caps, M, N, K, Ta, Tb, guarded_output) && return entry
+            else
+                cfg = rankedconfig(entry, caps, M, N, K, Ta, Tb)
+                cfg === nothing && continue
+                cfg = operandconfig(cfg, caps, Ta, Tb, layouts)
+                return ExecutionChoice(executionconfig(cfg, caps, M, N, K, Ta, Tb, guarded_output)...)
+            end
+        end
+    end
+    cfg = choose(caps, M, N, K, Ta, Tb; Tc, layouts)
+    return ExecutionChoice(executionconfig(cfg, caps, M, N, K, Ta, Tb, guarded_output)...)
+end
+
+guardedoutput(output, β=0f0) = !iszero(β) || !wideok(output, (output[3], output[4]))
+
 """
     gemm!(C, A, B; α = 1, β = 0, bias = nothing, epi = identity, ranking = nothing) -> C
 
@@ -338,13 +393,13 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
     # selection is a host-side search over ~100 candidates: once per device, shape,
     # types and ranking (in Mantle this belongs in the device's state)
     output = gemmstrides(C)
-    guarded_output = !iszero(β) || !wideok(output, (output[3], output[4]))
+    guarded_output = guardedoutput(output, β)
     layouts = inputlayouts(A, B)
-    cfg, splits = get!(CHOSEN, (objectid(dev), M, N, K, eltype(A), eltype(B), eltype(C), objectid(ranking), guarded_output, layouts)) do
+    choice = get!(CHOSEN, (:gemm_execution, objectid(dev), M, N, K, eltype(A), eltype(B), eltype(C), objectid(ranking), guarded_output, layouts)) do
         caps = Mantle.caps(dev)
-        c = choose(caps, M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking, layouts)
-        executionconfig(c, caps, M, N, K, eltype(A), eltype(B), guarded_output)
+        chooseexecution(caps, M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking, layouts, guarded_output)
     end
+    cfg, splits = choice.config, choice.splits
     if splits > 1
         P = partials(dev, M, N, splits)
         runlaunches!(dev, [launch(cfg, C, A, B; splits, partials = P), reduce_launch(C, P; α, β, bias, epi)])

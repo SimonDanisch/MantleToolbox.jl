@@ -26,6 +26,6 @@ include("gemv.jl")
 include("select.jl")
 include("tuning.jl")
 
-export gemm!, tune
+export gemm!, tune, ExecutionChoice
 
 end # module

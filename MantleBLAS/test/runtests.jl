@@ -1,6 +1,8 @@
 using Test, LinearAlgebra, MantleBLAS, Mantle
 import KernelInterface as KI
 using MantleBLAS: Config, FMA, Coop, launch, choose, bm, bn, bk, smem_bytes, wgsize, legal
+include(joinpath(@__DIR__, "execution_choices.jl"))
+ExecutionChoiceTests.cpu()
 
 """`C = α A B + β C + bias` on `d` with `cfg` (or the selector's choice), its error relative
 to a Float64 reference."""
@@ -68,10 +70,12 @@ function tuningtests(d)
         for output in (C, transpose(C))
             original = Array(C)
             result = tune(output, A, B; configs=pool, rounds=1, target_seconds=0.001)
+            expected = MantleBLAS.tuningchoices(pool,caps,128,128,128,T,T;
+                guarded_output=MantleBLAS.guardedoutput(Mantle.gemmstrides(output)))
             @test Array(C) == original
-            @test length(result.ranking) == length(pool) && issorted(result.seconds) && all(>(0), result.seconds)
-            @test Set(result.ranking) == Set(pool)
-            @test choose(caps, 128, 128, 128, T, T; ranking=result.ranking) == first(result.ranking)
+            @test length(result.ranking) == length(expected) && issorted(result.seconds) && all(>(0), result.seconds)
+            @test Set(result.ranking) == Set(expected)
+            @test choose(caps, 128, 128, 128, T, T; ranking=result.ranking) == first(result.ranking).config
             gemm!(output, A, B; ranking=result.ranking); KI.synchronize(d)
             @test Array(output) ≈ Float32.(Array(A)) * Float32.(Array(B)) rtol=1e-5
             if !isempty(buffered)
@@ -185,7 +189,7 @@ function operandlayouttests(d)
         C = Mantle.devicearray(d,fill(7f0,128,128))
         tuned = tune(C,A,B;configs=(base,),rounds=1,target_seconds=0.001)
         @test all(==(7f0),Array(C))
-        @test (MantleBLAS.vecdim(first(tuned.ranking),Val(:A)),MantleBLAS.vecdim(first(tuned.ranking),Val(:B))) == (:k,:r)
+        @test (MantleBLAS.vecdim(first(tuned.ranking).config,Val(:A)),MantleBLAS.vecdim(first(tuned.ranking).config,Val(:B))) == (:k,:r)
         gemm!(C,A,B;ranking=tuned.ranking);KI.synchronize(d)
         @test Array(C) ≈ Float32.(Array(A))*Float32.(Array(B)) rtol=1e-5
     end
@@ -202,6 +206,7 @@ function blastests(d)
         end
     end
     tuningtests(d)
+    ExecutionChoiceTests.gpu(d)
     outertests(d)
     localgemvtests(d)
     operandlayouttests(d)

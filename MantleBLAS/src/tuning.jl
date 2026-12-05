@@ -1,21 +1,25 @@
 """
     tune(C, A, B; configs=nothing, rounds=5, target_seconds=0.01)
 
-Measure legal configurations for this device, shape, input types and output type.
-Return `(ranking, seconds)`, sorted fastest first. Reuse the ranking with
+Measure legal configurations for this device, shape, input types and output type,
+each unsplit and with its heuristic split count. Return `(ranking, seconds)`,
+sorted fastest first, where `ranking` contains [`ExecutionChoice`](@ref) values.
+Their `.config` and `.splits` describe the actual launches measured. Reuse with
 `gemm!(C, A, B; ranking=result.ranking)`. Compilation is excluded from measurements.
 
 Tuning writes to a separate output with the same strides as `C`; it preserves `C`,
 `A`, and `B`. It measures the complete default operation (α=1, β=0, no epilogue),
 including any split-K reduction. Matrix-vector tuning is not supported. It can
 compile many kernels, so call it explicitly when a shape will be reused. `configs`
-restricts the search to a supplied collection.
+restricts the search to a supplied collection of configurations or explicit
+execution choices. Legal guarded and exact candidates are both measured.
 """
 function tune(C, A, B; configs=nothing, rounds::Int=5, target_seconds::Real=0.01)
     M, N, K = checkdims(C, A, B)
     M > 0 && N > 1 && K > 0 || throw(ArgumentError("tuning requires M,K > 0 and N > 1"))
     rounds > 0 && target_seconds > 0 || throw(ArgumentError("timing limits must be positive"))
-    c, _, rs, _ = gemmstrides(C)
+    output = gemmstrides(C)
+    c = output[1]
     dev = Mantle.Device(Mantle.KernelAbstractions.get_backend(c))
     caps = Mantle.caps(dev)
     # Keep C's layout (including transpose/views) without touching its parent.
@@ -24,18 +28,12 @@ function tune(C, A, B; configs=nothing, rounds::Int=5, target_seconds::Real=0.01
     layouts = inputlayouts(A, B)
     available = configs === nothing ?
         tuningcandidates(caps, M, N, K, eltype(A), eltype(B), eltype(C); layouts) : collect(configs)
-    available = unique(operandconfig(c, caps, eltype(A), eltype(B), layouts) for c in available)
-    pool = filter(available) do cfg
-        fitsdevice(cfg, caps, eltype(A)) && legal(cfg, eltype(B)) &&
-        supported(atomof(cfg), caps, eltype(A), eltype(B)) &&
-        (!isexact(cfg) || (M % bm(cfg) == N % bn(cfg) == K % bk(cfg) == 0))
-    end
-    # If exact tiles are possible, match choose's exact-first selection policy.
-    any(isexact, pool) && filter!(isexact, pool)
+    pool = tuningchoices(available, caps, M, N, K, eltype(A), eltype(B);
+                         layouts, guarded_output=guardedoutput(output))
     isempty(pool) && throw(ArgumentError("no supplied GEMM configurations fit this operation"))
     trials = []
-    for cfg in pool
-        cfg, splits = executionconfig(cfg, caps, M, N, K, eltype(A), eltype(B), rs != 1)
+    for choice in pool
+        cfg, splits = choice.config, choice.splits
         launches = if splits > 1
             P = partials(dev, M, N, splits)
             [launch(cfg, C, A, B; splits, partials=P), reduce_launch(C, P)]
@@ -64,6 +62,27 @@ function tune(C, A, B; configs=nothing, rounds::Int=5, target_seconds::Real=0.01
     measurements = [sort!(samples[:, i])[cld(rounds, 2)] for i in eachindex(trials)]
     order = sortperm(measurements)
     return (ranking=Tuple(pool[order]), seconds=measurements[order])
+end
+
+"Normalize and deduplicate the actual executions to measure, without fallback tiles."
+function tuningchoices(available, caps, M, N, K, Ta, Tb;
+                       layouts=(:r,:k), guarded_output=false)
+    choices = ExecutionChoice[]
+    for entry in available
+        if entry isa ExecutionChoice
+            executionlegal(entry, caps, M, N, K, Ta, Tb, guarded_output) && push!(choices, entry)
+            continue
+        end
+        cfg = operandconfig(entry, caps, Ta, Tb, layouts)
+        executionlegal(ExecutionChoice(cfg, 1), caps, M, N, K, Ta, Tb, false) || continue
+        for splits in unique((splitsfor(cfg, caps, M, N, K), 1))
+            c = splits == 1 && atomof(cfg) <: Cooperative && isexact(cfg) && guarded_output ?
+                guardedconfig(cfg) : cfg
+            choice = ExecutionChoice(c, splits)
+            executionlegal(choice, caps, M, N, K, Ta, Tb, guarded_output) && push!(choices, choice)
+        end
+    end
+    return unique(choices)
 end
 
 function tuningcandidates(caps, M, N, K, Ta, Tb, Tc; layouts=(:r,:k))
