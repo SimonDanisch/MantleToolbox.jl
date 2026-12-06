@@ -148,10 +148,22 @@ function reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
     cfg=Config{Coop,4,4,2,2,depth÷16,(0,1),exact,group,Int32,Pipeline{buffers,true,true}}
     base=GemmPlan(cfg)
     width=depth÷4
+    # Every thread copies the two K values of a pair in consecutive repetitions, so
+    # it can store whole shared vectors of the paired A layout below.
     amap=depth==16 ? LogicalMap(Layout(((32,4),4,4),((4,512),1,128)),(128,16)) :
-        LogicalMap(Layout((((16,2),4),8,4),(((8,128),1024),1,256)),(128,32))
+        LogicalMap(Layout((((16,2),4),8,(2,2)),(((8,256),1024),1,(128,512))),(128,32))
     bmap=LogicalMap(Layout((((4,8),4),width,4),(((128*width,1),32),128,8)),(128,depth))
-    shared_a=Layout((128,depth),(1,128))
+    # A matrix fragment register holds two consecutive K values of one row. Shared A
+    # keeps them together, so one 32-bit shared read fills a register: rocBLAS keeps A
+    # row-contiguous and fills the halves with two 16-bit reads that complete in order
+    # without a wait, but a compiler that tracks registers, not halves, waits between
+    # them (LLVM on gfx1151: 32 waits per K16 step). Each fragment's 32 rows (row
+    # 64w + 4c + f: wave w, lane c, fragment f) get their own block of 32·depth
+    # elements, K pairs 64 apart inside it, so the reads of one fragment's registers
+    # are the nearest ones to merge: element (r, k) at 32·depth·f + 2c + 32w + k%2 +
+    # 64(k÷2). With row-adjacent fragments LLVM merged the four fragments' registers
+    # into one 128-bit read per lane and moved them apart, spilling the K32 loop.
+    shared_a=Layout(((4,16,2),(2,depth÷2)),((32depth,2,32),(1,64)))
     shared_b=compose_layout(BlockPad(64,8),Layout((128,depth),(depth,1)))
     # One-buffer recipes keep per-repetition copy offsets: shared bases moved eight
     # address reloads into the K32 one-buffer loop on gfx1151 (unmeasured on GPU).

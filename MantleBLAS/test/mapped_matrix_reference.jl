@@ -122,6 +122,18 @@ function cpu(B=MB)
             reference=B.ReferenceBMap(lb,Int64(1),Int64(3),Int64(depth÷16-1),Int64(1)<<32)
             @test all(wide(r,c)==reference(r,c) for r in 0:15,c in 0:15)
             @test wide(Int32(1),Int32(2)) isa Int64
+            # The recipes' paired shared A (K pairs together, one block per fragment)
+            # composes through the generic coordinate layout.
+            paired=B.reference_plan(;depth).copy_a.destination
+            cp=B.reference_operand_layout(paired,:A)
+            @test B.layout_shape(cp)==((2,8),16,2,(2,2),depth÷16)
+            for wave in 0:1,fragment in 0:3,phase in 0:depth÷16-1
+                ma=B.ReferenceAMap(paired,Int32(wave),Int32(fragment),Int32(phase),Int32(256))
+                generic=B.MatrixMemoryMap(cp,(Int32(wave),Int32(fragment),Int32(phase)),Int32(256))
+                @test all(generic(r,c)==ma(r,c)==256+paired((expected_m(wave,fragment,c),16phase+r))
+                          for r in 0:15,c in 0:15)
+                @test generic(Int32(1),Int32(2)) isa Int32
+            end
         end
     end
     @testset "Mapped output, bias, tails and large offsets" begin
@@ -157,27 +169,30 @@ function cpu(B=MB)
         # nonsymmetric inputs so swapping or transposing a logical axis fails.
         a=[Float32(mod(3m+5k,17)-8)/16 for m in 0:127,k in 0:depth-1]
         b=[Float32(mod(7k+11n,19)-9)/16 for k in 0:depth-1,n in 0:127]
-        la=B.Layout((128,depth),(1,128))
         lb=B.compose_layout(B.BlockPad(64,8),B.Layout((128,depth),(depth,1)))
-        sa=zeros(Float32,B.layout_span(la)); sb=zeros(Float32,B.layout_span(lb))
-        for m in 0:127,k in 0:depth-1; sa[la((m,k))+1]=a[m+1,k+1]; end
-        for n in 0:127,k in 0:depth-1; sb[lb((n,k))+1]=b[k+1,n+1]; end
+        # Row-contiguous shared A and the recipes' paired one.
         actual=zeros(Float32,128*128)
-        for wave in 0:3,i in 0:3,j in 0:3
-            physical=zeros(Float32,16,16)
-            for phase in 0:1
-                ma=B.ReferenceAMap(la,Int32(wave%2),Int32(i),Int32(phase),Int32(0))
-                mb=B.ReferenceBMap(lb,Int32(wave÷2),Int32(j),Int32(phase),Int32(0))
-                # Physical A = logical B transpose; physical B = logical A transpose.
-                for c in 0:15,r in 0:15,k in 0:15
-                    physical[r+1,c+1]=muladd(sb[mb(r,k)+1],sa[ma(k,c)+1],physical[r+1,c+1])
+        for la in (B.Layout((128,depth),(1,128)),B.reference_plan(;depth).copy_a.destination)
+            sa=zeros(Float32,B.layout_span(la)); sb=zeros(Float32,B.layout_span(lb))
+            for m in 0:127,k in 0:depth-1; sa[la((m,k))+1]=a[m+1,k+1]; end
+            for n in 0:127,k in 0:depth-1; sb[lb((n,k))+1]=b[k+1,n+1]; end
+            fill!(actual,0)
+            for wave in 0:3,i in 0:3,j in 0:3
+                physical=zeros(Float32,16,16)
+                for phase in 0:1
+                    ma=B.ReferenceAMap(la,Int32(wave%2),Int32(i),Int32(phase),Int32(0))
+                    mb=B.ReferenceBMap(lb,Int32(wave÷2),Int32(j),Int32(phase),Int32(0))
+                    # Physical A = logical B transpose; physical B = logical A transpose.
+                    for c in 0:15,r in 0:15,k in 0:15
+                        physical[r+1,c+1]=muladd(sb[mb(r,k)+1],sa[ma(k,c)+1],physical[r+1,c+1])
+                    end
                 end
+                cm=B.ReferenceCMap(Int64(0),Int64(0),Int64(wave%2),Int64(wave÷2),
+                    Int64(i),Int64(j),Int64(0),Int64(1),Int64(128))
+                for c in 0:15,r in 0:15; actual[cm(r,c)+1]=physical[r+1,c+1]; end
             end
-            cm=B.ReferenceCMap(Int64(0),Int64(0),Int64(wave%2),Int64(wave÷2),
-                Int64(i),Int64(j),Int64(0),Int64(1),Int64(128))
-            for c in 0:15,r in 0:15; actual[cm(r,c)+1]=physical[r+1,c+1]; end
+            @test reshape(actual,128,128)==a*b
         end
-        @test reshape(actual,128,128)==a*b
         prior=[Float32(m-n)/1024 for m in 0:127,n in 0:127]
         bias=Float32.(0:127)./256
         # Logical-half conversion precedes the epilogue, matching the API.

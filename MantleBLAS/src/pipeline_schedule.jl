@@ -180,21 +180,26 @@ end
 
 """Preserve copy/update and shared-reuse cadence using compiler-only IR operations.
 
-Every global copy and every rendezvous that releases shared storage is enclosed
-by compiler boundaries, which keeps copies in issue order so the first shared
-write waits for the first copy only. Every maximal run of shared writes is
-enclosed as a whole; publication is preceded by a boundary.
+Every maximal run of global copies, every maximal run of shared writes and every
+rendezvous that releases shared storage is enclosed by compiler boundaries, so
+copies keep their place among the matrix updates; publication is preceded by a
+boundary. A run of copies stays one region: the backend issues it as one memory
+clause with its address arithmetic ahead of it. A boundary between the copies of
+a run split the clause and left each copy's address arithmetic between matrix
+updates; with two copies before each of the first six updates of a four-phase
+K64 tile that cost 2.5% (16.36 vs 16.77 TFLOPS at 512^3 on gfx1151).
 """
 function constrain_pipeline_cadence(schedule::PipelineSchedule)
     ops=PipelineOperation[]
     boundary!()=(isempty(ops) || !isboundary(last(ops))) && push!(ops,CompilerBoundary())
     steady=schedule.steady
+    copy(i)=1<=i<=length(steady) && reads_global(steady[i])
     shared_write(i)=1<=i<=length(steady) && writes_shared(steady[i])
     for (i,op) in enumerate(steady)
-        bracket=reads_global(op) || releases_shared(op)
-        (bracket || (shared_write(i) && !shared_write(i-1)) || publishes_shared(op)) && boundary!()
+        release=releases_shared(op)
+        (release || (copy(i) && !copy(i-1)) || (shared_write(i) && !shared_write(i-1)) || publishes_shared(op)) && boundary!()
         push!(ops,op)
-        (bracket || (shared_write(i) && !shared_write(i+1))) && boundary!()
+        (release || (copy(i) && !copy(i+1)) || (shared_write(i) && !shared_write(i+1))) && boundary!()
     end
     constrained=PipelineSchedule(schedule.prologue,Tuple(ops),schedule.drain,
         schedule.phases,schedule.rows,schedule.columns,schedule.operand_slots,

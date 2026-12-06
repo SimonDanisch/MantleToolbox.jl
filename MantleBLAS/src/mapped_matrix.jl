@@ -81,9 +81,11 @@ end
 # simplification preserves affine fragment offsets across blocked padding.
 function reference_operand_layout(memory,op)
     shape=layout_shape(memory)
-    length(shape)==2 && shape[1]==128 && shape[2]%16==0 ||
+    length(shape)==2 || throw(UnsupportedPlan("reference operand memory must have a 128×K logical domain"))
+    rows,depth=map(_layout_size,shape)
+    rows==128 && depth%16==0 ||
         throw(UnsupportedPlan("reference operand memory must have a 128×K logical domain"))
-    domain=((2,8),16,2,(2,2),shape[2]÷16)
+    domain=((2,8),16,2,(2,2),depth÷16)
     if op===:A
         row=Layout(domain,((0,0),4,64,(1,2),0))
         k=Layout(domain,((1,2),0,0,(0,0),16))

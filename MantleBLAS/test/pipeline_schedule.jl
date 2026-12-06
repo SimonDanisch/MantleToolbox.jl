@@ -18,6 +18,21 @@ function symbolic_barriers(x)
 end
 
 function cpu()
+    # A run of copies before one update is a single compiler region, so the backend issues
+    # it as one clause: fencing each copy of the 512^3 tuned pick (twelve copies, two
+    # before each of phase 0's first six updates) cost 2.5% on gfx1151.
+    @testset "Copy runs are fenced as a whole" begin
+        shape=(phases=4,rows=2,columns=4,copies_a=4,copies_b=8)
+        steady=MB.reference_pipeline_schedule(;shape...).steady
+        copies=findall(x->x isa MB.ReadGlobal,steady)
+        runs=[copies[i:i+1] for i in 1:2:length(copies)]
+        @test length(runs)==6
+        @test all(r->r[2]==r[1]+1,runs)
+        @test all(r->steady[r[1]-1] isa MB.CompilerBoundary && steady[r[2]+1] isa MB.CompilerBoundary,runs)
+        @test all(r->steady[r[2]+2] isa MB.MatrixUpdate{0},runs)
+        @test filter(x->!(x isa MB.CompilerBoundary),steady)==
+            MB.reference_pipeline_schedule(;shape...,compiler_order=false).steady
+    end
     @testset "Pipeline schedule dependencies" begin
         s=MB.reference_pipeline_schedule()
         @test isbitstype(typeof(s))

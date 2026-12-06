@@ -71,6 +71,24 @@ function cpu()
             @test B.validate_copy(ref.copy_a;runtime_strides=(1,128))
             @test B.validate_copy(ref.copy_b;runtime_strides=(depth,1))
             @test B.validate_plan(ref)
+            # Shared A keeps the two K values of a fragment register together; a lane's
+            # registers of one fragment lie 64 apart, its fragments 32·depth apart.
+            sa=ref.copy_a.destination
+            row(w,c,f)=64w+4c+f
+            @test all(sa((row(w,c,f),2p+1))==sa((row(w,c,f),2p))+1 for w in 0:1,c in 0:15,f in 0:3,p in 0:depth÷2-1)
+            @test all(sa((row(w,c,f),2p+2))==sa((row(w,c,f),2p))+64 for w in 0:1,c in 0:15,f in 0:3,p in 0:depth÷2-2)
+            @test all(sa((row(w,c,f+1),0))==sa((row(w,c,f),0))+32depth for w in 0:1,c in 0:15,f in 0:2)
+            @test sort([sa((r,k)) for r in 0:127,k in 0:depth-1][:])==0:128depth-1
+            # Each thread stores whole registers: the K pair of one row from consecutive
+            # repetitions, two rows (16 bytes) or one row (8 bytes) at a time.
+            stores,unit=B.shared_stores(ref.copy_a,B.sharedwidth(B.plan_config(ref)))
+            @test unit==(depth==16 ? 2 : 4)
+            @test all(!s.direct for s in stores)
+            @test all(stores) do s
+                (q,v),(q1,v1)=s.sources[1],s.sources[2]
+                q1==q+1 && v1==v && ref.copy_a.map(0,v1,q1)==ref.copy_a.map(0,v,q).+(0,1)
+            end
+            @test all(s->s.direct,first(B.shared_stores(ref.copy_b,8)))
         end
         # Shared double buffering is a K32 recipe only (solution 71), exact tiles only.
         @test_throws B.UnsupportedPlan B.reference_plan(depth=16,buffers=2)

@@ -27,6 +27,14 @@ include(joinpath(@__DIR__, "launches.jl"))
 LaunchTests.cpu()
 include(joinpath(@__DIR__, "copy_address.jl"))
 CopyAddressTests.cpu()
+include(joinpath(@__DIR__, "native_pipeline_codegen.jl"))
+@testset "native gfx1151 code generation" begin
+    if NativePipelineCodegenTests.supported()
+        NativePipelineCodegenTests.cpu()
+    else
+        @test_skip NativePipelineCodegenTests.supported()
+    end
+end
 
 """`C = α A B + β C + bias` on `d` with `cfg` (or the selector's choice), its error relative
 to a Float64 reference."""

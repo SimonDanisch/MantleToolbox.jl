@@ -140,9 +140,12 @@ function cpu()
         @test count(x->x isa MB.WriteShared,raw.steady[1:finish])==1
         @test count(x->x isa MB.WriteShared,raw.steady[finish:end])==7
         @test all(x->write_target(x)==(1,1),filter(x->x isa MB.WriteShared,raw.steady))
-        # Compiler order: every copy and the rendezvous enclosed, write runs enclosed.
-        @test count(x->x isa MB.CompilerBoundary,s.steady)==15
-        for i in findall(x->x isa Union{MB.ReadGlobal,MB.SharedRendezvous},s.steady)
+        # Compiler order: the run of copies, the rendezvous and write runs enclosed.
+        @test count(x->x isa MB.CompilerBoundary,s.steady)==8
+        copies=findall(x->x isa MB.ReadGlobal,s.steady)
+        @test copies==first(copies):first(copies)+7
+        @test s.steady[first(copies)-1] isa MB.CompilerBoundary && s.steady[last(copies)+1] isa MB.CompilerBoundary
+        for i in findall(x->x isa MB.SharedRendezvous,s.steady)
             @test s.steady[i-1] isa MB.CompilerBoundary
             @test s.steady[i+1] isa MB.CompilerBoundary
         end
@@ -231,7 +234,7 @@ function cpu()
             @test Set(last(x) for x in reads)==Set(start:32:start+32tiles-1)
             @test length(filter(x->first(x)===:matrix,events))==32tiles
             @test length(filter(x->first(x)===:barrier,events))==tiles
-            @test length(filter(x->first(x)===:compiler_point,events))==15*max(tiles-1,0)
+            @test length(filter(x->first(x)===:compiler_point,events))==8*max(tiles-1,0)
             @test length(filter(x->first(x)===:phase_end,events))==2tiles
             # Physical buffers rotate every tile, including the drain's runtime buffer.
             operands=filter(x->first(x)===:operand,events)
@@ -282,25 +285,25 @@ function cpu()
             traversal=plan.traversal,storage_elements=(4096,4608))
         @test MB.validate_plan(separate)
         @test MB.recipe_shared_bytes(separate)==2*(4096+4608)*2
-        # Shared copy bases: one lane offset per operand, Tensile's write offsets
-        # 0/512/1024/1536 bytes (A) and 0/576/1152/1728 bytes (B).
+        # Shared copy bases: one lane offset per operand. B keeps Tensile's write offsets
+        # 0/576/1152/1728 bytes; paired A stores 8-byte register pairs of two rows, one
+        # block per fragment (offsets in elements from the first store).
         @test MB.copy_bases(plan.copy_a)===MB.copy_bases(plan.copy_b)===:shared
         @test MB.copy_bases(MB.reference_plan(depth=32).copy_a)===:per_repetition
         a=MB.shared_repetition_offsets(plan.copy_a,8);b=MB.shared_repetition_offsets(plan.copy_b,8)
-        @test [x.coordinate for x in a]==[(0,0),(0,2),(0,4),(0,6)]
-        @test [x.destination for x in a]==[(0,),(32,),(64,),(96,)]
-        @test [x.coordinate for x in b]==[(0,0),(8,0),(16,0),(24,0)]
-        @test [x.destination for x in b]==[(0,),(36,),(72,),(108,)]
-        # Padding every 12 elements makes the repetition delta depend on the lane.
+        @test a.coordinate==((0,0),(0,1),(0,4),(0,5))
+        @test a.destination==(0,128,1024,1152,2048,2176,3072,3200)
+        @test b.coordinate==((0,0),(8,0),(16,0),(24,0))
+        @test b.destination==(0,288,576,864)
+        @test a.reference==b.reference==1
+        # Padding every 12 elements scatters a lane's vectors over the padding.
         scattered=MB.CopyPlan(plan.copy_b.map,plan.copy_b.source,
             MB.compose_layout(MB.BlockPad(12,4),MB.Layout((128,32),(1,128)));width=8,alignment_bytes=16,bases=:shared)
         @test_throws MB.UnsupportedPlan MB.shared_repetition_offsets(scattered,8)
-        narrow=MB.CopyPlan(plan.copy_a.map,plan.copy_a.source,plan.copy_a.destination;width=8,alignment_bytes=16,bases=:shared)
-        @test_throws MB.UnsupportedPlan MB.shared_repetition_offsets(narrow,16)
         @test_throws ArgumentError MB.CopyPlan(plan.copy_a.map,plan.copy_a.source,plan.copy_a.destination;bases=:other)
         program=MB.planned_copy_program(plan,:A,:r,:vec,Float16,MB.UniformBase{Int64}())
         setup=string(program.setup)
-        @test occursin("Avecplansi1_0 = Avecplansi0_0 + (Int32)(32)",setup)
+        @test occursin("Avecplansi3 = Avecplansi1 + (Int32)(1024)",setup)
         @test !occursin("Avecplanlo1",setup)
         # Split K stays a single-buffered capability.
         legal(splits)=MB.executionlegal(MB.ExecutionChoice(plan,splits),Mantle.DeviceCaps(true,16,32,32,65536,1024,20,32),

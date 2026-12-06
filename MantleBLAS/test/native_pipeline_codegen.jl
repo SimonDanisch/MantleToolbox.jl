@@ -102,9 +102,8 @@ function llvm_phase_loads(ir)
     (;boundary,positions,phase_roots)
 end
 
-"""The first loop with matrix instructions in `asm`: its WMMA count and, for every global
-load, shared store and workgroup barrier in it, the WMMAs issued before it."""
-function main_loop(asm)
+"""The stripped lines, comments included, of the first loop with matrix instructions."""
+function main_loop_lines(asm)
     lines=split(asm,'\n');labels=Dict{String,Int}()
     for (i,l) in enumerate(lines)
         m=match(r"^(\.LBB\d+_\d+):",l);m===nothing || (labels[m.captures[1]]=i)
@@ -113,18 +112,26 @@ function main_loop(asm)
         m=match(r"^\s+s_cbranch_\w+\s+(\.LBB\d+_\d+)",l)
         (m===nothing || get(labels,m.captures[1],i)>=i) && continue
         body=strip.(lines[labels[m.captures[1]]:i])
-        any(startswith("v_wmma"),body) || continue
-        wmma=0;loads=Int[];stores=Int[];barriers=Int[]
-        for b in body
-            startswith(b,"v_wmma") && (wmma+=1)
-            startswith(b,"global_load") && push!(loads,wmma)
-            startswith(b,"ds_store") && push!(stores,wmma)
-            startswith(b,"s_barrier") && push!(barriers,wmma)
-        end
-        return (;wmma,loads,stores,barriers)
+        any(startswith("v_wmma"),body) && return body
     end
-    nothing
+    error("no loop with matrix instructions")
 end
+
+"""The first loop with matrix instructions in `asm`: its WMMA count and, for every global
+load, shared store and workgroup barrier in it, the WMMAs issued before it."""
+function main_loop(asm)
+    wmma=0;loads=Int[];stores=Int[];barriers=Int[]
+    for b in main_loop_lines(asm)
+        startswith(b,"v_wmma") && (wmma+=1)
+        startswith(b,"global_load") && push!(loads,wmma)
+        startswith(b,"ds_store") && push!(stores,wmma)
+        startswith(b,"s_barrier") && push!(barriers,wmma)
+    end
+    (;wmma,loads,stores,barriers)
+end
+
+"Offline gfx1151 compilation needs Mantle's ROCm extension, loaded with AMDGPU."
+supported()=Base.get_extension(Mantle,:MantleROCmExt)!==nothing
 
 function cpu(;artifact_dir=nothing)
     gc=Mantle.GPUCompiler;amd=Base.get_extension(Mantle,:MantleROCmExt).AMDGPU
@@ -146,6 +153,49 @@ function cpu(;artifact_dir=nothing)
             asm=sprint(io->gc.code_native(io,job))
             artifact_dir===nothing || write(joinpath(mkpath(artifact_dir),"config-prefetch-$(uniform ? "uniform" : "blockbase").s"),asm)
             @test main_loop(asm)==(;wmma=16,loads=[0,1,2,3],stores=[15,15,15,15],barriers=[14,16])
+            @test occursin(r"\.private_segment_fixed_size:\s*0",asm)
+        end
+    end
+    matrix=amd.ROCDeviceArray{Float16,2,amd.AS.Global}
+    gemm_tt=Tuple{matrix,matrix,matrix,Nothing,typeof(identity),Val{:r},Val{:k},Val{true},Val{true},Val{false},Val{false},
+                  ntuple(_->Int32,14)...,Float32,Float32}
+    function gemm_asm(kernel,name)
+        world=Base.get_world_counter()
+        job=gc.CompilerJob(gc.methodinstance(typeof(kernel),gemm_tt,world),config,world)
+        asm=sprint(io->gc.code_native(io,job))
+        artifact_dir===nothing || write(joinpath(mkpath(artifact_dir),name*".s"),asm)
+        asm
+    end
+    # 1e47f87c fenced every copy of the 512^3 tuned pick on its own: the two copies before
+    # each of phase 0's first six updates issued one by one, each behind its address
+    # arithmetic, and the kernel lost 2.5%. A run of copies is one region and one clause.
+    @testset "Native Config copy runs issue as clauses" begin
+        cfg=MB.Config{MB.Coop,2,4,2,2,4,(1,3),true,8,Int32,MB.Pipeline{1,true,true}}
+        asm=gemm_asm(MB.GemmKernel{cfg,true,true,Int64}(),"config-tuned512-copies")
+        @test main_loop(asm).loads==[0,0,1,1,2,2,3,3,4,4,5,5]
+        loop=main_loop_lines(asm)
+        loads=findall(startswith("global_load"),loop)
+        @test length(loads)==12
+        for (first,second) in Iterators.partition(loads,2)
+            @test !any(startswith("; sched_barrier"),loop[first:second])
+            @test any(startswith("s_clause 0x1"),loop[max(1,first-4):first])
+        end
+        @test occursin(r"\.private_segment_fixed_size:\s*0",asm)
+    end
+    # The reference recipes keep the two K values of every A fragment register next to each
+    # other in shared memory, so one 32-bit read fills a register. 1e47f87c read A
+    # row-contiguous: LLVM merged the halves of four fragments into 64-bit reads and
+    # repacked them with 44 (K16) or 88 (K32) v_mov_b16 per tile, and waited between the
+    # 16-bit reads that fill one register.
+    @testset "Native reference A fragments read whole registers" begin
+        for depth in (16,32)
+            plan=MB.reference_plan(;depth)
+            asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,Int64}(),"reference-k$depth-paired")
+            loop=main_loop_lines(asm)
+            @test main_loop(asm).wmma==depth
+            @test !any(l->startswith(l,"ds_load_u16") || startswith(l,"ds_load_b64") || occursin("2addr_b64",l),loop)
+            @test count(startswith("ds_load_2addr_b32"),loop)==depth
+            @test count(startswith("ds_load_b128"),loop)==depth÷2
             @test occursin(r"\.private_segment_fixed_size:\s*0",asm)
         end
     end

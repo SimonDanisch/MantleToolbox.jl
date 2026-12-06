@@ -62,12 +62,7 @@ function validate_plan(plan::GemmPlan)
             copy.destination((r,k))==canonical.destination((r,k)) || throw(UnsupportedPlan(
                 "shared memory map needs a matching mapped matrix loader"))
         end
-        chunk=min(sw,copy_width(copy))
-        for rep in 0:domain[3]-1,t in 0:domain[1]-1,v in 0:chunk:domain[2]-1
-            dst=destination_offset(copy,t,v,rep)
-            dst%chunk==0 && all(j->destination_offset(copy,t,v+j,rep)==dst+j,0:chunk-1) ||
-                throw(UnsupportedPlan("copy destination scatters within a shared vector"))
-        end
+        shared_stores(copy,sw)
         repetition_offsets(copy,sw)
     end
     true
@@ -82,23 +77,58 @@ function uniform_delta(f,threads)
     length(deltas)==1 || throw(UnsupportedPlan("copy repetitions do not differ uniformly across the workgroup"))
     only(deltas)
 end
-"""Generation-time proof for a `bases=:shared` copy: per repetition, the logical
-coordinate delta from repetition 0 and, for every stored shared vector of `sw`
-elements, the destination delta in whole vectors. Every thread must agree."""
+"""
+    shared_stores(copy, sw) -> (stores, unit)
+
+How a thread stores its copied values into shared memory, the same for every thread:
+`unit` elements per store, the widest of `sw`, `sw÷2`, ... down to two elements for
+which every aligned group a thread writes is complete in its own values. Each store,
+in destination order, lists the (repetition, value) sources of its consecutive
+elements and `ready`, the repetition after whose fetch it is issued. A `direct` store
+is one repetition's consecutive values; any other gathers values of several
+repetitions, as the two K values of a register in a paired layout. A store's
+destination is its first source's.
+"""
+function shared_stores(copy,sw)
+    threads,values,repeats=map(_layout_size,layout_shape(copy.map.layout))
+    chunk=min(copy_width(copy),sw)
+    function pattern(t,unit)
+        at=Dict(destination_offset(copy,t,v,q)=>(q,v) for q in 0:repeats-1 for v in 0:values-1)
+        starts=sort!(unique(d-mod(d,unit) for d in keys(at)))
+        all(s->all(i->haskey(at,s+i),0:unit-1),starts) || return nothing
+        [[at[s+i] for i in 0:unit-1] for s in starts]
+    end
+    units=[sw>>i for i in 0:trailing_zeros(sw)-1]
+    unit=something(findfirst(u->all(t->pattern(t,u)!==nothing,0:threads-1),units),0)
+    unit==0 && throw(UnsupportedPlan("copy destination scatters within a shared vector"))
+    unit=units[unit]
+    common=pattern(0,unit)
+    all(t->pattern(t,unit)==common,1:threads-1) ||
+        throw(UnsupportedPlan("threads store their copied values in different shared patterns"))
+    stores=map(common) do sources
+        q,v=first(sources)
+        direct=unit==chunk && v%chunk==0 && sources==[(q,v+i) for i in 0:unit-1]
+        (;sources,ready=maximum(first,sources),direct)
+    end
+    stores,unit
+end
+
+"""Generation-time proof for a `bases=:shared` copy: per repetition the logical
+coordinate delta from repetition 0, and per store of [`shared_stores`](@ref) the
+destination delta, in elements, from the `reference` store, the one whose first
+source is fetched first. Every thread must agree."""
 function shared_repetition_offsets(copy,sw)
     linear_source(copy.source) || throw(UnsupportedPlan("shared copy bases require a linear source layout"))
     threads,values,repeats=map(_layout_size,layout_shape(copy.map.layout))
-    chunk=min(copy_width(copy),sw)
-    chunk==sw || throw(UnsupportedPlan("shared copy bases require whole shared-vector stores"))
-    map(0:repeats-1) do rep
-        coordinate=uniform_delta(t->copy.map(t,0,rep).-copy.map(t,0,0),threads)
-        destination=map(Tuple(0:chunk:values-1)) do value
-            delta=uniform_delta(t->destination_offset(copy,t,value,rep)-destination_offset(copy,t,0,0),threads)
-            delta%sw==0 || throw(UnsupportedPlan("shared copy destinations must differ by whole shared vectors"))
-            delta÷sw
-        end
-        (;coordinate,destination)
+    stores,unit=shared_stores(copy,sw)
+    coordinate=map(rep->uniform_delta(t->copy.map(t,0,rep).-copy.map(t,0,0),threads),Tuple(0:repeats-1))
+    reference=argmin(n->first(stores[n].sources),eachindex(stores))
+    q0,v0=first(stores[reference].sources)
+    destination=map(Tuple(stores)) do store
+        q,v=first(store.sources)
+        uniform_delta(t->destination_offset(copy,t,v,q)-destination_offset(copy,t,v0,q0),threads)
     end
+    (;coordinate,destination,reference)
 end
 repetition_offsets(copy,sw)=copy_bases(copy)===:shared ? shared_repetition_offsets(copy,sw) : nothing
 
@@ -112,13 +142,26 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
     domain=map(_layout_size,layout_shape(copy.map.layout))
     s,X=op===:A ? (:sA,:A) : (:sB,:B)
     xo,xr,xk,r0,RT=op===:A ? (:ao,:ar,:ac,:tm,:M) : (:bo,:bc,:br,:tn,:N)
-    setup=quote end; fetches=Expr[]; stores=Expr[]
+    setup=quote end; fetches=Expr[]; stores=[quote end for _ in 1:domain[3]]
+    planned_stores,unit=shared_stores(copy,sw)
     offsets=repetition_offsets(copy,sw)
-    firstlo=Symbol(op,mode,:planlo,0); firstsi=Symbol(op,mode,:plansi,0,:_,0)
+    firstlo=Symbol(op,mode,:planlo,0)
     base=Symbol(op,mode,:planbase); origin=copy_origin(address,xo,r0,xr)
     mode===:vec && push!(setup.args,copy_base(address,base,X,origin))
+    # The fetched chunk holding value `v` of repetition `q`.
+    fetched(q,v)=Symbol(op,mode,:planv,q,:_,v÷chunk)
+    # Store `n`'s destination: a shared vector index for whole-vector stores, else the
+    # element offset of its first element.
+    dest(n)=Symbol(op,mode,:plansi,n)
+    function store_setup(n,q,v)
+        offsets===nothing || n==offsets.reference || return unit==sw ?
+            :($(dest(n))=$(dest(offsets.reference))+$I($(offsets.destination[n]÷sw))) :
+            :($(dest(n))=$(dest(offsets.reference))+$I($(offsets.destination[n])))
+        unit==sw ? :($(dest(n))=$I(1)+destination_offset($cp,tid,$I($v),$I($q))÷$I($sw)) :
+            :($(dest(n))=destination_offset($cp,tid,$I($v),$I($q)))
+    end
     for rep in 0:domain[3]-1
-        fetch=quote end; store=quote end
+        fetch=quote end
         lo=Symbol(op,mode,:planlo,rep); vals=Symbol(op,mode,:planvalues,rep)
         if offsets===nothing || rep==0
             # Host proof established the byte range; truncation carries that proof
@@ -126,7 +169,7 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
             push!(setup.args,:($lo = $(lane_offset(address,:(source_offset($cp,tid,$I(0),$I($rep),($AI($xr),$AI($xk)))),sizeof(Tg)))))
             lane,deltas=lo,()
         else
-            dr,dk=offsets[rep+1].coordinate
+            dr,dk=offsets.coordinate[rep+1]
             lane,deltas=firstlo,((dr,xr),(dk,xk))
         end
         if mode===:vec
@@ -139,10 +182,13 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
             end
         end
         for w in 0:W-1
-            si=Symbol(op,mode,:plansi,rep,:_,w); v=Symbol(op,mode,:planv,rep,:_,w)
-            push!(setup.args,offsets===nothing || rep==w==0 ?
-                :($si=$I(1)+destination_offset($cp,tid,$I($(w*chunk)),$I($rep))÷$I($sw)) :
-                :($si=$firstsi+$I($(offsets[rep+1].destination[w+1]))))
+            v=Symbol(op,mode,:planv,rep,:_,w)
+            # Each store's destination, set up with its first source's chunk, in source
+            # order so a shared-base reference precedes the stores offset from it.
+            for n in sort(eachindex(planned_stores);by=n->first(planned_stores[n].sources))
+                q,first_value=first(planned_stores[n].sources)
+                (q,first_value÷chunk)==(rep,w) && push!(setup.args,store_setup(n,q,first_value))
+            end
             if mode===:vec
                 push!(fetch.args,:($v=$vals[$(w+1)]))
             else
@@ -160,17 +206,29 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
                     Expr(:tuple,[:(VecElement($x)) for x in elements]...)
                 push!(fetch.args,:($v=$packed))
             end
-            if chunk==sw
-                push!(store.args,:(@inbounds $s[$si+off]=$v))
-            else
-                scalaroff=:(off*$I($sw)+destination_offset($cp,tid,$I($(w*chunk)),$I($rep)))
-                push!(store.args,:(plan_store_part!(pointer($s),$scalaroff,$v,$(stagingtype(cfg)))))
-            end
         end
-        push!(fetches,fetch); push!(stores,store)
+        push!(fetches,fetch)
+    end
+    T=stagingtype(cfg)
+    for (n,store) in enumerate(planned_stores)
+        q,first_value=first(store.sources)
+        value=if store.direct
+            fetched(q,first_value)
+        else
+            elements=[:(shared_element($(fetched(sq,sv)),$(sv%chunk))) for (sq,sv) in store.sources]
+            unit==sw==8 && T===Float16 ?
+                Expr(:tuple,[:(packhalves($(elements[j]),$(elements[j+1]))) for j in 1:2:unit]...) :
+                Expr(:tuple,[:(VecElement($x)) for x in elements]...)
+        end
+        push!(stores[store.ready+1].args,unit==sw ? :(@inbounds $s[$(dest(n))+off]=$value) :
+            :(plan_store_part!(pointer($s),off*$I($sw)+$(dest(n)),$value,$T)))
     end
     (;setup,fetches=Tuple(fetches),stores=Tuple(stores))
 end
+
+# Element `i` (from zero) of a fetched shared vector, for a store that gathers several.
+@inline shared_element(v::U4,i)=reinterpret(Float16,(v[(i>>1)+1].value>>(16*(i&1)))%UInt16)
+@inline shared_element(v::NTuple{N,VecElement{T}},i) where {N,T}=v[i+1].value
 
 @inline plan_load8(p::Union{Ptr,Core.LLVMPtr}) =
     Shaders.invariant_pointerref(Mantle.retype_pointer(V4h,p),0,Val(8))
