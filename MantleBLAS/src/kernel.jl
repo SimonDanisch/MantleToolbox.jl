@@ -37,6 +37,23 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=stagi
         oA = $I($(buf * LA_)); oB = $I($(BBASE + buf * LB_))
         $multiplybody
     end
+    # The prefetch loop multiplies in two phases: a K step's fragments are all read from
+    # shared memory, then the next block's global loads issue with its matrix operations.
+    # Without the boundary the backend scheduler places those loads by the occupancy it
+    # infers from the rest of the kernel, so an unrelated epilogue change can sink them
+    # below most of the WMMAs.
+    prefetch_multiply(buf, fetch) = quote
+        oA = $I($(buf * LA_)); oB = $I($(BBASE + buf * LB_))
+        Base.Cartesian.@nexprs $KA kt -> begin
+            $(nexp(STM, :i, load_a_expr(AT, cfg)))
+            $(nexp(STN, :j, load_b_expr(AT, cfg)))
+            Shaders.compiler_phase_boundary()
+            if kt == 1
+                $fetch
+            end
+            Base.Cartesian.@nexprs $STN j -> Base.Cartesian.@nexprs $STM i -> c_i_j = mma($AT, a_i, b_j, c_i_j)
+        end
+    end
     stage(buf) = quote
         off = $I($(buf * LA_)); $storeA
         off = $I($(BBASE + buf * LB_)); $storeB
@@ -53,8 +70,7 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=stagi
             while k0 + $I($BK) < K
                 $(stage(0))
                 KI.barrier(KI.LOCAL_MEM_FENCE)
-                kf = k0 + $I($BK); $fetchA; $fetchB
-                $(multiply(0))
+                $(prefetch_multiply(0, :(kf = k0 + $I($BK); $fetchA; $fetchB)))
                 KI.barrier(KI.LOCAL_MEM_FENCE)
                 k0 += $I($BK)
             end
