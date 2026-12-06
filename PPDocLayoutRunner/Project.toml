@@ -29,7 +29,7 @@ VulkanCore = "2"
 DNNKernels = {path = "../DNNKernels"}
 GPUFiltering = {path = "../GPUFiltering"}
 Lava = {url = "https://github.com/SimonDanisch/Lava.jl", rev = "main"}
-Mantle = {url = "https://github.com/SimonDanisch/Mantle.jl", rev = "main"}
+Mantle = {url = "https://github.com/SimonDanisch/Mantle.jl", rev = "main", subdir = "Mantle"}
 
 [extras]
 PNGFiles = "f57f5aa1-a3ce-4bc8-8ab9-96f992907883"

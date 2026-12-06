@@ -494,7 +494,7 @@ end
     flashrescale(row, col, element, cs, base) -> Float32
 
 `element * cs[base + row]` — the rescale a held `O` needs, as the callback of
-`Lava.coopmat_perelement`.
+`Shaders.coopmat_perelement`.
 
 Top-level, so it has no captured environment to pass, and deliberately **not**
 `@noinline`: it is meant to melt into `Lava.coopmat_perelement_thunk`, which is
@@ -1197,7 +1197,7 @@ function attn_flash_cm_spatial4!(
                                                            Mantle.GEMM_TILE,Mantle.Accumulator}(
                                         cs, 1 + base_j, 0, Val(false)))
                             elseif RSC === :perelem
-                                acc_j = Lava.coopmat_perelement(flashrescale, acc_j,
+                                acc_j = Shaders.coopmat_perelement(flashrescale, acc_j,
                                                                 cs.ptr, base_j)
                             else
                                 Base.Cartesian.@nexprs 8 i ->
@@ -1315,7 +1315,7 @@ function attn_flash_cm_spatial4!(
                                                            Mantle.GEMM_TILE,Mantle.Accumulator}(
                                         cs, 1 + base_j, 0, Val(false)))
                             elseif RSC === :perelem
-                                acc_j = Lava.coopmat_perelement(flashrescale, acc_j,
+                                acc_j = Shaders.coopmat_perelement(flashrescale, acc_j,
                                                                 cs.ptr, base_j)
                             else
                                 Base.Cartesian.@nexprs 8 i ->

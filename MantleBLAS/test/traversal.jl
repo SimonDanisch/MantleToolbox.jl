@@ -1,5 +1,6 @@
 module TraversalTests
 using Test
+import Shaders
 import MantleBLAS as B
 import KernelInterface as KI
 
@@ -63,8 +64,8 @@ end
 
 "Run stagger-specific product cases through the maintained mapped GEMM checker."
 function gpu(d,checkcase)
-    qualified=KI.supports_compiler_phase_boundary(d) &&
-        KI.supports_coopmat_mapped(d,KI.MatrixShape(Float16,Float32,16,16,16,KI.SubgroupScope()))
+    qualified=Shaders.supports_compiler_phase_boundary(d) &&
+        Shaders.supports_coopmat_mapped(d,Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope()))
     @testset "Exact K-stagger backend $(typeof(d))" begin
         if !qualified
             @test_skip qualified

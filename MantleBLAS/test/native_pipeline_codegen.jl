@@ -1,5 +1,6 @@
 module NativePipelineCodegenTests
 using Test
+import Shaders
 using Mantle, MantleBLAS
 import KernelInterface as KI
 const MB=MantleBLAS
@@ -16,7 +17,7 @@ struct PhaseKernel{Hint} <: Function end
             a=Symbol(:a_,i)
             push!(phases.args,quote
                 map_a=MB.ReferenceAMap($la,wave%Int32(2),Int32($i),Int32($phase),Int32(0))
-                $a=KI.coopmat_load_mapped(KI.AcceleratedMatrix{Float16,16,16,KI.MatrixB},
+                $a=Shaders.coopmat_load_mapped(Shaders.AcceleratedMatrix{Float16,16,16,Shaders.MatrixB},
                     pointer(sA),map_a)
             end)
         end
@@ -24,7 +25,7 @@ struct PhaseKernel{Hint} <: Function end
             b=Symbol(:b_,j)
             push!(phases.args,quote
                 map_b=MB.ReferenceBMap($lb,wave÷Int32(2),Int32($j),Int32($phase),Int32(0))
-                $b=KI.coopmat_load_mapped(KI.AcceleratedMatrix{Float16,16,16,KI.MatrixA},
+                $b=Shaders.coopmat_load_mapped(Shaders.AcceleratedMatrix{Float16,16,16,Shaders.MatrixA},
                     pointer(sB),map_b)
             end)
         end
@@ -32,16 +33,16 @@ struct PhaseKernel{Hint} <: Function end
             c=Symbol(:c_,i,:_,j);a=Symbol(:a_,i);b=Symbol(:b_,j)
             push!(phases.args,:($c=muladd($b,$a,$c)))
         end
-        Hint && phase==0 && push!(phases.args,:(KI.compiler_phase_boundary()))
+        Hint && phase==0 && push!(phases.args,:(Shaders.compiler_phase_boundary()))
     end
     init=Expr(:block);store=Expr(:block)
     for j in 0:3,i in 0:3
         c=Symbol(:c_,i,:_,j)
-        push!(init.args,:($c=KI.coopmat_zero(KI.AcceleratedMatrix{Float32,16,16,KI.Accumulator})))
+        push!(init.args,:($c=Shaders.coopmat_zero(Shaders.AcceleratedMatrix{Float32,16,16,Shaders.Accumulator})))
         push!(store.args,quote
             map_c=MB.ReferenceCMap(Int32(0),Int32(0),wave%Int32(2),wave÷Int32(2),
                 Int32($i),Int32($j),Int32(0),Int32(1),Int32(128))
-            KI.coopmat_store_mapped(pointer(C),$c,map_c)
+            Shaders.coopmat_store_mapped(pointer(C),$c,map_c)
         end)
     end
     quote

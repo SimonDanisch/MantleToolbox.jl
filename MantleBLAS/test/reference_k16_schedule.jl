@@ -1,5 +1,6 @@
 module ReferenceK16ScheduleTests
 using Test, LinearAlgebra, Random, Mantle
+import Shaders
 import MantleBLAS as MB
 import KernelInterface as KI
 
@@ -123,9 +124,9 @@ end
 
 function supported(d)
     plan=MB.reference_plan(depth=16,stagger=0);caps=Mantle.caps(d)
-    shape=KI.MatrixShape(Float16,Float32,16,16,16,KI.SubgroupScope())
-    MB.supported(MB.Coop,caps,Float16,Float16) && KI.supports_coopmat_mapped(d,shape) &&
-        KI.supports_compiler_phase_boundary(d) && Mantle.supports_workgroup_bound(d) &&
+    shape=Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope())
+    MB.supported(MB.Coop,caps,Float16,Float16) && Shaders.supports_coopmat_mapped(d,shape) &&
+        Shaders.supports_compiler_phase_boundary(d) && Mantle.supports_workgroup_bound(d) &&
         caps.workgrouplimit>=256 && MB.wgsize(MB.plan_config(plan))<=128 &&
         MB.recipe_shared_bytes(plan)<=caps.sharedbudget
 end

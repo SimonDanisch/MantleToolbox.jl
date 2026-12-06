@@ -11,7 +11,7 @@
 # formulation issues EIGHT per-element passes over `Br x Bc` matrices plus three
 # reductions, for about 1/80th of the arithmetic.
 #
-# `Lava.coopmat_perelement` with a second matrix operand collapses them:
+# `Shaders.coopmat_perelement` with a second matrix operand collapses them:
 #
 #     scale then mask          2 passes -> 1   (cm2scalemask)
 #     max(rowmax, Mold)        3 passes -> 1   (cm2max2:    neg, nrelu, add)

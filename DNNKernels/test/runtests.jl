@@ -124,7 +124,7 @@ include(joinpath(@__DIR__, "test_fusepass.jl"))
 # ── The three attention paths, and the plan that chooses between them.
 #
 # All three are registered here. Unregistered, `test_flash.jl` and
-# `test_coopmat_attention.jl` sat on `Lava.DeviceCaps(dev; …)` after `caps`
+# `test_coopmat_attention.jl` sat on `Shaders.DeviceCaps(dev; …)` after `caps`
 # started returning Mantle's struct, which is a `MethodError` on the first line
 # that reaches it. A test nothing runs is not a test.
 #

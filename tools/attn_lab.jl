@@ -25,6 +25,7 @@ reset the `Workspace` per call or the bump allocator OOMs in the loop.
 
 using Lava, DNNKernels, KernelAbstractions, Printf, Statistics
 import Mantle
+import Shaders
 const KA = KernelAbstractions
 const DK = DNNKernels
 
@@ -259,11 +260,11 @@ end
 
             for t in w:NW:(RT * CT - 1)
                 rt = t % RT; ct = t ÷ RT
-                acc = zero(Lava.AcceleratedMatrix{Float32,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Lava.Accumulator})
+                acc = zero(Shaders.AcceleratedMatrix{Float32,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Shaders.Accumulator})
                 for et in 0:(ET - 1)
-                    a = Lava.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Lava.MatrixA}(
+                    a = Shaders.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Shaders.MatrixA}(
                             qs, 1 + rt * Mantle.GEMM_TILE * EP + et * Mantle.GEMM_TILE, EP, Val(true))
-                    bm = Lava.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Lava.MatrixB}(
+                    bm = Shaders.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Shaders.MatrixB}(
                             kvs, 1 + ct * Mantle.GEMM_TILE * EP + et * Mantle.GEMM_TILE, EP, Val(false))
                     acc = muladd(a, bm, acc)
                 end
@@ -307,12 +308,12 @@ end
                 for t in w:NW:(RT * ET - 1)
                     rt = t % RT; et = t ÷ RT
                     off = 1 + rt * Mantle.GEMM_TILE + et * Mantle.GEMM_TILE * BR
-                    acc = Lava.AcceleratedMatrix{Float32,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Lava.Accumulator}(
+                    acc = Shaders.AcceleratedMatrix{Float32,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Shaders.Accumulator}(
                               pvs, off, BR, Val(false))
                     for ct in 0:(CT - 1)
-                        a = Lava.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Lava.MatrixA}(
+                        a = Shaders.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Shaders.MatrixA}(
                                 ps, 1 + rt * Mantle.GEMM_TILE * BC + ct * Mantle.GEMM_TILE, BC, Val(true))
-                        bm = Lava.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Lava.MatrixB}(
+                        bm = Shaders.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Shaders.MatrixB}(
                                 kvs, 1 + ct * Mantle.GEMM_TILE * EP + et * Mantle.GEMM_TILE, EP, Val(true))
                         acc = muladd(a, bm, acc)
                     end
@@ -418,7 +419,7 @@ end
         # Three, held for the whole loop. `t_j` is uniform within a subgroup, so
         # the guard around each is uniform control flow and legal for a coopmat.
         Base.Cartesian.@nexprs 3 j ->
-            acc_j = zero(Lava.AcceleratedMatrix{Float32,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Lava.Accumulator})
+            acc_j = zero(Shaders.AcceleratedMatrix{Float32,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Shaders.Accumulator})
         @synchronize
 
         for kb in 0:(div(Lk, BC) - 1)
@@ -431,11 +432,11 @@ end
             @synchronize
             for t in w:NW:(RT * CT - 1)
                 rt = t % RT; ct = t ÷ RT
-                a = zero(Lava.AcceleratedMatrix{Float32,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Lava.Accumulator})
+                a = zero(Shaders.AcceleratedMatrix{Float32,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Shaders.Accumulator})
                 for et in 0:(ET - 1)
-                    am = Lava.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Lava.MatrixA}(
+                    am = Shaders.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Shaders.MatrixA}(
                             qs, 1 + rt * Mantle.GEMM_TILE * EP + et * Mantle.GEMM_TILE, EP, Val(true))
-                    bm = Lava.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Lava.MatrixB}(
+                    bm = Shaders.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Shaders.MatrixB}(
                             kvs, 1 + ct * Mantle.GEMM_TILE * EP + et * Mantle.GEMM_TILE, EP, Val(false))
                     a = muladd(am, bm, a)
                 end
@@ -463,9 +464,9 @@ end
                 if t_j < RT * ET
                     rt_j = t_j % RT; et_j = t_j ÷ RT
                     for ct in 0:(CT - 1)
-                        am = Lava.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Lava.MatrixA}(
+                        am = Shaders.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Shaders.MatrixA}(
                                 ps, 1 + rt_j * Mantle.GEMM_TILE * BC + ct * Mantle.GEMM_TILE, BC, Val(true))
-                        bm = Lava.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Lava.MatrixB}(
+                        bm = Shaders.AcceleratedMatrix{Float16,Mantle.GEMM_TILE,Mantle.GEMM_TILE,Shaders.MatrixB}(
                                 kvs, 1 + ct * Mantle.GEMM_TILE * EP + et_j * Mantle.GEMM_TILE, EP, Val(true))
                         acc_j = muladd(am, bm, acc_j)
                     end

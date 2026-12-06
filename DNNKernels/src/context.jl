@@ -40,7 +40,7 @@ The execution owner is passed in explicitly. A KernelAbstractions backend is a
 kernel-launch descriptor, not a general device handle; ROCm's is an empty value
 and cannot identify a HIP device, stream, pool or capability record.
 """
-# Through Mantle, not `Lava.caps` directly: the backend's extension converts its
+# Through Mantle, not `Shaders.caps` directly: the backend's extension converts its
 # own record into the portable one, so this stays right when a second backend
 # exists and wrong-by-construction if it did the conversion here.
 caps(d::M.Device) = M.caps(d)

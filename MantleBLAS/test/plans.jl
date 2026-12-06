@@ -1,5 +1,6 @@
 module PlanTests
 using Test, LinearAlgebra, Random
+import Shaders
 import KernelInterface as KI
 import MantleBLAS as B
 import MantleBLAS as MB
@@ -16,8 +17,8 @@ end
 PlanHostDevice(limits,mapped)=PlanHostDevice(limits,mapped,false)
 Mantle.caps(d::PlanHostDevice)=d.limits
 Mantle.address_index_type(::Type{PlanHostDevice})=Int64
-KI.supports_coopmat_mapped(d::PlanHostDevice,::KI.MatrixShape)=d.mapped
-KI.supports_compiler_phase_boundary(d::PlanHostDevice)=d.phase_boundary
+Shaders.supports_coopmat_mapped(d::PlanHostDevice,::Shaders.MatrixShape)=d.mapped
+Shaders.supports_compiler_phase_boundary(d::PlanHostDevice)=d.phase_boundary
 struct PlanHostArray{T} <: AbstractMatrix{T}
     dims::Tuple{Int,Int}
     steps::Tuple{Int,Int}

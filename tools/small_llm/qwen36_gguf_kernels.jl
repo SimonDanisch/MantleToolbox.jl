@@ -18,7 +18,7 @@ R.supports_q8(::Q5Experts)=true
     Base.Cartesian.@nexprs 4 w -> begin
         lo=high ? DK.q4k_hi(q[w].value) : DK.q4k_lo(q[w].value)
         hi=((h[w].value>>shift)&UInt32(0x01010101))<<4
-        dot+=Lava.dot4x8(lo|hi,x[w].value)
+        dot+=Shaders.dot4x8(lo|hi,x[w].value)
     end
     dot
 end

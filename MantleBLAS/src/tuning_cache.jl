@@ -48,7 +48,7 @@ end
 function measuredkey(dev,C,A,B,M,N,K)
     (M,N,K,operandkey(C),operandkey(A),operandkey(B),guardedoutput(gemmstrides(C)),
      capabilitykey(Mantle.caps(dev)),Mantle.supports_workgroup_bound(dev),
-     Mantle.address_index_type(dev),mapped_capability(dev),KI.supports_compiler_phase_boundary(dev))
+     Mantle.address_index_type(dev),mapped_capability(dev),Shaders.supports_compiler_phase_boundary(dev))
 end
 function installchoice!(dev,C,A,B,M,N,K,choice::ExecutionChoice)
     Mantle.refuseretired(dev)

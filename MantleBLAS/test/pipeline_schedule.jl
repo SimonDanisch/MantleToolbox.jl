@@ -1,5 +1,6 @@
 module PipelineScheduleTests
 using Test
+import Shaders
 import MantleBLAS as MB
 
 function with_operations(s;prologue=s.prologue,steady=s.steady,drain=s.drain)
@@ -12,7 +13,7 @@ end
 function symbolic_barriers(x)
     x isa Expr || return x
     x.head===:call && x.args[1]==:(KI.barrier) && return :(push!(events,(:barrier,k0)))
-    x.head===:call && x.args[1]==:(KI.compiler_phase_boundary) && return :(push!(events,(:compiler_point,k0)))
+    x.head===:call && x.args[1]==:(Shaders.compiler_phase_boundary) && return :(push!(events,(:compiler_point,k0)))
     Expr(x.head,map(symbolic_barriers,x.args)...)
 end
 

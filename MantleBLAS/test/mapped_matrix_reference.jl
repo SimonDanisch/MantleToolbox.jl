@@ -1,5 +1,6 @@
 module MappedMatrixReferenceTests
 using Test, LinearAlgebra
+import Shaders
 using Random, Mantle
 import KernelInterface as KI
 import MantleBLAS as MB
@@ -150,7 +151,7 @@ function gpu_case(d,p,shape;output=Float32,ta=false,tb=false,β=.25f0,offset=tru
 end
 
 function gpu(d)
-    supported=KI.supports_coopmat_mapped(d,KI.MatrixShape(Float16,Float32,16,16,16,KI.SubgroupScope()))
+    supported=Shaders.supports_coopmat_mapped(d,Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope()))
     @testset "Mapped reference backend $(typeof(d))" begin
         if !supported
             @test_skip supported

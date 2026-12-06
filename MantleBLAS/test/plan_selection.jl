@@ -1,5 +1,6 @@
 module PlanSelectionTests
 using Test, Mantle, MantleBLAS
+import Shaders
 import KernelInterface as KI
 import MantleBLAS as B
 
@@ -14,8 +15,8 @@ end
 Mantle.caps(d::ProbeDevice)=d.limits
 Mantle.address_index_type(d::ProbeDevice)=d.address
 Mantle.supports_workgroup_bound(::Type{ProbeDevice})=true
-KI.supports_coopmat_mapped(d::ProbeDevice,::KI.MatrixShape)=d.mapped
-KI.supports_compiler_phase_boundary(d::ProbeDevice)=d.phase
+Shaders.supports_coopmat_mapped(d::ProbeDevice,::Shaders.MatrixShape)=d.mapped
+Shaders.supports_compiler_phase_boundary(d::ProbeDevice)=d.phase
 struct ProbeArray{T,N} <: AbstractArray{T,N}
     dims::NTuple{N,Int}
     steps::NTuple{N,Int}
@@ -128,7 +129,7 @@ function cpu()
 end
 
 function gpu(d)
-    mapped=KI.supports_coopmat_mapped(d,KI.MatrixShape(Float16,Float32,16,16,16,KI.SubgroupScope()))
+    mapped=Shaders.supports_coopmat_mapped(d,Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope()))
     @testset "public explicit plan GEMM and tuning $(typeof(d))" begin
         scalar=B.Config{B.FMA{2,2},2,2,2,2,4,(1,1),false,8,Int32,1}
         if B.fitsdevice(scalar,Mantle.caps(d),Float32)

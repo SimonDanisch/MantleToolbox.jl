@@ -61,7 +61,7 @@ callback saw scalars: `max(rowmax, Mold)` is three passes where one matrix
 operand would do, and `exp(S - M)` is two.
 
 **Cutting the pass count works, and `FUSED` is the default.**
-`Lava.coopmat_perelement` was given a matrix operand (`OpCooperativeMatrixPer-
+`Shaders.coopmat_perelement` was given a matrix operand (`OpCooperativeMatrixPer-
 ElementOpNV` with a second matrix; exact to 0 ulp against the three-pass
 identity, `mwe_perelement_matrix.jl`), and `Val{FUSED}` below uses it to write
 the block as `M' = max(rowmax, M)`, `eM = exp(M - M')`, `P = exp(S - M')` —
@@ -286,7 +286,7 @@ that would have been enough to look convincing.
 **`max(rowmax, Mold)` is `rowmax + relu(Mold - rowmax)`.** The reference gets an
 elementwise maximum of two matrices from `coopMatPerElementNV(M, rowmax, Max,
 Mold)` — a per-element op whose extra operand is another *matrix*, so the
-callback sees that matrix's element. `Lava.coopmat_perelement` passes scalars and
+callback sees that matrix's element. `Shaders.coopmat_perelement` passes scalars and
 pointers, not matrices, so the identity does it instead. **The anchor is not
 free**: `Mold + relu(rowmax - Mold)` is the same thing in exact arithmetic and
 wrong here, because on the first key block `Mold = -3e38` and `rowmax - Mold`
@@ -365,7 +365,7 @@ cm2maskneg(r::UInt32, c::UInt32, e::Float32, nr::UInt32, nc::UInt32) =
 cm2mask0(r::UInt32, c::UInt32, e::Float32, nr::UInt32, nc::UInt32) =
     (r >= nr || c >= nc) ? 0.0f0 : e
 
-# ── The fused forms, which need a MATRIX operand (`Lava.coopmat_perelement`
+# ── The fused forms, which need a MATRIX operand (`Shaders.coopmat_perelement`
 # with a second matrix). Each replaces two or three passes of the formulation
 # above — and measures +31% for it on both shapes, which is why `fused` is off.
 # They are kept because the negative result is the interesting part: see the
@@ -416,15 +416,15 @@ permuted view of one packed `(E, L, H, B)` block, so "the next key" is
 `stride(k, 2)` elements away and not `E`.
 """
 @inline cm2slabbase(nrow::Int32, ncol::Int32, srow::Int32, scol::Int32) =
-    Lava.tensor_setstride(
-        Lava.tensor_setdim(
-            Lava.tensor_layout(Val(2), Val(Lava.TENSOR_CLAMP_CONSTANT)),
+    Shaders.tensor_setstride(
+        Shaders.tensor_setdim(
+            Shaders.tensor_layout(Val(2), Val(Shaders.TENSOR_CLAMP_CONSTANT)),
             (nrow, ncol)),
         (srow, scol))
 
 @inline cm2slab(nrow::Int32, ncol::Int32, srow::Int32, scol::Int32,
                 r0::Int32, nr, nc) =
-    Lava.tensor_slice(cm2slabbase(nrow, ncol, srow, scol),
+    Shaders.tensor_slice(cm2slabbase(nrow, ncol, srow, scol),
                       (r0, Int32(0)), (Int32(nr), Int32(nc)))
 
 """
@@ -439,7 +439,7 @@ the row sum of `P`, at no instruction cost at all, where the per-element form
 (`cm2onescol`) pays a pass over `V` per key block to write the same ones.
 
 The fill is the component type's BITS, which is why it goes through
-`Lava.tensor_clampbits` and not `Int32(1)` — the operand is a 32-bit integer for
+`Shaders.tensor_clampbits` and not `Int32(1)` — the operand is a 32-bit integer for
 a matrix of any type, so passing `1` would fill fp16 with 6.0e-8 and this kernel
 would divide by a row sum 1.6e7 times too small, with nothing reporting an error.
 
@@ -452,9 +452,9 @@ op, to 1e-5 in `test_flash_cm2.jl`.
 """
 @inline cm2slabones(nrow::Int32, ncol::Int32, srow::Int32, scol::Int32,
                     r0::Int32, nr, nc) =
-    Lava.tensor_slice(
-        Lava.tensor_setclampvalue(cm2slabbase(nrow, ncol, srow, scol),
-                                  Lava.tensor_clampbits(1.0f0, Float16)),
+    Shaders.tensor_slice(
+        Shaders.tensor_setclampvalue(cm2slabbase(nrow, ncol, srow, scol),
+                                  Shaders.tensor_clampbits(1.0f0, Float16)),
         (r0, Int32(0)), (Int32(nr), Int32(nc)))
 
 """
@@ -477,7 +477,7 @@ function attn_flash_cm2!(
         ::Val{BR}, ::Val{BC}, ::Val{E}, ::Val{EP},
         ::Val{ABL} = Val(:all), ::Val{FUSED} = Val(true),
         ::Val{OSUM} = Val(:fill)) where {BR,BC,E,EP,ABL,FUSED,OSUM}
-    WM = Lava.WorkgroupMatrix
+    WM = Shaders.WorkgroupMatrix
     grp = Tuple(KI.get_group_id())
     qb, h, b = grp[1], grp[2], grp[3]
     q0 = Int32((qb - 1) * BR)
@@ -502,13 +502,13 @@ function attn_flash_cm2!(
          UInt64(obase - Int32(1) + hb * osH + bb * osB) * UInt64(obytes)
 
     # Q for this block, once. It stays in registers across every key block.
-    mq = Lava.tensor_load(Lava.coopmat_zero(WM{Float16,BR,EP,Lava.MatrixA}), qa,
+    mq = Shaders.tensor_load(Shaders.coopmat_zero(WM{Float16,BR,EP,Shaders.MatrixA}), qa,
                           cm2slab(Lq, Int32(E), qsL, qsE, q0, BR, EP))
 
     # K's slab is `(E, Lk)` exactly as Q's is, so as the B operand it is the
     # wrong way round; the view reads it transposed in place. V wants
     # `(Bc, EP)` and is already right, so it takes the same layout unviewed.
-    vt = Lava.tensor_view(Val(2), Val((1, 0)))
+    vt = Shaders.tensor_view(Val(2), Val((1, 0)))
 
     # `OSUM` carries the row sum in the accumulator's PADDING instead of a
     # separate `Br x Bc` running total. `EP` is `E` rounded up to the operand
@@ -536,27 +536,27 @@ function attn_flash_cm2!(
     # a compile-time branch and the reduce stays for devices and head dimensions
     # that have no spare column.
     osum = (EP > E) ? OSUM : :off
-    acc  = Lava.coopmat_zero(WM{Float32,BR,EP,Lava.Accumulator})
-    lrun = Lava.coopmat_zero(WM{Float32,BR,BC,Lava.Accumulator})
-    mrun = Lava.coopmat_perelement(cm2ninf,
-               Lava.coopmat_zero(WM{Float32,BR,BC,Lava.Accumulator}))
+    acc  = Shaders.coopmat_zero(WM{Float32,BR,EP,Shaders.Accumulator})
+    lrun = Shaders.coopmat_zero(WM{Float32,BR,BC,Shaders.Accumulator})
+    mrun = Shaders.coopmat_perelement(cm2ninf,
+               Shaders.coopmat_zero(WM{Float32,BR,BC,Shaders.Accumulator}))
     nr = UInt32(max(Int32(0), min(Int32(BR), Lq - q0)))
 
     nkb = cld(Lk, Int32(BC))
     for j in Int32(0):(nkb - Int32(1))
         j0 = j * Int32(BC)
         lk = cm2slab(Lk, Int32(E), ksL, ksE, j0, BC, EP)
-        mk = Lava.tensor_load(Lava.coopmat_zero(WM{Float16,EP,BC,Lava.MatrixB}),
+        mk = Shaders.tensor_load(Shaders.coopmat_zero(WM{Float16,EP,BC,Shaders.MatrixB}),
                               ka, lk, vt)
-        s = Lava.coopmat_muladd(mq, mk,
-                Lava.coopmat_zero(WM{Float32,BR,BC,Lava.Accumulator}))
+        s = Shaders.coopmat_muladd(mq, mk,
+                Shaders.coopmat_zero(WM{Float32,BR,BC,Shaders.Accumulator}))
         nc = UInt32(max(Int32(0), min(Int32(BC), Lk - j0)))
         # Scale and mask in ONE pass. Rows past `Lq` and columns past `Lk` were
         # filled with zero by the clamping load and must not reach the row
         # maximum; `-3e38` rather than `-Inf` so `Mold - M` stays finite.
-        s = FUSED ? Lava.coopmat_perelement(cm2scalemask, s, nr, nc, scale) :
-                    Lava.coopmat_perelement(cm2maskneg,
-                        Lava.coopmat_perelement(cm2scale, s, scale), nr, nc)
+        s = FUSED ? Shaders.coopmat_perelement(cm2scalemask, s, nr, nc, scale) :
+                    Shaders.coopmat_perelement(cm2maskneg,
+                        Shaders.coopmat_perelement(cm2scale, s, scale), nr, nc)
 
         # ── The ablation, and it computes WRONG ANSWERS on purpose.
         #
@@ -581,8 +581,8 @@ function attn_flash_cm2!(
             # `osum = :off`, and only this one otherwise, since the row
             # sum then comes out of the product.
             rowmax = ABL === :noreduce ? s :
-                Lava.coopmat_reduce(cm2max, WM{Float32,BR,BC,Lava.Accumulator}, s,
-                                    Val(Lava.CoopMatReduce.Row))
+                Shaders.coopmat_reduce(cm2max, WM{Float32,BR,BC,Shaders.Accumulator}, s,
+                                    Val(Shaders.CoopMatReduce.Row))
             if ABL === :noexp
                 # The mirror: both reductions stay, the six per-element passes
                 # and three adds of the online update go. `:all` minus this is
@@ -606,24 +606,24 @@ function attn_flash_cm2!(
                 # past `Lq`, which the clamping store discards. Nothing NaNs:
                 # `acc` for them is a finite sum of `V`.
                 mold = mrun
-                mrun = Lava.coopmat_perelement(cm2max2, rowmax, mrun)
-                em = Lava.coopmat_perelement(cm2expdiff, mold, mrun)
-                p = Lava.coopmat_perelement(cm2expdiff, s, mrun)
+                mrun = Shaders.coopmat_perelement(cm2max2, rowmax, mrun)
+                em = Shaders.coopmat_perelement(cm2expdiff, mold, mrun)
+                p = Shaders.coopmat_perelement(cm2expdiff, s, mrun)
             else
                 # d = rowmax - Mold ; M = rowmax + relu(-d) ; eM = exp(-relu(d))
-                d = Lava.coopmat_add(rowmax, Lava.coopmat_perelement(cm2neg, mrun))
-                mrun = Lava.coopmat_add(rowmax, Lava.coopmat_perelement(cm2nrelu, d))
-                em = Lava.coopmat_perelement(cm2expnrelu, d)
+                d = Shaders.coopmat_add(rowmax, Shaders.coopmat_perelement(cm2neg, mrun))
+                mrun = Shaders.coopmat_add(rowmax, Shaders.coopmat_perelement(cm2nrelu, d))
+                em = Shaders.coopmat_perelement(cm2expnrelu, d)
 
-                p = Lava.coopmat_perelement(cm2exp,
-                        Lava.coopmat_add(s, Lava.coopmat_perelement(cm2neg, mrun)))
-                p = Lava.coopmat_perelement(cm2mask0, p, nr, nc)
+                p = Shaders.coopmat_perelement(cm2exp,
+                        Shaders.coopmat_add(s, Shaders.coopmat_perelement(cm2neg, mrun)))
+                p = Shaders.coopmat_perelement(cm2mask0, p, nr, nc)
             end
             if osum === :off
                 rowsum = ABL === :noreduce ? p :
-                    Lava.coopmat_reduce(cm2sum, WM{Float32,BR,BC,Lava.Accumulator}, p,
-                                        Val(Lava.CoopMatReduce.Row))
-                lrun = Lava.coopmat_add(Lava.coopmat_mul(em, lrun), rowsum)
+                    Shaders.coopmat_reduce(cm2sum, WM{Float32,BR,BC,Shaders.Accumulator}, p,
+                                        Val(Shaders.CoopMatReduce.Row))
+                lrun = Shaders.coopmat_add(Shaders.coopmat_mul(em, lrun), rowsum)
             end
 
             if ABL !== :norescale
@@ -637,13 +637,13 @@ function attn_flash_cm2!(
                 # tiling choice rather than a code change. `flashcm2_tiling`
                 # offers `BC = EP` for exactly this reason.
                 emd = BC == EP ? em :
-                    Lava.coopmat_reduce(cm2first, WM{Float32,BR,EP,Lava.Accumulator},
-                                        em, Val(Lava.CoopMatReduce.Row))
-                acc = Lava.coopmat_mul(acc, emd)
+                    Shaders.coopmat_reduce(cm2first, WM{Float32,BR,EP,Shaders.Accumulator},
+                                        em, Val(Shaders.CoopMatReduce.Row))
+                acc = Shaders.coopmat_mul(acc, emd)
             end
         end
 
-        pa = Lava.coopmat_convert(WM{Float16,BR,BC,Lava.MatrixA}, p)
+        pa = Shaders.coopmat_convert(WM{Float16,BR,BC,Shaders.MatrixA}, p)
         # `:fill` asks the DRIVER for the ones column: those columns are outside
         # V's slab and are already being substituted, so a fill of one costs
         # nothing at all where `:pass` costs a per-element pass over `Bc x EP`
@@ -656,24 +656,24 @@ function attn_flash_cm2!(
         # keys that exist. `:off` does not care either way.
         vlay = osum === :fill ? cm2slabones(Lk, Int32(E), vsL, vsE, j0, BC, EP) :
                                 cm2slab(Lk, Int32(E), vsL, vsE, j0, BC, EP)
-        mv = Lava.tensor_load(Lava.coopmat_zero(WM{Float16,BC,EP,Lava.MatrixB}),
+        mv = Shaders.tensor_load(Shaders.coopmat_zero(WM{Float16,BC,EP,Shaders.MatrixB}),
                               va, vlay)
-        osum === :pass && (mv = Lava.coopmat_perelement(cm2onescol, mv, UInt32(E)))
-        acc = Lava.coopmat_muladd(pa, mv, acc)
+        osum === :pass && (mv = Shaders.coopmat_perelement(cm2onescol, mv, UInt32(E)))
+        acc = Shaders.coopmat_muladd(pa, mv, acc)
     end
 
     # Smearing the carried column back across the row: zero everything but
     # column `E`, then a *sum* reduce puts that one value in every column. A
     # `cm2first` reduce cannot do it — the value is not in column 0.
     ld = if osum === :off
-        Lava.coopmat_reduce(cm2first, WM{Float32,BR,EP,Lava.Accumulator}, lrun,
-                            Val(Lava.CoopMatReduce.Row))
+        Shaders.coopmat_reduce(cm2first, WM{Float32,BR,EP,Shaders.Accumulator}, lrun,
+                            Val(Shaders.CoopMatReduce.Row))
     else
-        Lava.coopmat_reduce(cm2sum, WM{Float32,BR,EP,Lava.Accumulator},
-                            Lava.coopmat_perelement(cm2pickcol, acc, UInt32(E)),
-                            Val(Lava.CoopMatReduce.Row))
+        Shaders.coopmat_reduce(cm2sum, WM{Float32,BR,EP,Shaders.Accumulator},
+                            Shaders.coopmat_perelement(cm2pickcol, acc, UInt32(E)),
+                            Val(Shaders.CoopMatReduce.Row))
     end
-    acc = Lava.coopmat_mul(acc, Lava.coopmat_perelement(cm2recip, ld))
+    acc = Shaders.coopmat_mul(acc, Shaders.coopmat_perelement(cm2recip, ld))
     # The clamping layout bounds-checks the store the same way it bounds-checks
     # the loads, so an edge tile writes only the rows inside `Lq` and the columns
     # inside `E`.
@@ -683,10 +683,10 @@ function attn_flash_cm2!(
     # store writes the matrix's own bytes, so an fp32 accumulator into an fp16
     # slot is not a conversion, it is corruption.
     if OT === Float16
-        Lava.tensor_store(Lava.coopmat_convert(WM{Float16,BR,EP,Lava.Accumulator}, acc),
+        Shaders.tensor_store(Shaders.coopmat_convert(WM{Float16,BR,EP,Shaders.Accumulator}, acc),
                           oa, olay)
     else
-        Lava.tensor_store(acc, oa, olay)
+        Shaders.tensor_store(acc, oa, olay)
     end
     return nothing
 end

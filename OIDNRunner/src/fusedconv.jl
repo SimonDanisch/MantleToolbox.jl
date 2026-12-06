@@ -14,19 +14,19 @@ function Mantle.Adapt.adapt_structure(to, e::ConvStore{B, A}) where {B, A}
 end
 @inline function Mantle.accstore!(
         out, off, ld,
-        c::Lava.AcceleratedMatrix{Float32, 16, 16, Lava.Accumulator}, e::ConvStore{B, A}
+        c::Shaders.AcceleratedMatrix{Float32, 16, 16, Shaders.Accumulator}, e::ConvStore{B, A}
     ) where {B, A}
     row = Int32((off - 1) % ld); col = Int32((off - 1) ÷ ld)
     # Only whole 16x16 tiles are admitted by the lowering below.
     if row < e.npqc && col < e.cout
-        b = Lava.AcceleratedMatrix{eltype(e.bias), 16, 16, Lava.Accumulator}(pointer(e.bias), col + Int32(1), 0, Val(true))
-        v = Lava.coopmat_add(c, convert(Lava.AcceleratedMatrix{Float32, 16, 16, Lava.Accumulator}, b))
+        b = Shaders.AcceleratedMatrix{eltype(e.bias), 16, 16, Shaders.Accumulator}(pointer(e.bias), col + Int32(1), 0, Val(true))
+        v = Shaders.coopmat_add(c, convert(Shaders.AcceleratedMatrix{Float32, 16, 16, Shaders.Accumulator}, b))
         if A === :relu
-            for i in Int32(0):(Lava.coopmat_length(Lava.AcceleratedMatrix{Float32, 16, 16, Lava.Accumulator}) - Int32(1))
-                v = Lava.coopmat_setcomp(v, i, max(Lava.coopmat_getcomp(v, i), 0.0f0))
+            for i in Int32(0):(Shaders.coopmat_length(Shaders.AcceleratedMatrix{Float32, 16, 16, Shaders.Accumulator}) - Int32(1))
+                v = Shaders.coopmat_setcomp(v, i, max(Shaders.coopmat_getcomp(v, i), 0.0f0))
             end
         end
-        half = convert(Lava.AcceleratedMatrix{eltype(out), 16, 16, Lava.Accumulator}, v)
+        half = convert(Shaders.AcceleratedMatrix{eltype(out), 16, 16, Shaders.Accumulator}, v)
         copyto!(pointer(out), Int32(1) + e.p0 + row + col * e.npq, e.npq, half)
     end
     return nothing

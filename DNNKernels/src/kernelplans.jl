@@ -251,7 +251,7 @@ struct FlashCMPlan
     # allocation is static.
     #
     # Neither the barriers nor the spills explain it. Scaling the tile where it
-    # lives with `Lava.coopmat_setcomp`, no flush and no barrier, measures 4.950
+    # lives with `Shaders.coopmat_setcomp`, no flush and no barrier, measures 4.950
     # against the flush-and-reload form's 5.183, and emitting one store for a
     # chain of component accesses instead of one per access reads 4.950 against
     # 4.955. How OFTEN the rescale fires does not explain it either (67.3% of

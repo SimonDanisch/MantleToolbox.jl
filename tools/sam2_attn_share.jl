@@ -20,6 +20,7 @@
 ENV["DISPLAY"] = get(ENV, "DISPLAY", ":99")
 using DNNKernels, KernelAbstractions, Printf, Lava
 import Mantle
+import Shaders
 using SAM2Runner: SAM2
 using DNNKernels: readsafetensors, toback
 const KA = KernelAbstractions
@@ -50,9 +51,9 @@ img = toback(sam.model.backend,
 
 # Same switch the bench uses: empty `wggran` and the planner decides as if this
 # card had no workgroup-scope matrices.
-full = Lava.caps()
+full = Shaders.caps()
 setcm2(on) = (Mantle.vk_context().caches.caps =
-                  on ? full : Lava.DeviceCaps(full; wggran = NTuple{4,Int}[]))
+                  on ? full : Shaders.DeviceCaps(full; wggran = NTuple{4,Int}[]))
 
 rows = Dict{String,Vector{Tuple{Int,Float64}}}()
 for on in (false, true)

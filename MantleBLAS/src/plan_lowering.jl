@@ -198,7 +198,7 @@ struct PlannedGemmKernel{Plan,NarrowA,NarrowB,AddressIndex} <: Function end
         epilogue_body=mapped_matrix(P) ? mapped_epilogue_body(P,AI) : nothing,
         shared_lengths=(plan_smem_len(P,:A),plan_smem_len(P,:B)),scratch_size=plan_scratch_bytes(P),
         allocation_body=shared_allocation(plan_placement(P),cfg),
-        kloop_body=bounded_reference_pipeline(P) ? reference_pipeline_body(P,LA,LB,VA,VB,eltype(A),eltype(B),NA,NB,AI,:(KI.compiler_phase_boundary())) : nothing)
+        kloop_body=bounded_reference_pipeline(P) ? reference_pipeline_body(P,LA,LB,VA,VB,eltype(A),eltype(B),NA,NB,AI,:(Shaders.compiler_phase_boundary())) : nothing)
     quote
         $(statics...)
         $body

@@ -25,11 +25,11 @@ CMKERNELS || @info "cooperative-matrix kernels are not reachable here; plan-shap
 @testset "subgroup flash uses Mantle's portable cooperative-matrix surface" begin
     src = read(joinpath(pkgdir(DNNKernels), "src", "kernels", "extern", "flash.jl"),
                String)
-    portable_lava_name = r"Lava\.(AcceleratedMatrix|Accumulator|MatrixA|MatrixB|coopmat_(load|store|muladd|mul|add|zero|undef|convert|length|getcomp|setcomp))"
+    portable_lava_name = r"(Lava|Shaders)\.(AcceleratedMatrix|Accumulator|MatrixA|MatrixB|coopmat_(load|store|muladd|mul|add|zero|undef|convert|length|getcomp|setcomp))"
     @test match(portable_lava_name, src) === nothing
     # Per-element callbacks are not part of the portable eleven-operation floor:
     # this one remains the explicitly gated VK_NV_cooperative_matrix2 route.
-    @test occursin("Lava.coopmat_perelement", src)
+    @test occursin("Shaders.coopmat_perelement", src)
 end
 
 @testset "flash output can land directly in spatial window order" begin

@@ -29,14 +29,14 @@ function reference_pipeline_body(plan, LA, LB, VA, VB, TA, TB, NA, NB, AI,
             layout=QuoteNode(reference_operand_layout(plan.copy_a.destination,:A))
             quote
                 operand_map=MatrixMemoryMap($layout,(s%$I(2),$I($fragment),$I($phase)),$base)
-                $name=KI.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixB},
+                $name=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixB},
                     Mantle.retype_pointer(Float16,pointer(sA)),operand_map)
             end
         else
             layout=QuoteNode(reference_operand_layout(plan.copy_b.destination,:B))
             quote
                 operand_map=MatrixMemoryMap($layout,(s÷$I(2),$I($fragment),$I($phase)),$base)
-                $name=KI.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixA},
+                $name=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixA},
                     Mantle.retype_pointer(Float16,pointer(sB)),operand_map)
             end
         end

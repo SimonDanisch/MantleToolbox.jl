@@ -105,12 +105,12 @@ function mapped_multiply_body(plan)
         Base.Cartesian.@nexprs $(p.KA) kt -> begin
             Base.Cartesian.@nexprs $(p.STN) j -> begin
                 map_b=MatrixMemoryMap($mb,(s÷$I(2),$I(j-1),$I(kt-1)),oB*$I($(sharedwidth(cfg))))
-                physical_a_j=KI.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixA},
+                physical_a_j=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixA},
                     Mantle.retype_pointer(Float16,pointer(sB)),map_b)
             end
             Base.Cartesian.@nexprs $(p.STM) i -> begin
                 map_a=MatrixMemoryMap($ma,(s%$I(2),$I(i-1),$I(kt-1)),oA*$I($(sharedwidth(cfg))))
-                physical_b=KI.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixB},
+                physical_b=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixB},
                     Mantle.retype_pointer(Float16,pointer(sA)),map_a)
                 Base.Cartesian.@nexprs $(p.STN) j ->
                     c_i_j=muladd(physical_a_j,physical_b,c_i_j)
@@ -120,21 +120,21 @@ function mapped_multiply_body(plan)
 end
 
 function mapped_epilogue_value_body(plan,AI)
-    mask=params(plan_config(plan)).EXACT ? :(KI.unmasked_matrix_element) : :(ReferenceBounds(output_map,$AI(M),$AI(N)))
+    mask=params(plan_config(plan)).EXACT ? :(Shaders.unmasked_matrix_element) : :(ReferenceBounds(output_map,$AI(M),$AI(N)))
     quote
         output_map=ReferenceCMap($AI(tm),$AI(tn),$AI(s%Int32(2)),$AI(s÷Int32(2)),
             $AI(i-1),$AI(j-1),$AI(co)-$AI(1),$AI(cr),$AI(cc))
         output_mask=$mask
         acc=scale(c_i_j,α)
         if !iszero(β)
-            prior=KI.coopmat_load_mapped(AcceleratedMatrix{Float32,16,16,Accumulator},
+            prior=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float32,16,16,Accumulator},
                 pointer(C),output_map,output_mask)
-            acc=KI.coopmat_add(acc,scale(prior,β))
+            acc=Shaders.coopmat_add(acc,scale(prior,β))
         end
         if bias!==nothing
-            b=KI.coopmat_load_mapped(AcceleratedMatrix{Float32,16,16,Accumulator},
+            b=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float32,16,16,Accumulator},
                 pointer(bias),ReferenceBiasMap(output_map),output_mask)
-            acc=KI.coopmat_add(acc,b)
+            acc=Shaders.coopmat_add(acc,b)
         end
         # Convert before the user's elementwise operation, matching gemm!'s
         # existing logical-half rounding contract.
@@ -151,7 +151,7 @@ end
 function mapped_store_body(plan,AI)
     quote
         $(mapped_epilogue_value_body(plan,AI))
-        KI.coopmat_store_mapped(pointer(C),result,output_map,output_mask)
+        Shaders.coopmat_store_mapped(pointer(C),result,output_map,output_mask)
     end
 end
 
@@ -170,7 +170,7 @@ function mapped_epilogue_body(plan,AI)
                 copy_map_i=output_map
                 copy_mask_i=output_mask
             end
-            KI.coopmat_store_bundle_mapped(pointer(C),$results,$maps,$masks)
+            Shaders.coopmat_store_bundle_mapped(pointer(C),$results,$maps,$masks)
         end
     end
 end

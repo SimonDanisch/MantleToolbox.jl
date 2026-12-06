@@ -1,5 +1,6 @@
 module ReferencePipelineKernelTests
 using Test, LinearAlgebra, Random, Mantle, MantleBLAS
+import Shaders
 import KernelInterface as KI
 const MB=MantleBLAS
 
@@ -42,17 +43,17 @@ end
 function supported(d)
     plan=MB.reference_plan(depth=32,stagger=0)
     cfg=MB.plan_config(plan);caps=Mantle.caps(d)
-    shape=KI.MatrixShape(Float16,Float32,16,16,16,KI.SubgroupScope())
+    shape=Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope())
     MB.supported(MB.Coop,caps,Float16,Float16) &&
-        KI.supports_coopmat_mapped(d,shape) &&
-        KI.supports_compiler_phase_boundary(d) &&
+        Shaders.supports_coopmat_mapped(d,shape) &&
+        Shaders.supports_compiler_phase_boundary(d) &&
         Mantle.supports_workgroup_bound(d) &&
         MB.wgsize(cfg)<=128<=caps.workgrouplimit && caps.workgrouplimit>=256 &&
         MB.recipe_shared_bytes(plan)<=caps.sharedbudget
 end
 
 function gpu(d)
-    @test KI.supports_compiler_phase_boundary(d)
+    @test Shaders.supports_compiler_phase_boundary(d)
     plan=MB.reference_plan(depth=32,stagger=0)
     @test MB.validate_plan(plan)
     @testset "Reference K32 bounded pipeline" begin

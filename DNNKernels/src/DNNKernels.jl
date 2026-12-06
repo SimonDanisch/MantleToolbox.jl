@@ -26,6 +26,9 @@ const M = Mantle
 # it once, free the plan. See its docstring there for why such work is a graph
 # and not a launch.
 using Mantle: runonce!
+# The device vocabulary (`Shaders.coopmat_*`, `Shaders.tensor_*`, `Shaders.dot4x8`), through
+# Mantle, which depends on it and lowers it on every backend.
+using Mantle: Shaders
 # The intrinsics the kernels here are written against. Macro-free: a kernel is a
 # plain function using `KI.get_global_id()` rather than a `@kernel` with
 # `@index`, so `dispatch!` takes the function itself and Mantle compiles it for

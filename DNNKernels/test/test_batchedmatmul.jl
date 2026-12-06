@@ -35,7 +35,7 @@ const DK = DNNKernels
 
 back = Mantle.defaultbackend()
 ctx = DK.Ctx(back; ws = nothing)
-# MERGE (2026-08-05): `Device(backend)` became `caps(backend) -> Lava.DeviceCaps`
+# MERGE (2026-08-05): `Device(backend)` became `caps(backend) -> Shaders.DeviceCaps`
 # in the device-capability refactor on this branch, after this test was written
 # on `main`. Same query, one record instead of three.
 dev = caps(back)

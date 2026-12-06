@@ -1,6 +1,6 @@
 """
 Q4_K weights: llama.cpp's 4.5-bit "K-quant", multiplied against int8 activations
-with the GPU's packed dot product ([`Lava.dot4x8`](@ref Lava.dot4x8)).
+with the GPU's packed dot product ([`Shaders.dot4x8`](@ref Shaders.dot4x8)).
 
 Decode reads every weight once per token, so its floor is bytes over bandwidth
 (`quant.jl`). Q4_K is 144 bytes per 256 weights against int8's 256: K2 Horizon 32B
@@ -383,8 +383,8 @@ end
 @inline q4k_hi(w::UInt32) = (w >> 4) & 0x0f0f0f0f
 
 @inline q4k_dot(q::UVec4, x::UVec4, f) =
-    Lava.dot4x8(f(q[1].value), x[1].value) + Lava.dot4x8(f(q[2].value), x[2].value) +
-    Lava.dot4x8(f(q[3].value), x[3].value) + Lava.dot4x8(f(q[4].value), x[4].value)
+    Shaders.dot4x8(f(q[1].value), x[1].value) + Shaders.dot4x8(f(q[2].value), x[2].value) +
+    Shaders.dot4x8(f(q[3].value), x[3].value) + Shaders.dot4x8(f(q[4].value), x[4].value)
 
 const Q4K_WG = 256
 

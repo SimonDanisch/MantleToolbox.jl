@@ -8,6 +8,8 @@
 module MantleBLAS
 
 import KernelInterface as KI
+# The device vocabulary: matrices, mapped loads and stores, phase boundaries.
+import Shaders
 using Mantle
 using Mantle: splitidx, gemmstrides, ArrayLaunch, runlaunches!, AcceleratedMatrix,
               MatrixA, MatrixB, Accumulator, coopmat_length, coopmat_getcomp, coopmat_setcomp

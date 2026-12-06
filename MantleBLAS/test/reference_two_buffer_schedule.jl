@@ -1,5 +1,6 @@
 module ReferenceTwoBufferScheduleTests
 using Test, LinearAlgebra, Random, Mantle
+import Shaders
 import MantleBLAS as MB
 import KernelInterface as KI
 
@@ -113,7 +114,7 @@ retarget(::MB.WriteShared{O,C,B,T},buffer) where {O,C,B,T}=MB.WriteShared{O,C,bu
 function symbolic_barriers(x)
     x isa Expr || return x
     x.head===:call && x.args[1]==:(KI.barrier) && return :(push!(events,(:barrier,k0)))
-    x.head===:call && x.args[1]==:(KI.compiler_phase_boundary) && return :(push!(events,(:compiler_point,k0)))
+    x.head===:call && x.args[1]==:(Shaders.compiler_phase_boundary) && return :(push!(events,(:compiler_point,k0)))
     Expr(x.head,map(symbolic_barriers,x.args)...)
 end
 
@@ -313,9 +314,9 @@ end
 
 function supported(d)
     plan=MB.reference_plan(depth=32,buffers=2);caps=Mantle.caps(d)
-    shape=KI.MatrixShape(Float16,Float32,16,16,16,KI.SubgroupScope())
-    MB.supported(MB.Coop,caps,Float16,Float16) && KI.supports_coopmat_mapped(d,shape) &&
-        KI.supports_compiler_phase_boundary(d) && Mantle.supports_workgroup_bound(d) &&
+    shape=Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope())
+    MB.supported(MB.Coop,caps,Float16,Float16) && Shaders.supports_coopmat_mapped(d,shape) &&
+        Shaders.supports_compiler_phase_boundary(d) && Mantle.supports_workgroup_bound(d) &&
         caps.workgrouplimit>=256 && MB.wgsize(MB.plan_config(plan))<=128 &&
         MB.recipe_shared_bytes(plan)<=caps.sharedbudget
 end

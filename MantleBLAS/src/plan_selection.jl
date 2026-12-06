@@ -1,7 +1,7 @@
 # Explicit plan selection. Defaults stay Config-based until measurements justify
 # adoption. All cached proofs own only immutable descriptors, never GPU buffers.
-mapped_capability(dev)=KI.supports_coopmat_mapped(dev,
-    KI.MatrixShape(Float16,Float32,16,16,16,KI.SubgroupScope()))
+mapped_capability(dev)=Shaders.supports_coopmat_mapped(dev,
+    Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope()))
 recipe_shared_bytes(cfg::Type{<:Config})=smem_bytes(cfg)
 recipe_shared_bytes(plan::GemmPlan)=shared_elements(plan_placement(plan),params(plan_config(plan)).ST)*
     sizeof(stagingtype(plan_config(plan)))+plan_scratch_bytes(plan)
@@ -40,7 +40,7 @@ end
 function prepare_execution(choice::ExecutionChoice{R},dev,C,A,B,M,N,K;β=0f0) where {R<:GemmPlan}
     executionlegal(choice,Mantle.caps(dev),M,N,K,eltype(A),eltype(B),guardedoutput(gemmstrides(C),β);
         Tc=eltype(C),workgroup_bound_supported=Mantle.supports_workgroup_bound(dev),
-        mapped_supported=mapped_capability(dev),phase_supported=KI.supports_compiler_phase_boundary(dev)) || return nothing
+        mapped_supported=mapped_capability(dev),phase_supported=Shaders.supports_compiler_phase_boundary(dev)) || return nothing
     proof=try
         prepare_plan(choice.config,C,A,B;splits=choice.splits,device=dev)
     catch err

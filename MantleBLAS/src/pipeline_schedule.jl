@@ -24,19 +24,32 @@ SharedRendezvous(effects::Union{PublishShared,ReleaseShared}...)=
     (check_rendezvous(effects); SharedRendezvous{effects}())
 shared_effect_buffer(::PublishShared{B}) where B=B
 shared_effect_buffer(::ReleaseShared{B}) where B=B
-function check_rendezvous(effects)
-    effects isa Tuple && length(effects)>=2 && all(x->x isa Union{PublishShared,ReleaseShared},effects) ||
+# What each operation is, as methods rather than `isa` tests: the cadence and the
+# rendezvous checks below ask these.
+reads_global(::PipelineOperation) = false
+reads_global(::ReadGlobal) = true
+writes_shared(::PipelineOperation) = false
+writes_shared(::WriteShared) = true
+isboundary(::PipelineOperation) = false
+isboundary(::CompilerBoundary) = true
+shared_effect(::Any) = false
+shared_effect(::Union{PublishShared,ReleaseShared}) = true
+
+check_rendezvous(effects) =
+    schedule_error("a rendezvous combines at least two publish or release effects")
+function check_rendezvous(effects::Tuple)
+    length(effects) >= 2 && all(shared_effect, effects) ||
         schedule_error("a rendezvous combines at least two publish or release effects")
     allunique(map(shared_effect_buffer,effects)) ||
         schedule_error("one rendezvous cannot apply two effects to the same shared buffer")
     true
 end
-rendezvous_effects(op::Union{PublishShared,ReleaseShared})=(op,)
-rendezvous_effects(::SharedRendezvous{E}) where E=E
-releases_shared(op::PipelineOperation)=false
-releases_shared(op::Union{ReleaseShared,SharedRendezvous})=any(x->x isa ReleaseShared,rendezvous_effects(op))
-publishes_shared(op::PipelineOperation)=false
-publishes_shared(op::Union{PublishShared,SharedRendezvous})=any(x->x isa PublishShared,rendezvous_effects(op))
+releases_shared(::PipelineOperation) = false
+releases_shared(::ReleaseShared) = true
+releases_shared(::SharedRendezvous{E}) where {E} = any(releases_shared, E)
+publishes_shared(::PipelineOperation) = false
+publishes_shared(::PublishShared) = true
+publishes_shared(::SharedRendezvous{E}) where {E} = any(publishes_shared, E)
 
 struct PipelineSchedule{P,S,D}
     prologue::P
@@ -174,11 +187,11 @@ enclosed as a whole; publication is preceded by a boundary.
 """
 function constrain_pipeline_cadence(schedule::PipelineSchedule)
     ops=PipelineOperation[]
-    boundary!()=(isempty(ops) || !(last(ops) isa CompilerBoundary)) && push!(ops,CompilerBoundary())
+    boundary!()=(isempty(ops) || !isboundary(last(ops))) && push!(ops,CompilerBoundary())
     steady=schedule.steady
-    shared_write(i)=1<=i<=length(steady) && steady[i] isa WriteShared
+    shared_write(i)=1<=i<=length(steady) && writes_shared(steady[i])
     for (i,op) in enumerate(steady)
-        bracket=op isa ReadGlobal || releases_shared(op)
+        bracket=reads_global(op) || releases_shared(op)
         (bracket || (shared_write(i) && !shared_write(i-1)) || publishes_shared(op)) && boundary!()
         push!(ops,op)
         (bracket || (shared_write(i) && !shared_write(i+1))) && boundary!()
@@ -319,7 +332,7 @@ end
 # callback closures. The matrix callback maps logical operand roles to physical
 # atom roles; no native register ownership appears in the shared schedule.
 # `buffer` maps a rotation-relative buffer to the physical one.
-emit_pipeline_operation(::CompilerBoundary,e,buffer)=:(KI.compiler_phase_boundary())
+emit_pipeline_operation(::CompilerBoundary,e,buffer)=:(Shaders.compiler_phase_boundary())
 emit_pipeline_operation(::ReadGlobal{O,C,T},e,buffer) where {O,C,T}=e.read_global(O,C,T)
 emit_pipeline_operation(::WriteShared{O,C,B,T},e,buffer) where {O,C,B,T}=e.write_shared(O,C,buffer(B),T)
 emit_pipeline_operation(::LoadOperand{O,P,F,S,B},e,buffer) where {O,P,F,S,B}=e.load_operand(O,P,F,S,buffer(B))

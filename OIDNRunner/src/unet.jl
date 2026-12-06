@@ -79,8 +79,8 @@ end
 @inline padded(v::T, ok::Bool) where {T} = ifelse(ok, v, zerovec(T))
 
 @inline function relu16(m::AcceleratedMatrix{Float32, MT, MT, Accumulator}) where {MT}
-    for i in Int32(0):(Lava.coopmat_length(AcceleratedMatrix{Float32, MT, MT, Accumulator}) - Int32(1))
-        m = Lava.coopmat_setcomp(m, i, max(Lava.coopmat_getcomp(m, i), 0.0f0))
+    for i in Int32(0):(Shaders.coopmat_length(AcceleratedMatrix{Float32, MT, MT, Accumulator}) - Int32(1))
+        m = Shaders.coopmat_setcomp(m, i, max(Shaders.coopmat_getcomp(m, i), 0.0f0))
     end
     return m
 end

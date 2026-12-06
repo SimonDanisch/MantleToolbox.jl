@@ -224,7 +224,7 @@ function w8a8ok(caps, ::Type{Tout}, m::Integer, k::Integer, n::Integer) where {T
     # The tiles are int8 `16 x 16 x 16`, which not every device implements: the
     # RTX 4000 Ada lists int8 only at `K = 32` (`16 x 16 x 32`, `16 x 8 x 32`),
     # and the kernel ran there anyway and computed garbage.
-    Lava.supports(caps, Lava.MatrixShape(Int8, Int32, 16, 16, 16, Lava.SubgroupScope())) || return false
+    Shaders.supports(caps, Shaders.MatrixShape(Int8, Int32, 16, 16, 16, Shaders.SubgroupScope())) || return false
     Tout in (Float16, Float32) || return false
     m % W8A8_BM == 0 && n % W8A8_BN == 0 && k % W8A8_BK == 0 || return false
     max(m * k, k * n, m * n) <= typemax(Int32)
