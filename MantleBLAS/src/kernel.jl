@@ -2,7 +2,45 @@
 
 struct GemmKernel{CFG} <: Function end
 
-function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=staging, multiply_body=nothing, store_body=nothing, shared_lengths=nothing, scratch_size=scratch_bytes(cfg), kloop_body=nothing, epilogue_body=nothing, allocation_body=nothing)
+"""
+    MultiplyBody(shared, index, count, reads, updates)
+
+One K atom step `kt` of a tile multiply: `shared` loads the fragments every product of
+the step uses, then for `index` in `1:count` a group's `reads` load its own fragment and
+its `updates` apply that group's matrix operations to the accumulators `c_i_j`. All are
+generation-time expressions in `kt`, reading shared memory at buffer offsets `oA`/`oB`.
+The plain multiply interleaves each group's reads with its products; the prefetch loop
+issues every read, its compiler boundary and the next block's global loads, then every
+product, whichever body supplies them.
+"""
+struct MultiplyBody
+    shared::Expr
+    index::Symbol
+    count::Int
+    reads::Expr
+    updates::Expr
+end
+fragment_reads(b::MultiplyBody) = quote
+    $(b.shared)
+    Base.Cartesian.@nexprs $(b.count) $(b.index) -> $(b.reads)
+end
+matrix_products(b::MultiplyBody) = :(Base.Cartesian.@nexprs $(b.count) $(b.index) -> $(b.updates))
+interleaved(b::MultiplyBody) = quote
+    $(b.shared)
+    Base.Cartesian.@nexprs $(b.count) $(b.index) -> begin
+        $(b.reads)
+        $(b.updates)
+    end
+end
+
+"The config's own atoms: the step's A fragments, then per B fragment its column of products."
+function MultiplyBody(cfg::Type{<:Config})
+    p = params(cfg); AT = p.AT
+    MultiplyBody(:(Base.Cartesian.@nexprs $(p.STM) i -> $(load_a_expr(AT, cfg))), :j, p.STN,
+        load_b_expr(AT, cfg), :(Base.Cartesian.@nexprs $(p.STM) i -> c_i_j = mma($AT, a_i, b_j, c_i_j)))
+end
+
+function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=staging, multiply_body=MultiplyBody(cfg), store_body=nothing, shared_lengths=nothing, scratch_size=scratch_bytes(cfg), kloop_body=nothing, epilogue_body=nothing, allocation_body=nothing)
     p = params(cfg); AT = p.AT; I = p.I
     STM, STN, KA = p.STM, p.STN, p.KA
     BM, BN, BK = bm(cfg), bn(cfg), bk(cfg)
@@ -20,22 +58,9 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=stagi
     setupB, fetchB, storeB = staging_emitter(cfg, :B, LB, modeB, TB)
     edgesetupA, edgefetchA, edgestoreA = p.EXACT ? (nothing, nothing, nothing) : staging_emitter(cfg, :A, LA, :guarded, TA)
     edgesetupB, edgefetchB, edgestoreB = p.EXACT ? (nothing, nothing, nothing) : staging_emitter(cfg, :B, LB, :guarded, TB)
-    multiplybody = if multiply_body===nothing
-        quote
-        Base.Cartesian.@nexprs $KA kt -> begin
-            $(nexp(STM, :i, load_a_expr(AT, cfg)))
-            Base.Cartesian.@nexprs $STN j -> begin
-                $(load_b_expr(AT, cfg))
-                Base.Cartesian.@nexprs $STM i -> c_i_j = mma($AT, a_i, b_j, c_i_j)
-            end
-        end
-    end
-    else
-        multiply_body
-    end
     multiply(buf) = quote
         oA = $I($(buf * LA_)); oB = $I($(BBASE + buf * LB_))
-        $multiplybody
+        Base.Cartesian.@nexprs $KA kt -> $(interleaved(multiply_body))
     end
     # The prefetch loop multiplies in two phases: a K step's fragments are all read from
     # shared memory, then the next block's global loads issue with its matrix operations.
@@ -45,13 +70,12 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=stagi
     prefetch_multiply(buf, fetch) = quote
         oA = $I($(buf * LA_)); oB = $I($(BBASE + buf * LB_))
         Base.Cartesian.@nexprs $KA kt -> begin
-            $(nexp(STM, :i, load_a_expr(AT, cfg)))
-            $(nexp(STN, :j, load_b_expr(AT, cfg)))
+            $(fragment_reads(multiply_body))
             Shaders.compiler_phase_boundary()
             if kt == 1
                 $fetch
             end
-            Base.Cartesian.@nexprs $STN j -> Base.Cartesian.@nexprs $STM i -> c_i_j = mma($AT, a_i, b_j, c_i_j)
+            $(matrix_products(multiply_body))
         end
     end
     stage(buf) = quote

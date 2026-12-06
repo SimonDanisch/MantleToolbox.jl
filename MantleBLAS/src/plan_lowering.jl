@@ -185,6 +185,18 @@ end
 
 include("reference_pipeline.jl")
 
+"The kernel body a plan generates, for the operand layouts and element types of one launch."
+function planned_gemm_body(P,NA,NB,AI,LA,LB,VA,VB,SO,TA,TB,SPLIT)
+    cfg=plan_config(P)
+    gemm_body(cfg,LA,LB,VA,VB,SO,TA,TB,SPLIT;
+        staging_emitter=(c,op,cont,mode,T)->planned_staging(P,op,cont,mode,T,op===:A ? NA : NB,AI),
+        multiply_body=mapped_matrix(P) ? mapped_multiply_body(P) : MultiplyBody(cfg),
+        epilogue_body=mapped_matrix(P) ? mapped_epilogue_body(P,AI) : nothing,
+        shared_lengths=(plan_smem_len(P,:A),plan_smem_len(P,:B)),scratch_size=plan_scratch_bytes(P),
+        allocation_body=shared_allocation(plan_placement(P),cfg),
+        kloop_body=bounded_reference_pipeline(P) ? reference_pipeline_body(P,LA,LB,VA,VB,TA,TB,NA,NB,AI,:(Shaders.compiler_phase_boundary())) : nothing)
+end
+
 struct PlannedGemmKernel{Plan,NarrowA,NarrowB,AddressIndex} <: Function end
 @generated function (::PlannedGemmKernel{P,NA,NB,AI})(C,A,B,bias,epi,::Val{LA},::Val{LB},::Val{VA},::Val{VB},::Val{SO},::Val{SPLIT},
         M,N,K,co,cr,cc,ao,ar,ac,bo,br,bc,ksplit,ps,α,β) where {P,NA,NB,AI,LA,LB,VA,VB,SO,SPLIT}
@@ -192,13 +204,7 @@ struct PlannedGemmKernel{Plan,NarrowA,NarrowB,AddressIndex} <: Function end
     names=(:M,:N,:K,:co,:cr,:cc,:ao,:ar,:ac,:bo,:br,:bc,:ksplit,:ps)
     types=(M,N,K,co,cr,cc,ao,ar,ac,bo,br,bc,ksplit,ps)
     statics=[:($n=$(I(t.parameters[1]))) for (n,t) in zip(names,types) if t<:Val]
-    body=gemm_body(cfg,LA,LB,VA,VB,SO,eltype(A),eltype(B),SPLIT;
-        staging_emitter=(c,op,cont,mode,T)->planned_staging(P,op,cont,mode,T,op===:A ? NA : NB,AI),
-        multiply_body=mapped_matrix(P) ? mapped_multiply_body(P) : nothing,
-        epilogue_body=mapped_matrix(P) ? mapped_epilogue_body(P,AI) : nothing,
-        shared_lengths=(plan_smem_len(P,:A),plan_smem_len(P,:B)),scratch_size=plan_scratch_bytes(P),
-        allocation_body=shared_allocation(plan_placement(P),cfg),
-        kloop_body=bounded_reference_pipeline(P) ? reference_pipeline_body(P,LA,LB,VA,VB,eltype(A),eltype(B),NA,NB,AI,:(Shaders.compiler_phase_boundary())) : nothing)
+    body=planned_gemm_body(P,NA,NB,AI,LA,LB,VA,VB,SO,eltype(A),eltype(B),SPLIT)
     quote
         $(statics...)
         $body

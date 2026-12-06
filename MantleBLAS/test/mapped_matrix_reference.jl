@@ -10,7 +10,60 @@ import MantleBLAS as MB
 expected_m(wm,i,physical_column)=64wm+4physical_column+i
 expected_n(wn,j,physical_row)=32wn+2physical_row+(j%2)+64*(j÷2)
 
+# Generated-code events in source order: assigned symbols and called names.
+function events(ex,out=Symbol[])
+    if ex isa Expr
+        ex.head===:(=) && ex.args[1] isa Symbol && push!(out,ex.args[1])
+        if ex.head===:call
+            f=ex.args[1]
+            f isa Symbol && push!(out,f)
+            f isa Expr && f.head===:. && f.args[2] isa QuoteNode && push!(out,f.args[2].value)
+        end
+        foreach(a->events(a,out),ex.args)
+    end
+    out
+end
+loops(ex,out=Expr[])=(ex isa Expr && (ex.head===:while && push!(out,ex); foreach(a->loops(a,out),ex.args)); out)
+
+"""The prefetch main loop of a generated body: every fragment read of the first K step
+precedes the compiler boundary, the products follow it."""
+function prefetch_loop(body,reads,update)
+    loop=only(loops(body))
+    seq=events(loop)
+    boundary=findfirst(==(:compiler_phase_boundary),seq)
+    loop,seq,boundary!==nothing && all(r->something(findfirst(==(r),seq),typemax(Int))<boundary,reads) &&
+        something(findfirst(==(update),seq),0)>boundary
+end
+
 function cpu(B=MB)
+    # 80099d69 multiplied a mapped plan's prefetch loop with Config's own a_i/b_j fragments.
+    @testset "Prefetch loop multiplies with the plan's fragments" begin
+        original=B.reference_plan(depth=32,stagger=0)
+        p=B.GemmPlan(B.plan_config(original),original.copy_a,original.copy_b;
+            matrix=original.matrix,traversal=original.traversal,
+            pipeline=B.PipelinePlan(buffers=1,phases=2,operand_slots=2,prefetch=true),
+            storage_elements=B.plan_storage(original))
+        @test B.prefetch_staging(B.plan_config(p)) && !B.bounded_reference_pipeline(p)
+        body=macroexpand(B,B.planned_gemm_body(p,true,true,Int64,:r,:k,true,true,false,Float16,Float16,false))
+        loop,seq,ordered=prefetch_loop(body,(:physical_a_4,:physical_b_4),:c_1_1)
+        @test ordered
+        @test count(==(:coopmat_load_mapped),seq)==2*(4+4)
+        @test count(==(:compiler_phase_boundary),seq)==2
+        @test !any(in(seq),(:a_1,:b_1,:mma))
+        cfg=B.Config{B.Coop,2,4,2,2,1,(0,1),true,4,Int32,B.Pipeline{1,true,true}}
+        @test B.prefetch_staging(cfg)
+        body=macroexpand(B,B.gemm_body(cfg,:r,:k,true,true,false,Float16,Float16,false))
+        loop,seq,ordered=prefetch_loop(body,(:a_2,:b_4),:c_1_1)
+        @test ordered
+        @test count(==(:mma),seq)==2*4 && !(:coopmat_load_mapped in seq)
+        # The plain multiply keeps interleaving each B fragment with its products:
+        # reading every fragment first cost this config 24 VGPRs on gfx1151.
+        plain=B.Config{B.Coop,4,4,2,2,2,(2,2),true,8,Int32,1}
+        @test !B.prefetch_staging(plain)
+        seq=events(only(loops(macroexpand(B,B.gemm_body(plain,:r,:k,true,true,false,Float16,Float16,false)))))
+        @test findfirst(==(:c_1_1),seq)<findfirst(==(:b_2),seq)<findfirst(==(:c_1_2),seq)
+    end
+
     @testset "Mapped reference operand coordinates" begin
         for depth in (16,32)
             la=B.Layout((128,depth),(1,128))
