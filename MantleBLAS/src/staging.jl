@@ -23,7 +23,7 @@
 # GEMM operands remain unchanged during the dispatch. Read-only loads let the
 # native driver keep prefetched input vectors in its read cache.
 @inline readonly16(p::Union{Ptr,Core.LLVMPtr}) =
-    Mantle.invariant_pointerref(Mantle.retype_pointer(U4, p), 0, Val(16))
+    Shaders.invariant_pointerref(Mantle.retype_pointer(U4, p), 0, Val(16))
 @inline readonly16(p) = load16(p)
 
 "The four-element vectors sixteen bytes of `T` hold."

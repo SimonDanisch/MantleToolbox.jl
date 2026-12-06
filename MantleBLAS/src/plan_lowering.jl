@@ -174,7 +174,7 @@ function planned_staging(args...)
     program.setup,Expr(:block,program.fetches...),Expr(:block,program.stores...)
 end
 @inline plan_load8(p::Union{Ptr,Core.LLVMPtr}) =
-    Mantle.invariant_pointerref(Mantle.retype_pointer(V4h,p),0,Val(8))
+    Shaders.invariant_pointerref(Mantle.retype_pointer(V4h,p),0,Val(8))
 @inline plan_load8(p) = unsafe_load(Mantle.retype_pointer(V4h,p))
 
 @inline function plan_store_part!(ptr,scalaroff,value,::Type{T}) where T
