@@ -101,18 +101,17 @@ plan_scratch_bytes(plan)=mapped_matrix(plan) ? 0 : scratch_bytes(plan_config(pla
 function mapped_multiply_body(plan)
     cfg=plan_config(plan); p=params(cfg); I=p.I
     ma=QuoteNode(reference_operand_layout(plan.copy_a.destination,:A)); mb=QuoteNode(reference_operand_layout(plan.copy_b.destination,:B))
-    shared=:(Base.Cartesian.@nexprs $(p.STN) j -> begin
+    b=quote
         map_b=MatrixMemoryMap($mb,(s÷$I(2),$I(j-1),$I(kt-1)),oB*$I($(sharedwidth(cfg))))
         physical_a_j=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixA},
             Mantle.retype_pointer(Float16,pointer(sB)),map_b)
-    end)
-    reads=quote
+    end
+    a=quote
         map_a=MatrixMemoryMap($ma,(s%$I(2),$I(i-1),$I(kt-1)),oA*$I($(sharedwidth(cfg))))
         physical_b_i=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixB},
             Mantle.retype_pointer(Float16,pointer(sA)),map_a)
     end
-    updates=:(Base.Cartesian.@nexprs $(p.STN) j -> c_i_j=muladd(physical_a_j,physical_b_i,c_i_j))
-    MultiplyBody(shared,:i,p.STM,reads,updates)
+    MultiplyBody(a,b,:(c_i_j=muladd(physical_a_j,physical_b_i,c_i_j)),:A)
 end
 
 function mapped_epilogue_value_body(plan,AI)

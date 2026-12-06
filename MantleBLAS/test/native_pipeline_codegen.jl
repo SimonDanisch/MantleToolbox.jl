@@ -102,12 +102,53 @@ function llvm_phase_loads(ir)
     (;boundary,positions,phase_roots)
 end
 
+"""The first loop with matrix instructions in `asm`: its WMMA count and, for every global
+load, shared store and workgroup barrier in it, the WMMAs issued before it."""
+function main_loop(asm)
+    lines=split(asm,'\n');labels=Dict{String,Int}()
+    for (i,l) in enumerate(lines)
+        m=match(r"^(\.LBB\d+_\d+):",l);m===nothing || (labels[m.captures[1]]=i)
+    end
+    for (i,l) in enumerate(lines)
+        m=match(r"^\s+s_cbranch_\w+\s+(\.LBB\d+_\d+)",l)
+        (m===nothing || get(labels,m.captures[1],i)>=i) && continue
+        body=strip.(lines[labels[m.captures[1]]:i])
+        any(startswith("v_wmma"),body) || continue
+        wmma=0;loads=Int[];stores=Int[];barriers=Int[]
+        for b in body
+            startswith(b,"v_wmma") && (wmma+=1)
+            startswith(b,"global_load") && push!(loads,wmma)
+            startswith(b,"ds_store") && push!(stores,wmma)
+            startswith(b,"s_barrier") && push!(barriers,wmma)
+        end
+        return (;wmma,loads,stores,barriers)
+    end
+    nothing
+end
+
 function cpu(;artifact_dir=nothing)
     gc=Mantle.GPUCompiler;amd=Base.get_extension(Mantle,:MantleROCmExt).AMDGPU
     target=gc.GCNCompilerTarget(;dev_isa="gfx1151",features="+wavefrontsize32,-wavefrontsize64",maxthreads=128)
     config=gc.CompilerConfig(target,amd.Compiler.HIPCompilerParams(false,true,true);kernel=true,always_inline=true)
     half=amd.ROCDeviceArray{Float16,1,amd.AS.Global}
     single=amd.ROCDeviceArray{Float32,1,amd.AS.Global}
+    # The Config prefetch kernel's global copies keep the schedule's place among the
+    # WMMAs whatever the copy addressing: 56362f22's 32-bit lane offsets moved all four
+    # from after the eighth WMMA to before the first, and cost 4% at 1024^3.
+    @testset "Native Config prefetch cadence" begin
+        cfg=MB.Config{MB.Coop,4,4,2,2,1,(0,1),true,2,Int32,MB.Pipeline{1,true,true}}
+        matrix=amd.ROCDeviceArray{Float16,2,amd.AS.Global}
+        tt=Tuple{matrix,matrix,matrix,Nothing,typeof(identity),Val{:r},Val{:k},Val{true},Val{true},Val{false},Val{false},
+                 ntuple(_->Int32,14)...,Float32,Float32}
+        for uniform in (true,false)
+            world=Base.get_world_counter()
+            job=gc.CompilerJob(gc.methodinstance(MB.GemmKernel{cfg,uniform,uniform,Int64},tt,world),config,world)
+            asm=sprint(io->gc.code_native(io,job))
+            artifact_dir===nothing || write(joinpath(mkpath(artifact_dir),"config-prefetch-$(uniform ? "uniform" : "blockbase").s"),asm)
+            @test main_loop(asm)==(;wmma=16,loads=[0,1,2,3],stores=[15,15,15,15],barriers=[14,16])
+            @test occursin(r"\.private_segment_fixed_size:\s*0",asm)
+        end
+    end
     tt=Tuple{single,half,half}
     @testset "Native compiler operand phase boundary" begin
         for hint in (false,true)

@@ -172,10 +172,6 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
     (;setup,fetches=Tuple(fetches),stores=Tuple(stores))
 end
 
-function planned_staging(args...)
-    program=planned_copy_program(args...)
-    program.setup,Expr(:block,program.fetches...),Expr(:block,program.stores...)
-end
 @inline plan_load8(p::Union{Ptr,Core.LLVMPtr}) =
     Shaders.invariant_pointerref(Mantle.retype_pointer(V4h,p),0,Val(8))
 @inline plan_load8(p) = unsafe_load(Mantle.retype_pointer(V4h,p))
@@ -192,7 +188,7 @@ include("reference_pipeline.jl")
 function planned_gemm_body(P,UA,UB,AI,LA,LB,VA,VB,SO,TA,TB,SPLIT)
     cfg=plan_config(P); AA=copy_address(UA,AI); AB=copy_address(UB,AI)
     gemm_body(cfg,LA,LB,VA,VB,SO,TA,TB,SPLIT;
-        staging_emitter=(c,op,cont,mode,T)->planned_staging(P,op,cont,mode,T,op===:A ? AA : AB,AI),
+        staging_emitter=(c,op,cont,mode,T)->planned_copy_program(P,op,cont,mode,T,op===:A ? AA : AB,AI),
         multiply_body=mapped_matrix(P) ? mapped_multiply_body(P) : MultiplyBody(cfg),
         epilogue_body=mapped_matrix(P) ? mapped_epilogue_body(P,AI) : nothing,
         shared_lengths=(plan_smem_len(P,:A),plan_smem_len(P,:B)),scratch_size=plan_scratch_bytes(P),

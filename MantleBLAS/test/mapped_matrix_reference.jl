@@ -48,7 +48,8 @@ function cpu(B=MB)
         loop,seq,ordered=prefetch_loop(body,(:physical_a_4,:physical_b_4),:c_1_1)
         @test ordered
         @test count(==(:coopmat_load_mapped),seq)==2*(4+4)
-        @test count(==(:compiler_phase_boundary),seq)==2
+        # The next block's copies follow the first phase's fragment reads.
+        @test findfirst(==(:readonly16),seq)>findfirst(==(:physical_a_4),seq)
         @test !any(in(seq),(:a_1,:b_1,:mma))
         cfg=B.Config{B.Coop,2,4,2,2,1,(0,1),true,4,Int32,B.Pipeline{1,true,true}}
         @test B.prefetch_staging(cfg)
@@ -62,6 +63,32 @@ function cpu(B=MB)
         @test !B.prefetch_staging(plain)
         seq=events(only(loops(macroexpand(B,B.config_gemm_body(plain,true,true,Int64,:r,:k,true,true,false,Float16,Float16,false)))))
         @test findfirst(==(:c_1_1),seq)<findfirst(==(:b_2),seq)<findfirst(==(:c_1_2),seq)
+    end
+
+    # 56362f22 issued the four copies of the next K16 block after one compiler boundary and
+    # left their place among the 16 updates to the backend: on gfx1151 it put them ahead of
+    # the first update or after 8, 10 or 14, and the speed moved with it. The loop now pins
+    # the one-buffer reference cadence of rocBLAS solution 55.
+    @testset "Config prefetch loop issues the reference cadence" begin
+        cfg=B.Config{B.Coop,4,4,2,2,1,(0,1),true,2,Int32,B.Pipeline{1,true,true}}
+        for (ua,ub,ai) in ((true,true,Int64),(false,false,Int64))
+            body=macroexpand(B,B.config_gemm_body(cfg,ua,ub,ai,:r,:k,true,true,false,Float16,Float16,false))
+            seq=filter(in((:readonly16,:mma,:barrier,:compiler_phase_boundary)),events(only(loops(body))))
+            bounded=[:compiler_phase_boundary,:readonly16,:compiler_phase_boundary]
+            @test seq==[bounded...,:mma,bounded...,:mma,bounded...,:mma,bounded...,fill(:mma,11)...,
+                :compiler_phase_boundary,:barrier,:compiler_phase_boundary,:mma,
+                :compiler_phase_boundary,:compiler_phase_boundary,:mma,:compiler_phase_boundary,:barrier]
+        end
+        # Copies outnumbering a phase's updates share them evenly; a two-phase tile keeps
+        # one operand slot and releases shared storage only after the last phase's reads.
+        for (rows,columns,phases,copies) in ((1,1,2,8),(2,4,4,12),(3,4,4,10),(4,4,1,4))
+            s=B.reference_pipeline_schedule(;phases,buffers=1,rows,columns,copies_a=copies÷2,copies_b=copies-copies÷2)
+            @test B.validate_pipeline_schedule(s)
+            updates=findall(x->x isa B.MatrixUpdate{0},s.steady)
+            reads=findall(x->x isa B.ReadGlobal,s.steady)
+            @test length(reads)==copies && last(reads)<updates[min(cld(copies,cld(copies,rows*columns)),end)]
+            @test findfirst(x->x isa B.ReleaseShared,s.steady)>findlast(x->x isa B.LoadOperand,s.steady)
+        end
     end
 
     @testset "Mapped reference operand coordinates" begin

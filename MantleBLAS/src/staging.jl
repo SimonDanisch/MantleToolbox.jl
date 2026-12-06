@@ -128,11 +128,12 @@ end
 end
 
 """
-    staging(cfg, op, cont, mode, Tg, address) -> (setup, fetch, store)
+    staging(cfg, op, cont, mode, Tg, address) -> (; setup, fetches, stores)
 
-The staging of operand `op`'s R x BK block, as three expressions: `setup` (once, before
-the K loop: each pass's shared index and global base), `fetch` (global into registers,
-for the block at `kf`) and `store` (registers into shared, at buffer offset `off`).
+The staging of operand `op`'s R x BK block as a copy program: `setup` (once, before the
+K loop: each pass's shared index and global base), and per copy (one pass of the
+workgroup over the block) its `fetches` (global into registers, for the block at `kf`)
+and `stores` (registers into shared, at buffer offset `off`) expressions.
 
 Element (r, k) of `X` is at `xo + r*xr + k*xk`. Consecutive lanes walk the operand's
 contiguous dimension `cont`; a shared vector holds four or eight elements along the atom's
@@ -153,7 +154,7 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyA
     nr, nk = vd === :k ? (R, BK ÷ V) : (R ÷ V, BK)
     nv = nr * nk
     @assert nv % WG == 0 "staging $nv loads over $WG lanes"
-    setup = quote end; fetch = quote end; store = quote end
+    setup = quote end; fetches = Expr[]; stores = Expr[]
     base = Symbol(op, mode, :base); origin = copy_origin(address, xo, r0, xr)
     vec && push!(setup.args, copy_base(address, base, X, origin))
     for rep in 0:nv ÷ WG - 1
@@ -184,16 +185,11 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyA
         else
             :(gatherstage($cfg, $X, $g, $vstep, kf + $kk < K, $RT - ($r0 + $rr)))
         end
-        push!(fetch.args, :($v = $load))
-        if vec
-            for w in 1:W
-                push!(store.args, :(@inbounds $s[$si + off + $I($(w - 1))] = $v[$w]))
-            end
-        else
-            push!(store.args, :(@inbounds $s[$si + off] = $v))
-        end
+        push!(fetches, :($v = $load))
+        push!(stores, vec ? Expr(:block, (:(@inbounds $s[$si + off + $I($(w - 1))] = $v[$w]) for w in 1:W)...) :
+                            :(@inbounds $s[$si + off] = $v))
     end
-    return setup, fetch, store
+    return (; setup, fetches = Tuple(fetches), stores = Tuple(stores))
 end
 
 """

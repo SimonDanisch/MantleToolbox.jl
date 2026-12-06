@@ -86,16 +86,18 @@ operand_loads(o::ReferenceOperations,phase)=
 matrix_updates(o::ReferenceOperations,phase)=
     tuple((MatrixUpdate{phase,i,j,0}() for j in 0:o.columns-1 for i in 0:o.rows-1)...)
 
-"""Known reference schedules with one operand slot, expressed using logical operations.
+"""Known reference schedules with one operand slot, expressed using logical operations,
+for `rows` A and `columns` B fragments per subgroup and `phases` K steps per tile.
 
 Every phase loads complete operand fragments into the same slot (Tensile clamps
 PrefetchLocalRead to LoopIters-1), and the drain issues no next-tile copy.
 
 One shared buffer follows Tensile ScheduleIterAlg 3 (solutions 55 and 99): the
-first phase interleaves next tile copies with its matrix updates. The final
-phase releases shared storage after its reads have completed across the entire
-workgroup, then overlaps its last register-only updates with the next tile's
-shared writes and publication.
+first phase interleaves next tile copies with its matrix updates, one before each
+update from the first (GlobalReadPerMfma=1), evenly more where the copies outnumber
+the phase's updates. The final phase releases shared storage after its reads have
+completed across the entire workgroup, then overlaps its last register-only updates
+with the next tile's shared writes and publication.
 
 Two rotating shared buffers follow ScheduleIterAlg 1 (solution 71): the first
 phase issues `loads_before_copies` operand loads, every next tile global copy and
@@ -104,8 +106,7 @@ writes and its matrix updates. One rendezvous per tile publishes the next buffer
 and releases the current one.
 """
 function reference_pipeline_schedule(;phases=2,buffers=1,rows=4,columns=4,copies_a=4,copies_b=4,compiler_order=true,kwargs...)
-    phases in (1,2) && rows==4 && columns==4 || throw(UnsupportedPlan(
-        "reference schedule requires one or two phases and four-by-four fragment replication"))
+    phases>0 && rows>0 && columns>0 || throw(ArgumentError("phases and fragment counts must be positive"))
     buffers in (1,2) || throw(UnsupportedPlan("reference schedule requires one or two shared buffers"))
     copies_a>0 && copies_b>0 || throw(ArgumentError("global copies must be positive"))
     o=ReferenceOperations(phases,rows,columns,copies_a,copies_b)
@@ -123,19 +124,18 @@ function reference_pipeline_schedule(;phases=2,buffers=1,rows=4,columns=4,copies
 end
 
 function reference_steady(::Val{1},o::ReferenceOperations)
-    o.copies_a+o.copies_b<=o.rows*o.columns ||
-        throw(ArgumentError("global copies must fit the first phase's update slots"))
     nextreads=global_reads(o,1)
     nextwrites=shared_writes(o,0,1)
+    updates=o.rows*o.columns
+    per=cld(length(nextreads),updates)
     ops=PipelineOperation[]
     for phase in 0:o.phases-1
         append!(ops,operand_loads(o,phase))
-        phase_updates=matrix_updates(o,phase)
-        for (q,update) in enumerate(phase_updates)
-            phase==0 && q<=length(nextreads) && push!(ops,nextreads[q])
+        for (q,update) in enumerate(matrix_updates(o,phase))
+            phase==0 && append!(ops,nextreads[min((q-1)*per+1,end+1):min(q*per,end)])
             if phase==o.phases-1
-                q==length(phase_updates)-1 && push!(ops,ReleaseShared{0}())
-                q==length(phase_updates) && append!(ops,nextwrites)
+                q==max(updates-1,1) && push!(ops,ReleaseShared{0}())
+                q==updates && append!(ops,nextwrites)
             end
             push!(ops,update)
         end

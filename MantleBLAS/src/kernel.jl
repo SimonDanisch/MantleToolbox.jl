@@ -5,41 +5,72 @@
 struct GemmKernel{CFG,UniformA,UniformB,AddressIndex} <: Function end
 
 """
-    MultiplyBody(shared, index, count, reads, updates)
+    MultiplyBody(a, b, update, streamed)
 
-One K atom step `kt` of a tile multiply: `shared` loads the fragments every product of
-the step uses, then for `index` in `1:count` a group's `reads` load its own fragment and
-its `updates` apply that group's matrix operations to the accumulators `c_i_j`. All are
-generation-time expressions in `kt`, reading shared memory at buffer offsets `oA`/`oB`.
-The plain multiply interleaves each group's reads with its products; the prefetch loop
-issues every read, its compiler boundary and the next block's global loads, then every
-product, whichever body supplies them.
+One K atom step `kt` of a tile multiply, as generation-time expressions reading shared
+memory at buffer offsets `oA`/`oB`: `a` loads logical A fragment `i`, `b` logical B
+fragment `j`, and `update` applies the matrix operation of A fragment `i` and B fragment
+`j` to the accumulator `c_i_j`. The plain multiply loads every fragment of the other
+operand first, then each fragment of the `streamed` operand (`:A` or `:B`) with its
+products; the prefetch loop places each load and update where its pipeline schedule says.
 """
 struct MultiplyBody
-    shared::Expr
-    index::Symbol
-    count::Int
-    reads::Expr
-    updates::Expr
+    a::Expr
+    b::Expr
+    update::Expr
+    streamed::Symbol
 end
-fragment_reads(b::MultiplyBody) = quote
-    $(b.shared)
-    Base.Cartesian.@nexprs $(b.count) $(b.index) -> $(b.reads)
-end
-matrix_products(b::MultiplyBody) = :(Base.Cartesian.@nexprs $(b.count) $(b.index) -> $(b.updates))
-interleaved(b::MultiplyBody) = quote
-    $(b.shared)
-    Base.Cartesian.@nexprs $(b.count) $(b.index) -> begin
-        $(b.reads)
-        $(b.updates)
+
+# The expression `Base.Cartesian.@nexprs` generates for these index values.
+instantiate(ex, bindings::Pair{Symbol}...) =
+    foldl((e, (s, v)) -> Base.Cartesian.inlineanonymous(Expr(:->, s, e), v), bindings; init = ex)
+operand_read(b::MultiplyBody, op, fragment, kt) =
+    op === :A ? instantiate(b.a, :i => fragment, :kt => kt) : instantiate(b.b, :j => fragment, :kt => kt)
+matrix_update(b::MultiplyBody, i, j, kt) = instantiate(b.update, :i => i, :j => j, :kt => kt)
+function interleaved(b::MultiplyBody, rows, columns, kt)
+    (held, nheld), (streamed, nstreamed) = b.streamed === :B ? ((:A, rows), (:B, columns)) : ((:B, columns), (:A, rows))
+    ops = Any[operand_read(b, held, f, kt) for f in 1:nheld]
+    for f in 1:nstreamed
+        push!(ops, operand_read(b, streamed, f, kt))
+        append!(ops, (matrix_update(b, (streamed === :B ? (g, f) : (f, g))..., kt) for g in 1:nheld))
     end
+    Expr(:block, ops...)
 end
 
 "The config's own atoms: the step's A fragments, then per B fragment its column of products."
 function MultiplyBody(cfg::Type{<:Config})
-    p = params(cfg); AT = p.AT
-    MultiplyBody(:(Base.Cartesian.@nexprs $(p.STM) i -> $(load_a_expr(AT, cfg))), :j, p.STN,
-        load_b_expr(AT, cfg), :(Base.Cartesian.@nexprs $(p.STM) i -> c_i_j = mma($AT, a_i, b_j, c_i_j)))
+    AT = params(cfg).AT
+    MultiplyBody(load_a_expr(AT, cfg), load_b_expr(AT, cfg), :(c_i_j = mma($AT, a_i, b_j, c_i_j)), :B)
+end
+
+"""
+    prefetch_loop(cfg, schedule, copies, body, shared_offset)
+
+The single-buffered prefetch main loop: the pipeline `schedule` lowered with the A and B
+copy programs `copies` and the [`MultiplyBody`](@ref) `body`. `shared_offset(op, buffer)`
+is the operand's shared buffer offset in storage vectors.
+"""
+function prefetch_loop(cfg, schedule, (copiesA, copiesB), body::MultiplyBody, shared_offset)
+    I = params(cfg).I
+    schedule.shared_buffers == 1 || throw(ArgumentError("the prefetch loop stages through one shared buffer"))
+    program(op) = op === :A ? copiesA : copiesB
+    emitters = (
+        read_global = (op, copy, tile) -> quote
+            kf = k0 + $I($(tile * bk(cfg)))
+            $(program(op).fetches[copy + 1])
+        end,
+        write_shared = (op, copy, buffer, tile) -> quote
+            off = $I($(shared_offset(op, buffer)))
+            $(program(op).stores[copy + 1])
+        end,
+        load_operand = (op, phase, fragment, slot, buffer) -> quote
+            $(op === :A ? :oA : :oB) = $I($(shared_offset(op, buffer)))
+            $(operand_read(body, op, fragment + 1, phase + 1))
+        end,
+        matrix_update = (phase, row, column, slot) -> matrix_update(body, row + 1, column + 1, phase + 1),
+        # As in the reference lowering: the next phase's loads reuse the operand slot.
+        phase_boundary = (phase, slot) -> phase + 1 < schedule.phases ? :(Shaders.compiler_phase_boundary()) : nothing)
+    pipeline_body(schedule, bk(cfg), I, emitters)
 end
 
 function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, multiply_body=MultiplyBody(cfg), store_body=nothing, shared_lengths=nothing, scratch_size=scratch_bytes(cfg), kloop_body=nothing, epilogue_body=nothing, allocation_body=nothing)
@@ -56,29 +87,16 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, mult
     # loads where the host found them aligned, else with unguarded element loads; an
     # inexact config adds a guarded staging for the blocks at the edges.
     modeA = VA ? :vec : :plain; modeB = VB ? :vec : :plain
-    setupA, fetchA, storeA = staging_emitter(cfg, :A, LA, modeA, TA)
-    setupB, fetchB, storeB = staging_emitter(cfg, :B, LB, modeB, TB)
-    edgesetupA, edgefetchA, edgestoreA = p.EXACT ? (nothing, nothing, nothing) : staging_emitter(cfg, :A, LA, :guarded, TA)
-    edgesetupB, edgefetchB, edgestoreB = p.EXACT ? (nothing, nothing, nothing) : staging_emitter(cfg, :B, LB, :guarded, TB)
+    copiesA = staging_emitter(cfg, :A, LA, modeA, TA)
+    copiesB = staging_emitter(cfg, :B, LB, modeB, TB)
+    blocks(c) = c === nothing ? (nothing, nothing, nothing) : (c.setup, Expr(:block, c.fetches...), Expr(:block, c.stores...))
+    setupA, fetchA, storeA = blocks(copiesA)
+    setupB, fetchB, storeB = blocks(copiesB)
+    edgesetupA, edgefetchA, edgestoreA = blocks(p.EXACT ? nothing : staging_emitter(cfg, :A, LA, :guarded, TA))
+    edgesetupB, edgefetchB, edgestoreB = blocks(p.EXACT ? nothing : staging_emitter(cfg, :B, LB, :guarded, TB))
     multiply(buf) = quote
         oA = $I($(buf * LA_)); oB = $I($(BBASE + buf * LB_))
-        Base.Cartesian.@nexprs $KA kt -> $(interleaved(multiply_body))
-    end
-    # The prefetch loop multiplies in two phases: a K step's fragments are all read from
-    # shared memory, then the next block's global loads issue with its matrix operations.
-    # Without the boundary the backend scheduler places those loads by the occupancy it
-    # infers from the rest of the kernel, so an unrelated epilogue change can sink them
-    # below most of the WMMAs.
-    prefetch_multiply(buf, fetch) = quote
-        oA = $I($(buf * LA_)); oB = $I($(BBASE + buf * LB_))
-        Base.Cartesian.@nexprs $KA kt -> begin
-            $(fragment_reads(multiply_body))
-            Shaders.compiler_phase_boundary()
-            if kt == 1
-                $fetch
-            end
-            $(matrix_products(multiply_body))
-        end
+        $((interleaved(multiply_body, STM, STN, kt) for kt in 1:KA)...)
     end
     stage(buf) = quote
         off = $I($(buf * LA_)); $storeA
@@ -88,22 +106,16 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, mult
     kloop = if kloop_body!==nothing
         kloop_body
     elseif prefetch_staging(cfg)
-        # Fetch the next block while the current shared tile is multiplied.
-        # The final multiply does not need another shared-memory overwrite.
-        quote
-            k0 = kstart
-            kf = k0; $fetchA; $fetchB
-            while k0 + $I($BK) < K
-                $(stage(0))
-                KI.barrier(KI.LOCAL_MEM_FENCE)
-                $(prefetch_multiply(0, :(kf = k0 + $I($BK); $fetchA; $fetchB)))
-                KI.barrier(KI.LOCAL_MEM_FENCE)
-                k0 += $I($BK)
-            end
-            $(stage(0))
-            KI.barrier(KI.LOCAL_MEM_FENCE)
-            $(multiply(0))
-        end
+        # Fetch the next block while the current shared tile is multiplied, in the one-buffer
+        # reference cadence the bounded plans use: one global copy before each of the first
+        # matrix updates, the shared writes overlapping the last one. Left to the backend
+        # scheduler, the copies went wherever the register pressure of the rest of the kernel
+        # put them (before every update, or after 8, 10 or 14 of 16 on gfx1151), and the speed
+        # followed: a burst ahead of the first update stalls it, late copies stall the writes.
+        schedule = reference_pipeline_schedule(; phases=KA, buffers=1, rows=STM, columns=STN,
+            copies_a=length(copiesA.fetches), copies_b=length(copiesB.fetches))
+        prefetch_loop(cfg, schedule, (copiesA, copiesB), multiply_body,
+            (op, buffer) -> op === :A ? buffer * LA_ : BBASE + buffer * LB_)
     elseif p.ST == 1 && p.EXACT
         quote
             k0 = kstart

@@ -33,7 +33,7 @@ end
 "The same for Config staging, from the coordinates its own setup computes."
 function config_fetch(cfg, op, address, X, origin, (xr, xk), r0, kf, tid)
     I = MB.params(cfg).I; T = eltype(X); vd = MB.vecdim(cfg, Val(op))
-    setup, fetch, store = MB.staging(cfg, op, vd, :vec, T, address)
+    (; setup, fetches) = MB.staging(cfg, op, vd, :vec, T, address)
     R = op === :A ? MB.bm(cfg) : MB.bn(cfg); V = 16 ÷ sizeof(T)
     reps = R * MB.bk(cfg) ÷ V ÷ MB.wgsize(cfg)
     vals = [Symbol(op, :vec, :v, rep) for rep in 0:reps-1]
@@ -41,7 +41,7 @@ function config_fetch(cfg, op, address, X, origin, (xr, xk), r0, kf, tid)
     s, xo, sr, sk, so = op === :A ? (:A, :ao, :ar, :ac, :tm) : (:B, :bo, :bc, :br, :tn)
     f = Core.eval(MB, :(($s, $xo, $sr, $sk, $so, kf, tid) -> begin
         $setup
-        $fetch
+        $(fetches...)
         (($(vals...),), ($(coords...),))
     end))
     v, c = Base.invokelatest(f, X, I(origin), I(xr), I(xk), I(r0), I(kf), I(tid))
