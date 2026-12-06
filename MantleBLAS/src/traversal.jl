@@ -38,7 +38,7 @@ function validate_traversal(plan::GemmPlan)
         t.stagger_stride==0 || throw(UnsupportedPlan("zero stagger requires zero stagger stride"))
         return true
     end
-    bounded_reference_pipeline(plan) || throw(UnsupportedPlan("K stagger currently requires an exact bounded K32 pipeline"))
+    p.KA==2 && bounded_reference_pipeline(plan) || throw(UnsupportedPlan("K stagger currently requires an exact bounded K32 pipeline"))
     step=stagger_step(plan.traversal,bk(cfg),sizeof(stagingtype(cfg)))
     Int128(step)*t.stagger<=div(Int128(typemax(p.I)),bk(cfg)) ||
         throw(UnsupportedPlan("stagger range exceeds the kernel index type"))

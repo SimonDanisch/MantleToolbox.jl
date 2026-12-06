@@ -4,12 +4,12 @@
 function reference_pipeline_body(plan, LA, LB, VA, VB, TA, TB, NA, NB, AI,
                                  phase_boundary::Expr)
     cfg=plan_config(plan);p=params(cfg);I=p.I
-    p.EXACT && p.ST==1 && p.KA==2 && (p.STM,p.STN)==(4,4) ||
-        throw(UnsupportedPlan("reference pipeline lowering requires exact one-buffer K32 four-by-four atoms"))
+    p.EXACT && p.ST==1 && p.KA in (1,2) && (p.STM,p.STN)==(4,4) ||
+        throw(UnsupportedPlan("reference pipeline lowering requires exact one-buffer K16/K32 four-by-four atoms"))
     mapped_matrix(plan) || throw(UnsupportedPlan("reference pipeline requires mapped matrix operands"))
     copies_a=planned_copy_program(plan,:A,LA,VA ? :vec : :plain,TA,NA,AI)
     copies_b=planned_copy_program(plan,:B,LB,VB ? :vec : :plain,TB,NB,AI)
-    schedule=reference_pipeline_schedule(copies_a=length(copies_a.fetches),
+    schedule=reference_pipeline_schedule(phases=p.KA,copies_a=length(copies_a.fetches),
                                          copies_b=length(copies_b.fetches))
     choose(op)=op===:A ? copies_a : copies_b
     read_global(op,copy,tile)=quote

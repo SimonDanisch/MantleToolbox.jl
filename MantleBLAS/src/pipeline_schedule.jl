@@ -25,7 +25,7 @@ struct PipelineSchedule{P,S,D}
     copies_b::Int
 end
 
-"""Known one-buffer, one-operand-slot schedule, expressed using logical operations.
+"""Known one-buffer, one-operand-slot schedules, expressed using logical operations.
 
 Each phase loads complete operand fragments. The first phase interleaves next
 tile copies with its matrix updates. The final phase releases shared storage
@@ -33,8 +33,8 @@ after its reads have completed across the entire workgroup, then overlaps its
 last register-only updates with publication of the next tile.
 """
 function reference_pipeline_schedule(;phases=2,rows=4,columns=4,copies_a=4,copies_b=4,compiler_order=true)
-    phases==2 && rows==4 && columns==4 || throw(UnsupportedPlan(
-        "reference schedule currently requires two phases and four-by-four fragment replication"))
+    phases in (1,2) && rows==4 && columns==4 || throw(UnsupportedPlan(
+        "reference schedule requires one or two phases and four-by-four fragment replication"))
     copies_a>0 && copies_b>0 && copies_a+copies_b<=rows*columns ||
         throw(ArgumentError("global copies must fit the first phase's update slots"))
     reads=tuple((ReadGlobal{:A,i,0}() for i in 0:copies_a-1)...,
@@ -49,18 +49,27 @@ function reference_pipeline_schedule(;phases=2,rows=4,columns=4,copies_a=4,copie
                     (ReadGlobal{:B,i,1}() for i in 0:copies_b-1)...)
     nextwrites=tuple((WriteShared{:A,i,0,1}() for i in 0:copies_a-1)...,
                      (WriteShared{:B,i,0,1}() for i in 0:copies_b-1)...)
-    firstphase=PipelineOperation[loads(0)...]
-    for (q,update) in enumerate(updates(0))
-        q<=length(nextreads) && push!(firstphase,nextreads[q])
-        push!(firstphase,update)
+    steady_ops=PipelineOperation[]
+    drain_ops=PipelineOperation[]
+    for phase in 0:phases-1
+        append!(steady_ops,loads(phase))
+        append!(drain_ops,loads(phase))
+        phase_updates=updates(phase)
+        for (q,update) in enumerate(phase_updates)
+            phase==0 && q<=length(nextreads) && push!(steady_ops,nextreads[q])
+            if phase==phases-1
+                q==length(phase_updates)-1 && push!(steady_ops,ReleaseShared{0}())
+                q==length(phase_updates) && append!(steady_ops,nextwrites)
+            end
+            push!(steady_ops,update)
+        end
+        push!(steady_ops,FinishOperandPhase{phase,0}())
+        append!(drain_ops,phase_updates)
+        push!(drain_ops,FinishOperandPhase{phase,0}())
     end
-    lastupdates=updates(1)
-    steady=(firstphase...,FinishOperandPhase{0,0}(),loads(1)...,
-            lastupdates[1:end-2]...,ReleaseShared{0}(),lastupdates[end-1],
-            nextwrites...,lastupdates[end],FinishOperandPhase{1,0}(),PublishShared{0,1}())
-    drain=(loads(0)...,updates(0)...,FinishOperandPhase{0,0}(),
-           loads(1)...,updates(1)...,FinishOperandPhase{1,0}())
-    schedule=PipelineSchedule(prologue,steady,drain,phases,rows,columns,1,1,copies_a,copies_b)
+    push!(steady_ops,PublishShared{0,1}())
+    schedule=PipelineSchedule(prologue,Tuple(steady_ops),Tuple(drain_ops),
+        phases,rows,columns,1,1,copies_a,copies_b)
     validate_pipeline_schedule(schedule)
     compiler_order ? constrain_pipeline_cadence(schedule) : schedule
 end

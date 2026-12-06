@@ -1,9 +1,9 @@
 # A bounded recipe is selected from its pipeline semantics, not backend identity.
 function bounded_reference_pipeline(plan)
     p=params(plan_config(plan)); pp=pipeline_params(plan.pipeline)
-    mapped_matrix(plan) && p.EXACT && p.ST==1 && p.KA==2 &&
+    mapped_matrix(plan) && p.EXACT && p.ST==1 && p.KA in (1,2) &&
         (p.STM,p.STN,p.WM,p.WN)==(4,4,2,2) &&
-        pp==(;buffers=1,phases=2,operand_slots=1,prefetch=true)
+        pp==(;buffers=1,phases=p.KA,operand_slots=1,prefetch=true)
 end
 
 "Check every invariant required by the current opaque matrix-load lowering."

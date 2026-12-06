@@ -15,6 +15,8 @@ PlanTests.host_launch()
 include(joinpath(@__DIR__, "pipeline_schedule.jl"))
 PipelineScheduleTests.cpu()
 include(joinpath(@__DIR__, "reference_pipeline_kernel.jl"))
+include(joinpath(@__DIR__, "reference_k16_schedule.jl"))
+ReferenceK16ScheduleTests.cpu()
 include(joinpath(@__DIR__, "traversal.jl"))
 TraversalTests.cpu()
 include(joinpath(@__DIR__, "mapped_matrix_reference.jl"))
@@ -229,6 +231,11 @@ function blastests(d)
         ReferencePipelineKernelTests.gpu(d)
     else
         @test_skip ReferencePipelineKernelTests.supported(d)
+    end
+    if ReferenceK16ScheduleTests.supported(d)
+        ReferenceK16ScheduleTests.gpu(d,ReferencePipelineKernelTests.check)
+    else
+        @test_skip ReferenceK16ScheduleTests.supported(d)
     end
     PlanSelectionTests.gpu(d)
     PlanTests.gpu(d)
