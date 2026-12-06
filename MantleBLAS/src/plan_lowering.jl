@@ -104,7 +104,8 @@ repetition_offsets(copy,sw)=copy_bases(copy)===:shared ? shared_repetition_offse
 
 # The plan's coordinate map, runtime source layout and static shared layout are
 # consumed here. No staging address comes from Config's old thread equations.
-function planned_copy_program(plan, op, cont, mode, Tg, narrow, AI=Int64)
+# `address` is the operand's host-proved CopyAddress; `AI` the address index type.
+function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI=Int64)
     cfg=plan_config(plan); I=params(cfg).I; sw=sharedwidth(cfg)
     copy=op===:A ? plan.copy_a : plan.copy_b
     cp=QuoteNode(copy); V=copy_width(copy); chunk=min(V,sw); W=V÷chunk
@@ -114,20 +115,22 @@ function planned_copy_program(plan, op, cont, mode, Tg, narrow, AI=Int64)
     setup=quote end; fetches=Expr[]; stores=Expr[]
     offsets=repetition_offsets(copy,sw)
     firstlo=Symbol(op,mode,:planlo,0); firstsi=Symbol(op,mode,:plansi,0,:_,0)
+    base=Symbol(op,mode,:planbase); origin=copy_origin(address,xo,r0,xr)
+    mode===:vec && push!(setup.args,copy_base(address,base,X,origin))
     for rep in 0:domain[3]-1
         fetch=quote end; store=quote end
         lo=Symbol(op,mode,:planlo,rep); vals=Symbol(op,mode,:planvalues,rep)
         if offsets===nothing || rep==0
             # Host proof established the byte range; truncation carries that proof
             # without introducing a redundant device-side conversion exception.
-            push!(setup.args,:($lo = $(narrow ? :((source_offset($cp,tid,$I(0),$I($rep),($AI($xr),$AI($xk)))*$AI($(sizeof(Tg)))) % UInt32) : :(source_offset($cp,tid,$I(0),$I($rep),($AI($xr),$AI($xk)))*$AI($(sizeof(Tg)))))))
-            lane,uniform=lo,()
+            push!(setup.args,:($lo = $(lane_offset(address,:(source_offset($cp,tid,$I(0),$I($rep),($AI($xr),$AI($xk)))),sizeof(Tg)))))
+            lane,deltas=lo,()
         else
             dr,dk=offsets[rep+1].coordinate
-            lane,uniform=firstlo,(:($AI($dr)*$AI($xr)+$AI($dk)*$AI($xk)),)
+            lane,deltas=firstlo,((dr,xr),(dk,xk))
         end
         if mode===:vec
-            ptr=:(pointer($X,+($AI($xo),$AI($r0)*$AI($xr),$AI(kf)*$AI($xk),$(uniform...)))+$lane)
+            ptr=copy_pointer(address,base,X,origin,(:kf,xk),deltas,lane,sizeof(Tg))
             if V*sizeof(Tg)==8 && Tg===Float16
                 push!(fetch.args,:($vals=(tosmem($(stagingtype(cfg)),plan_load8($ptr)),)))
             else
@@ -186,25 +189,26 @@ end
 include("reference_pipeline.jl")
 
 "The kernel body a plan generates, for the operand layouts and element types of one launch."
-function planned_gemm_body(P,NA,NB,AI,LA,LB,VA,VB,SO,TA,TB,SPLIT)
-    cfg=plan_config(P)
+function planned_gemm_body(P,UA,UB,AI,LA,LB,VA,VB,SO,TA,TB,SPLIT)
+    cfg=plan_config(P); AA=copy_address(UA,AI); AB=copy_address(UB,AI)
     gemm_body(cfg,LA,LB,VA,VB,SO,TA,TB,SPLIT;
-        staging_emitter=(c,op,cont,mode,T)->planned_staging(P,op,cont,mode,T,op===:A ? NA : NB,AI),
+        staging_emitter=(c,op,cont,mode,T)->planned_staging(P,op,cont,mode,T,op===:A ? AA : AB,AI),
         multiply_body=mapped_matrix(P) ? mapped_multiply_body(P) : MultiplyBody(cfg),
         epilogue_body=mapped_matrix(P) ? mapped_epilogue_body(P,AI) : nothing,
         shared_lengths=(plan_smem_len(P,:A),plan_smem_len(P,:B)),scratch_size=plan_scratch_bytes(P),
         allocation_body=shared_allocation(plan_placement(P),cfg),
-        kloop_body=bounded_reference_pipeline(P) ? reference_pipeline_body(P,LA,LB,VA,VB,TA,TB,NA,NB,AI,:(Shaders.compiler_phase_boundary())) : nothing)
+        kloop_body=bounded_reference_pipeline(P) ? reference_pipeline_body(P,LA,LB,VA,VB,TA,TB,AA,AB,AI,:(Shaders.compiler_phase_boundary())) : nothing)
 end
 
-struct PlannedGemmKernel{Plan,NarrowA,NarrowB,AddressIndex} <: Function end
-@generated function (::PlannedGemmKernel{P,NA,NB,AI})(C,A,B,bias,epi,::Val{LA},::Val{LB},::Val{VA},::Val{VB},::Val{SO},::Val{SPLIT},
-        M,N,K,co,cr,cc,ao,ar,ac,bo,br,bc,ksplit,ps,α,β) where {P,NA,NB,AI,LA,LB,VA,VB,SO,SPLIT}
+# UniformA/UniformB: the host proved UniformBase copy addressing for that operand.
+struct PlannedGemmKernel{Plan,UniformA,UniformB,AddressIndex} <: Function end
+@generated function (::PlannedGemmKernel{P,UA,UB,AI})(C,A,B,bias,epi,::Val{LA},::Val{LB},::Val{VA},::Val{VB},::Val{SO},::Val{SPLIT},
+        M,N,K,co,cr,cc,ao,ar,ac,bo,br,bc,ksplit,ps,α,β) where {P,UA,UB,AI,LA,LB,VA,VB,SO,SPLIT}
     cfg=plan_config(P); I=params(cfg).I
     names=(:M,:N,:K,:co,:cr,:cc,:ao,:ar,:ac,:bo,:br,:bc,:ksplit,:ps)
     types=(M,N,K,co,cr,cc,ao,ar,ac,bo,br,bc,ksplit,ps)
     statics=[:($n=$(I(t.parameters[1]))) for (n,t) in zip(names,types) if t<:Val]
-    body=planned_gemm_body(P,NA,NB,AI,LA,LB,VA,VB,SO,eltype(A),eltype(B),SPLIT)
+    body=planned_gemm_body(P,UA,UB,AI,LA,LB,VA,VB,SO,eltype(A),eltype(B),SPLIT)
     quote
         $(statics...)
         $body

@@ -52,7 +52,7 @@ function cpu(B=MB)
         @test !any(in(seq),(:a_1,:b_1,:mma))
         cfg=B.Config{B.Coop,2,4,2,2,1,(0,1),true,4,Int32,B.Pipeline{1,true,true}}
         @test B.prefetch_staging(cfg)
-        body=macroexpand(B,B.gemm_body(cfg,:r,:k,true,true,false,Float16,Float16,false))
+        body=macroexpand(B,B.config_gemm_body(cfg,true,true,Int64,:r,:k,true,true,false,Float16,Float16,false))
         loop,seq,ordered=prefetch_loop(body,(:a_2,:b_4),:c_1_1)
         @test ordered
         @test count(==(:mma),seq)==2*4 && !(:coopmat_load_mapped in seq)
@@ -60,7 +60,7 @@ function cpu(B=MB)
         # reading every fragment first cost this config 24 VGPRs on gfx1151.
         plain=B.Config{B.Coop,4,4,2,2,2,(2,2),true,8,Int32,1}
         @test !B.prefetch_staging(plain)
-        seq=events(only(loops(macroexpand(B,B.gemm_body(plain,:r,:k,true,true,false,Float16,Float16,false)))))
+        seq=events(only(loops(macroexpand(B,B.config_gemm_body(plain,true,true,Int64,:r,:k,true,true,false,Float16,Float16,false)))))
         @test findfirst(==(:c_1_1),seq)<findfirst(==(:b_2),seq)<findfirst(==(:c_1_2),seq)
     end
 

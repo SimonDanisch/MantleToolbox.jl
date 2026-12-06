@@ -16,24 +16,25 @@ function copy_access_metadata(copy)
     end
     (;gr,gk,direction=contiguous ? direction : :none)
 end
-@generated function plan_copy_access_static(::Val{P},runtime,base_alignment,offset,::Type{T}) where {P,T}
+# `extent` is the problem's K: a uniform copy base stays at the tile's K origin, so its
+# offsets must cover every K block, not one.
+@generated function plan_copy_access_static(::Val{P},runtime,base_alignment,offset,extent,::Type{T}) where {P,T}
     meta=copy_access_metadata(P); R,K=logical_shape(P.map)
     bytes=copy_width(P)*sizeof(T)
     alignment=max(copy_alignment(P),bytes)
     :(begin
         xr,xk=runtime
-        narrow=(Int128($(R-1))*xr+Int128($(K-1))*xk)*$(sizeof(T))<=typemax(UInt32)
         wide=$(bytes in (8,16) && meta.direction!==:none) && base_alignment>=$alignment &&
             (offset-1)*$(sizeof(T))%$alignment==0 &&
             $(meta.direction===:r ? :(xr==1) : :(xk==1)) &&
             (Int128($(meta.gr))*xr*$(sizeof(T)))%$alignment==0 &&
             (Int128($(meta.gk))*xk*$(sizeof(T)))%$alignment==0
-        wide,narrow
+        wide,wide && uniform_offsets_fit($R,extent,runtime,$(sizeof(T)))
     end)
 end
-function plan_copy_access(copy,x,runtime,T)
+function plan_copy_access(copy,x,runtime,extent,T)
     all(>=(0),runtime) || throw(UnsupportedPlan("negative operand strides have no plan address lowering"))
-    plan_copy_access_static(Val(copy),runtime,Mantle.basealignment(x[1]),x[2],T)
+    plan_copy_access_static(Val(copy),runtime,Mantle.basealignment(x[1]),x[2],extent,T)
 end
 
 "Prove full-array address intermediates in element AND byte units on the host."
@@ -58,10 +59,10 @@ end
 # Val(runtime_bool) / Kernel{runtime_bool} construction otherwise boxes the
 # entire launch tuple and performs dynamic type construction on every call.
 @inline plan_flag(x::Bool)=x ? Val(true) : Val(false)
-function finish_plan_launch(::Val{P},l,::Val{VA},::Val{VB},::Val{NA},::Val{NB},::Type{AI}) where {P,VA,VB,NA,NB,AI}
+function finish_plan_launch(::Val{P},l,::Val{VA},::Val{VB},::Val{UA},::Val{UB},::Type{AI}) where {P,VA,VB,UA,UB,AI}
     args=Base.setindex(Base.setindex(l.args,Val(VA),8),Val(VB),9)
     mapped_matrix(P) && (args=Base.setindex(args,Val(false),10))
-    KernelLaunch(PlannedGemmKernel{P,NA,NB,AI}(),args,l.ndrange,l.group;workgroup_bound=l.workgroup_bound)
+    KernelLaunch(PlannedGemmKernel{P,UA,UB,AI}(),args,l.ndrange,l.group;workgroup_bound=l.workgroup_bound)
 end
 
 function prepare_plan(plan::GemmPlan,C,A,B; splits::Int=1,
@@ -99,19 +100,20 @@ function prepare_plan(plan::GemmPlan,C,A,B; splits::Int=1,
         plan_address_legal(AI,logical_shape(plan.copy_a.map),1,(a[3],a[4]),sizeof(eltype(A))) &&
         plan_address_legal(AI,logical_shape(plan.copy_b.map),1,(b[4],b[3]),sizeof(eltype(B))) ||
         throw(UnsupportedPlan("operand span exceeds backend address arithmetic or uses negative strides"))
-    va,na=plan_copy_access(plan.copy_a,a,(a[3],a[4]),eltype(A))
-    vb,nb=plan_copy_access(plan.copy_b,b,(b[4],b[3]),eltype(B))
-    prepared_plan(Val(plan),plan_flag(va),plan_flag(vb),plan_flag(na),plan_flag(nb),AI)
+    va,ua=plan_copy_access(plan.copy_a,a,(a[3],a[4]),size(A,2),eltype(A))
+    vb,ub=plan_copy_access(plan.copy_b,b,(b[4],b[3]),size(A,2),eltype(B))
+    prepared_plan(Val(plan),plan_flag(va),plan_flag(vb),plan_flag(ua),plan_flag(ub),AI)
 end
 
 # Contains only immutable recipe/index/copy proof, never operand buffers or a
 # device. Public caches may reuse it only after an exact operation signature hit.
-struct PreparedPlan{P,VA,VB,NA,NB,AI} end
-prepared_plan(::Val{P},::Val{VA},::Val{VB},::Val{NA},::Val{NB},::Type{AI}) where {P,VA,VB,NA,NB,AI} =
-    PreparedPlan{P,VA,VB,NA,NB,AI}()
-function launch(::PreparedPlan{P,VA,VB,NA,NB,AI},C,A,B;kwargs...) where {P,VA,VB,NA,NB,AI}
+# VA/VB: 16-byte copies; UA/UB: UniformBase copy addressing proved for the shape.
+struct PreparedPlan{P,VA,VB,UA,UB,AI} end
+prepared_plan(::Val{P},::Val{VA},::Val{VB},::Val{UA},::Val{UB},::Type{AI}) where {P,VA,VB,UA,UB,AI} =
+    PreparedPlan{P,VA,VB,UA,UB,AI}()
+function launch(::PreparedPlan{P,VA,VB,UA,UB,AI},C,A,B;kwargs...) where {P,VA,VB,UA,UB,AI}
     l=launch_configuration(plan_config(P),C,A,B,Val(mapped_matrix(P)),recipe_shared_bytes(P);kwargs...)
-    finish_plan_launch(Val(P),l,Val(VA),Val(VB),Val(NA),Val(NB),AI)
+    finish_plan_launch(Val(P),l,Val(VA),Val(VB),Val(UA),Val(UB),AI)
 end
 function launch(plan::GemmPlan,C,A,B;kwargs...)
     prepared=prepare_plan(plan,C,A,B;splits=get(kwargs,:splits,1))

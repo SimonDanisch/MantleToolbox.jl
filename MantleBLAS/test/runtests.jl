@@ -25,6 +25,8 @@ include(joinpath(@__DIR__, "mapped_matrix_reference.jl"))
 MappedMatrixReferenceTests.cpu()
 include(joinpath(@__DIR__, "launches.jl"))
 LaunchTests.cpu()
+include(joinpath(@__DIR__, "copy_address.jl"))
+CopyAddressTests.cpu()
 
 """`C = α A B + β C + bias` on `d` with `cfg` (or the selector's choice), its error relative
 to a Float64 reference."""
@@ -248,6 +250,7 @@ function blastests(d)
     end
     PlanSelectionTests.gpu(d)
     PlanTests.gpu(d)
+    CopyAddressTests.gpu(d)
     TraversalTests.gpu(d,MappedMatrixReferenceTests.gpu_case)
     MappedMatrixReferenceTests.gpu(d)
     outertests(d)

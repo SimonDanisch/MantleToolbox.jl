@@ -1,3 +1,68 @@
+# ── source addressing of global copies ───────────────────────────────────────
+
+"""
+How a lowered global copy addresses its operand. With `UniformBase{AI}` every copy reads
+`base + offset`: `base` points at the workgroup's operand tile (plus the copy's uniform
+repetition delta), uniform and fixed for the whole K loop, and `offset` is a per-lane
+UInt32 byte offset that also carries the K advance, widened only at the pointer addition.
+That is the vendor kernels' scalar base with 32-bit vector offsets, so a backend can
+address with one uniform register pair. It is legal for a launch only where the host
+proved [`uniform_offsets_fit`](@ref). `BlockBase{AI}` is the fallback: a uniform pointer
+per K block plus lane byte offsets in the address index type `AI`.
+"""
+abstract type CopyAddress end
+struct UniformBase{AI} <: CopyAddress end
+struct BlockBase{AI} <: CopyAddress end
+
+copy_address(uniform::Bool, ::Type{AI}) where {AI} = uniform ? UniformBase{AI}() : BlockBase{AI}()
+
+"""
+    uniform_offsets_fit(rows, k, (xr, xk), element_bytes)
+
+Host proof for [`UniformBase`](@ref) copies of one launched problem: every element of a
+`rows` x `k` operand view (a tile's rows over the problem's whole K extent, element
+`(r, k)` at `r*xr + k*xk`) lies within `typemax(UInt32)` bytes of the view's first one.
+"""
+uniform_offsets_fit(rows, k, (xr, xk), element_bytes) = xr >= 0 && xk >= 0 &&
+    (Int128(max(rows - 1, 0)) * xr + Int128(max(k - 1, 0)) * xk) * element_bytes <= typemax(UInt32)
+
+# Generation time: `origin` is the uniform element index of the tile at K = 0, `advance`
+# the `(k, stride)` element term of the K block, `deltas` the copy's loop-invariant uniform
+# `(count, stride)` element terms, `lane` holds the lane's byte offset from the origin.
+# UniformBase keeps the deltas in the uniform base, so copies that share a lane offset
+# share one 32-bit offset register, and adds the K advance to the lane offset modulo
+# 2^32: the host proof makes that sum exact, so no intermediate needs a wider type. The
+# K advance stays in the offset because only an offset that changes inside the loop
+# keeps its 32-bit widening next to the load, where the backend can select the scalar
+# base form; a loop-invariant lane offset is widened once before the loop.
+index_type(::Union{UniformBase{AI},BlockBase{AI}}) where {AI} = AI
+copy_origin(address, xo, r0, xr) = (AI = index_type(address); :($AI($xo) + $AI($r0) * $AI($xr)))
+copy_base(::UniformBase, base, X, origin) = :($base = pointer($X, $origin))
+copy_base(::BlockBase, base, X, origin) = nothing
+uniform_terms(::Type{AI}, terms) where {AI} = [:($AI($n) * $AI($s)) for (n, s) in terms if n !== 0]
+# A lane's offset from `(count, stride)` element terms, and that element offset in bytes.
+lane_elements(::UniformBase, terms) = :(+($((:(($n % UInt32) * ($s % UInt32)) for (n, s) in terms)...)))
+lane_elements(address::BlockBase, terms) = :(+($(uniform_terms(index_type(address), terms)...)))
+lane_offset(::UniformBase, elements, bytes) = :(($elements % UInt32) * UInt32($bytes))
+lane_offset(::BlockBase{AI}, elements, bytes) where {AI} = :($AI($elements) * $AI($bytes))
+function copy_pointer(::UniformBase{AI}, base, X, origin, advance, deltas, lane, bytes) where {AI}
+    delta = uniform_terms(AI, deltas)
+    shifted = isempty(delta) ? base : :(shift_base($base, (+($(delta...)) * $AI($bytes)) % UInt64))
+    k, stride = advance
+    :($shifted + ($lane + ($k % UInt32) * ($stride % UInt32) * UInt32($bytes)))
+end
+# A repetition's uniform delta joins its base as integer address arithmetic. A pointer
+# offset lets the backend's strength reduction rebuild every repetition's address from
+# repetition 0's lane address, one 64-bit vector add per copy (6 of the 8 copies of the
+# gfx1151 two-buffer K32 loop); an integer sum stays an independent uniform base. A
+# pointer that is not a device address (a heap and an offset) keeps its own arithmetic.
+@inline shift_base(p::Ptr{T}, bytes::UInt64) where {T} = Ptr{T}(UInt64(p) + bytes)
+@inline shift_base(p::Core.LLVMPtr{T,AS}, bytes::UInt64) where {T,AS} =
+    reinterpret(Core.LLVMPtr{T,AS}, reinterpret(UInt64, p) + bytes)
+@inline shift_base(p, bytes::UInt64) = p + bytes
+copy_pointer(::BlockBase{AI}, base, X, origin, advance, deltas, lane, bytes) where {AI} =
+    :(pointer($X, +($origin, $(uniform_terms(AI, (advance, deltas...))...))) + $lane)
+
 # ── staging: global -> registers -> shared ───────────────────────────────────
 
 "Four elements of `X` from `x0` on, `xs` apart, as one shared vector of `T`."
@@ -63,7 +128,7 @@ end
 end
 
 """
-    staging(cfg, op, cont, mode, Tg) -> (setup, fetch, store)
+    staging(cfg, op, cont, mode, Tg, address) -> (setup, fetch, store)
 
 The staging of operand `op`'s R x BK block, as three expressions: `setup` (once, before
 the K loop: each pass's shared index and global base), `fetch` (global into registers,
@@ -73,9 +138,10 @@ Element (r, k) of `X` is at `xo + r*xr + k*xk`. Consecutive lanes walk the opera
 contiguous dimension `cont`; a shared vector holds four or eight elements along the atom's
 `vecdim`. `mode` is `:vec` (host-checked alignment, contiguous dimension = vecdim: a
 lane loads 16 bytes at once and stores them as consecutive shared vectors), `:plain`
-(element loads, no guards) or `:guarded` (element loads, zero past the edges).
+(element loads, no guards) or `:guarded` (element loads, zero past the edges). The
+16-byte loads address the operand as the [`CopyAddress`](@ref) `address` says.
 """
-function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg)
+function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyAddress)
     vec = mode === :vec
     p = params(cfg); AT = p.AT; I = p.I
     R = op === :A ? bm(cfg) : bn(cfg); BK = bk(cfg); WG = wgsize(cfg)
@@ -88,6 +154,8 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg)
     nv = nr * nk
     @assert nv % WG == 0 "staging $nv loads over $WG lanes"
     setup = quote end; fetch = quote end; store = quote end
+    base = Symbol(op, mode, :base); origin = copy_origin(address, xo, r0, xr)
+    vec && push!(setup.args, copy_base(address, base, X, origin))
     for rep in 0:nv ÷ WG - 1
         si, gb, rr, kk, v, lo = (Symbol(op, mode, x, rep) for x in (:si, :gb, :rr, :kk, :v, :lo))
         fastr = cont === :r
@@ -99,16 +167,16 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg)
             $kk = $(vd === :k ? :(vk * $I($V)) : :vk)
             $si = $(vd === :k ? :($I(1) + vr * $I($LD) + vk * $I($W)) : :($I(1) + vk * $I($LD) + vr * $I($W)))
             $gb = $xo + ($r0 + $rr) * $xr + $kk * $xk
-            # the 16-byte path: this lane's byte offset from the block's uniform base
-            $lo = (($rr * $xr + $kk * $xk) * $(sizeof(Tg))) % UInt32
+            # the 16-byte path: this lane's byte offset from the uniform base
+            $lo = $(lane_offset(address, lane_elements(address, ((rr, xr), (kk, xk))), sizeof(Tg)))
         end)
         g = :($gb + kf * $xk)
         vstep = vd === :k ? xk : xr
         load = if vec
-            # A uniform base and a 32-bit lane offset (the Tensile port's addressing): an
+            # A uniform base and a lane byte offset (the Tensile port's addressing): an
             # element index per lane made the compiler redo 64-bit address math each block.
             load = prefetch_staging(cfg) ? :readonly16 : :load16
-            :(stagevectors($cfg, $Tg, $load(pointer($X, $xo + $r0 * $xr + kf * $xk) + $lo)))
+            :(stagevectors($cfg, $Tg, $load($(copy_pointer(address, base, X, origin, (:kf, xk), (), lo, sizeof(Tg))))))
         elseif mode === :plain
             :(gatherstage($cfg, $X, $g, $vstep))
         elseif vd === :k

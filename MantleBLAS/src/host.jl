@@ -78,6 +78,10 @@ function launch_configuration(cfg::Type{<:Config}, C, A, B, ::Val{Mapped}, share
          wideok(a, la === :r ? (a[3], a[4]) : (a[4], a[3]))
     vb = lb === vecdim(cfg, Val(:B)) && staginglegal(cfg, :B, 16 ÷ sizeof(eltype(B))) &&
          wideok(b, lb === :r ? (b[4], b[3]) : (b[3], b[4]))
+    # 16-byte copies address an operand from one uniform base where its tile rows over
+    # the whole K extent stay within 32-bit byte offsets (A: rows m; B: rows n).
+    ua = va && uniform_offsets_fit(bm(cfg), K, (a[3], a[4]), sizeof(eltype(A)))
+    ub = vb && uniform_offsets_fit(bn(cfg), K, (b[4], b[3]), sizeof(eltype(B)))
     nblk = cld(M, bm(cfg)) * cld(N, bn(cfg))
     # split K into `splits` ranges of whole K blocks, each into its own fp32 plane of
     # `partials` (M x N x splits); `reduce` sums them into C with the epilogue
@@ -98,8 +102,14 @@ function launch_configuration(cfg::Type{<:Config}, C, A, B, ::Val{Mapped}, share
     args = (c[1], a[1], b[1], bias, epi, Val(la), Val(lb), Val(va), Val(vb), Val(so), Val(splits > 1),
             (static ? map(x -> Val(I(x)), shape) : map(I, shape))...,
             Float32(α), Float32(β))
-    return KernelLaunch(GemmKernel{cfg}(), args, splits * nblk * wgsize(cfg), wgsize(cfg); workgroup_bound)
+    kern = config_kernel(cfg, ua, ub, address_index_type(dev))
+    return KernelLaunch(kern, args, splits * nblk * wgsize(cfg), wgsize(cfg); workgroup_bound)
 end
+
+# Literal branches keep the four kernel types inferable (see `plan_flag`).
+@inline config_kernel(cfg, ua::Bool, ub::Bool, ::Type{AI}) where {AI} =
+    ua ? (ub ? GemmKernel{cfg,true,true,AI}() : GemmKernel{cfg,true,false,AI}()) :
+         (ub ? GemmKernel{cfg,false,true,AI}() : GemmKernel{cfg,false,false,AI}())
 
 """`C = epi.(α * Σ_s P[:, :, s] + β * C .+ bias)`: the end of a split-K product."""
 function splitk_reduce!(C, P, bias, epi, M::Int32, N::Int32, S::Int32, co, cr, cc, α::Float32, β::Float32)

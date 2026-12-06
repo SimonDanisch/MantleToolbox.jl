@@ -1,6 +1,8 @@
 # ── the kernel ───────────────────────────────────────────────────────────────
 
-struct GemmKernel{CFG} <: Function end
+# UniformA/UniformB: the host proved `UniformBase` copy addressing for that operand;
+# AddressIndex: the device's integer type for full-array address arithmetic.
+struct GemmKernel{CFG,UniformA,UniformB,AddressIndex} <: Function end
 
 """
     MultiplyBody(shared, index, count, reads, updates)
@@ -40,7 +42,7 @@ function MultiplyBody(cfg::Type{<:Config})
         load_b_expr(AT, cfg), :(Base.Cartesian.@nexprs $(p.STM) i -> c_i_j = mma($AT, a_i, b_j, c_i_j)))
 end
 
-function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter=staging, multiply_body=MultiplyBody(cfg), store_body=nothing, shared_lengths=nothing, scratch_size=scratch_bytes(cfg), kloop_body=nothing, epilogue_body=nothing, allocation_body=nothing)
+function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, multiply_body=MultiplyBody(cfg), store_body=nothing, shared_lengths=nothing, scratch_size=scratch_bytes(cfg), kloop_body=nothing, epilogue_body=nothing, allocation_body=nothing)
     p = params(cfg); AT = p.AT; I = p.I
     STM, STN, KA = p.STM, p.STN, p.KA
     BM, BN, BK = bm(cfg), bn(cfg), bk(cfg)
@@ -249,14 +251,20 @@ end
 # Shape and stride arguments arrive as values, or as `Val`s for a kernel compiled for one
 # shape: those are bound as constants at the top of the body, so the compiler folds every
 # address computation they enter.
-@generated function (::GemmKernel{CFG})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB}, ::Val{SO}, ::Val{SPLIT},
-        M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps, α, β) where {CFG,LA,LB,VA,VB,SO,SPLIT}
+function config_gemm_body(cfg, UA, UB, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT)
+    address = (A = copy_address(UA, AI), B = copy_address(UB, AI))
+    gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT;
+              staging_emitter = (c, op, cont, mode, T) -> staging(c, op, cont, mode, T, address[op]))
+end
+
+@generated function (::GemmKernel{CFG,UA,UB,AI})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB}, ::Val{SO}, ::Val{SPLIT},
+        M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps, α, β) where {CFG,UA,UB,AI,LA,LB,VA,VB,SO,SPLIT}
     I = params(CFG).I
     names = (:M, :N, :K, :co, :cr, :cc, :ao, :ar, :ac, :bo, :br, :bc, :ksplit, :ps)
     types = (M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps)
     statics = [:($n = $(I(t.parameters[1]))) for (n, t) in zip(names, types) if t <: Val]
     quote
         $(statics...)
-        $(gemm_body(CFG, LA, LB, VA, VB, SO, eltype(A), eltype(B), SPLIT))
+        $(config_gemm_body(CFG, UA, UB, AI, LA, LB, VA, VB, SO, eltype(A), eltype(B), SPLIT))
     end
 end

@@ -1,14 +1,14 @@
 # Lower the reference schedule through the same structured copy programs and
 # mapped matrix vocabulary as the ordinary plan kernel. All callbacks execute
 # at generation time. No backend opcode or physical fragment is exposed here.
-function reference_pipeline_body(plan, LA, LB, VA, VB, TA, TB, NA, NB, AI,
+function reference_pipeline_body(plan, LA, LB, VA, VB, TA, TB, AA, AB, AI,
                                  phase_boundary::Expr)
     cfg=plan_config(plan);p=params(cfg);I=p.I;buffers=pipeline_params(plan.pipeline).buffers
     p.EXACT && p.ST==buffers && p.KA in (1,2) && (p.STM,p.STN)==(4,4) ||
         throw(UnsupportedPlan("reference pipeline lowering requires exact K16/K32 four-by-four atoms and matching shared buffers"))
     mapped_matrix(plan) || throw(UnsupportedPlan("reference pipeline requires mapped matrix operands"))
-    copies_a=planned_copy_program(plan,:A,LA,VA ? :vec : :plain,TA,NA,AI)
-    copies_b=planned_copy_program(plan,:B,LB,VB ? :vec : :plain,TB,NB,AI)
+    copies_a=planned_copy_program(plan,:A,LA,VA ? :vec : :plain,TA,AA,AI)
+    copies_b=planned_copy_program(plan,:B,LB,VB ? :vec : :plain,TB,AB,AI)
     schedule=reference_pipeline_schedule(phases=p.KA,buffers=buffers,copies_a=length(copies_a.fetches),
                                          copies_b=length(copies_b.fetches))
     storage=plan_placement(plan);sw=sharedwidth(cfg)

@@ -44,10 +44,11 @@ function cpu()
         @test p.copy_b.map(1,0,0)!=q.copy_b.map(1,0,0)
         @test isbitstype(typeof(p))
         @test B.plan_config(p)===cfg
-        @test B.plan_copy_access_static(Val(p.copy_a),(1,128),16,1,Float16)==(true,true)
-        @test B.plan_copy_access_static(Val(p.copy_a),(1,128),16,2,Float16)==(false,true)
-        @test !first(B.plan_copy_access_static(Val(p.copy_a),(128,1),16,1,Float16))
-        @test !last(B.plan_copy_access_static(Val(p.copy_a),(1,1<<30),16,1,Float16))
+        @test B.plan_copy_access_static(Val(p.copy_a),(1,128),16,1,64,Float16)==(true,true)
+        # A uniform base needs 16-byte copies and 32-bit offsets over the whole K extent.
+        @test B.plan_copy_access_static(Val(p.copy_a),(1,128),16,2,64,Float16)==(false,false)
+        @test !first(B.plan_copy_access_static(Val(p.copy_a),(128,1),16,1,64,Float16))
+        @test !last(B.plan_copy_access_static(Val(p.copy_a),(1,1<<30),16,1,64,Float16))
         @test B.plan_address_legal(Int64,(65536,65536),1,(1,65536),2)
         @test !B.plan_address_legal(Int32,(65536,65536),1,(1,65536),2)
         # Narrow A/B alone does not establish legality of a large output plane.
@@ -102,7 +103,19 @@ function host_launch()
             planned=B.launch(p,c,aa,bb;static=false,workgroup_bound=256)
             @test planned.args===old.args
             @test (planned.ndrange,planned.group,planned.workgroup_bound)==(old.ndrange,old.group,old.workgroup_bound)
-            @test typeof(planned.kern)===B.PlannedGemmKernel{p,na,nb,Int64}
+            @test typeof(planned.kern)===B.PlannedGemmKernel{p,na && offset==1,nb && offset==1,Int64}
+            @test typeof(old.kern)===B.GemmKernel{cfg,na && offset==1,nb && offset==1,Int64}
+        end
+        # Fallback decided per launch: one K block's offsets fit 32 bits either way,
+        # the uniform base needs the whole K extent to.
+        for (k,uniform) in ((2048,true),(2064,false))
+            aa=PlanHostArray(Float16,(128,k),d;steps=(1,1<<20))
+            bb=PlanHostArray(Float16,(k,128),d;steps=(1,k+8))
+            planned=B.launch(p,c,aa,bb;static=false)
+            old=B.launch(cfg,c,aa,bb;static=false)
+            @test typeof(planned.kern)===B.PlannedGemmKernel{p,uniform,true,Int64}
+            @test typeof(old.kern)===B.GemmKernel{cfg,uniform,true,Int64}
+            @test planned.args[8]===old.args[8]===Val(true)
         end
         @test_throws DimensionMismatch B.launch(p,c,a,PlanHostArray(Float16,(63,128),d))
         @test_throws ArgumentError B.launch(p,c,a,b;splits=0)
@@ -141,8 +154,8 @@ function host_launch()
             PlanHostArray(Float16,(128,256),qualified),PlanHostArray(Float16,(256,128),qualified);splits=2)
         # 8-byte copy eligibility uses actual declared alignment and tile origins.
         copy=mapped.copy_a
-        @test first(B.plan_copy_access_static(Val(copy),(1,128),8,1,Float16))
-        @test !first(B.plan_copy_access_static(Val(copy),(1,128),8,2,Float16))
+        @test first(B.plan_copy_access_static(Val(copy),(1,128),8,1,64,Float16))
+        @test !first(B.plan_copy_access_static(Val(copy),(1,128),8,2,64,Float16))
     end
 end
 
