@@ -6,6 +6,19 @@ function bounded_reference_pipeline(plan)
         pp==(;buffers=p.ST,phases=p.KA,operand_slots=1,prefetch=true)
 end
 
+"""
+    reuses_operand_slot(plan) -> Bool
+
+Whether `plan` loads a later phase's operands into a slot an earlier phase still uses:
+a bounded reference pipeline of more phases than operand slots. Only
+`Shaders.compiler_phase_boundary` keeps those loads behind the earlier phase's matrix
+updates, so the plan's operand-slot budget needs a device that implements it. The
+copy-cadence boundaries every reference schedule places are hints that lower to
+nothing elsewhere, as in the Config prefetch loop.
+"""
+reuses_operand_slot(plan) = bounded_reference_pipeline(plan) &&
+    (pp = pipeline_params(plan.pipeline); pp.phases > pp.operand_slots)
+
 validate_shared_placement(plan,::Tuple)=true
 # Only the reference pipeline lowering addresses buffers through explicit bases.
 function validate_shared_placement(plan,arena::SharedArena)

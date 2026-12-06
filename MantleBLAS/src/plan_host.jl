@@ -77,7 +77,7 @@ function prepare_plan(plan::GemmPlan,C,A,B; splits::Int=1,
         Shaders.supports_coopmat_mapped(dev,Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope())) ||
             throw(UnsupportedPlan("device does not implement mapped matrix memory operations"))
     end
-    bounded_reference_pipeline(plan) && !Shaders.supports_compiler_phase_boundary(dev) &&
+    reuses_operand_slot(plan) && !Shaders.supports_compiler_phase_boundary(dev) &&
         throw(UnsupportedPlan("device does not implement the requested operand-phase compiler boundary"))
     all(x->typemin(I)<=x<=typemax(I),(size(A)...,size(B)...,size(C)...,
         a[2:4]...,b[2:4]...,c[2:4]...)) ||

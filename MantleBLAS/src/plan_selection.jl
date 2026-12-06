@@ -28,7 +28,7 @@ function executionlegal(choice::ExecutionChoice{<:GemmPlan},caps,M,N,K,Ta,Tb,gua
         legal(cfg,Ta) && legal(cfg,Tb) || return false
         choice.splits==1 && atomof(cfg)<:Cooperative && isexact(cfg) && guarded_output && return false
     end
-    bounded_reference_pipeline(plan) && !phase_supported && return false
+    reuses_operand_slot(plan) && !phase_supported && return false
     choice.splits>1 && (p.ST!=1 || traversal_params(plan.traversal).stagger>0) && return false
     true
 end

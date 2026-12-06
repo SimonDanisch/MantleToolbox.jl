@@ -147,11 +147,13 @@ function host_launch()
         small=PlanHostDevice(Mantle.DeviceCaps(caps;sharedbudget=1024),true)
         @test_throws ArgumentError B.launch(p,PlanHostArray(Float16,(128,128),small),
             PlanHostArray(Float16,(128,64),small),PlanHostArray(Float16,(64,128),small))
-        # The one-phase K16 recipe is a bounded schedule too: its cadence needs the
-        # compiler phase-boundary capability, so only a qualified device accepts it.
+        # The one-phase K16 recipe lowers through the bounded reference schedule but has
+        # no later phase to keep its operand loads from: its boundaries only pin the copy
+        # cadence, which lowers to nothing where unsupported, as in the Config prefetch
+        # loop. A device without the phase boundary accepts it.
         mapped=B.reference_plan(depth=16,stagger=0)
-        @test B.bounded_reference_pipeline(mapped)
-        @test_throws B.UnsupportedPlan B.launch(mapped,misaligned,a,b;β=.5f0,static=false)
+        @test B.bounded_reference_pipeline(mapped) && !B.reuses_operand_slot(mapped)
+        @test B.launch(mapped,misaligned,a,b;β=.5f0,static=false).args[end]==.5f0
         qualified=PlanHostDevice(caps,true,true)
         qa=PlanHostArray(Float16,(128,64),qualified); qb=PlanHostArray(Float16,(64,128),qualified)
         accepted=B.launch(mapped,PlanHostArray(Float16,(128,128),qualified;offset=2),qa,qb;β=.5f0,static=false)
@@ -161,8 +163,10 @@ function host_launch()
         unavailable=PlanHostDevice(caps,false)
         @test_throws B.UnsupportedPlan B.launch(mapped,PlanHostArray(Float16,(128,128),unavailable),
             PlanHostArray(Float16,(128,64),unavailable),PlanHostArray(Float16,(64,128),unavailable))
+        # The one-slot K32 recipe loads its second phase's operands into the slot of the
+        # first: only the boundary keeps them behind the first phase's updates.
         bounded=B.reference_plan(depth=32,stagger=0)
-        @test B.validate_plan(bounded)
+        @test B.validate_plan(bounded) && B.reuses_operand_slot(bounded)
         @test_throws B.UnsupportedPlan B.launch(bounded,c,a,b;static=false)
         boundedlaunch=B.launch(bounded,PlanHostArray(Float16,(128,128),qualified),
             PlanHostArray(Float16,(128,64),qualified),PlanHostArray(Float16,(64,128),qualified);static=false)

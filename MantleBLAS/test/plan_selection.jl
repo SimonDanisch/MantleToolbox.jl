@@ -73,6 +73,10 @@ function cpu()
         d.mapped=false
         @test B.selectexecution(d,c,a,b,128,128,64;ranking=(choice,fallback))===fallback
         d.mapped=true;d.phase=false
+        # The one-phase K16 recipe reuses no operand slot, so a mapped device without
+        # the phase boundary (CUDA) selects and tunes it; the one-slot K32 recipe not.
+        @test B.prepare_execution(choice,d,c,a,b,128,128,64)==choice
+        @test Set(B.operation_tuningchoices((fallback,choice),d,c,a,b,128,128,64))==Set((fallback,choice))
         bounded=ExecutionChoice(B.reference_plan(depth=32,stagger=0),1)
         @test B.prepare_execution(bounded,d,c,a,b,128,128,64)===nothing
         d.phase=true
