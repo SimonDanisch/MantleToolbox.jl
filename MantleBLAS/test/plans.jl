@@ -70,7 +70,10 @@ function cpu()
             @test B.validate_copy(ref.copy_b;runtime_strides=(depth,1))
             @test B.validate_plan(ref)
         end
-        @test_throws B.UnsupportedPlan B.reference_plan(buffers=2)
+        # Shared double buffering is a K32 recipe only (solution 71), exact tiles only.
+        @test_throws B.UnsupportedPlan B.reference_plan(depth=16,buffers=2)
+        @test_throws B.UnsupportedPlan B.reference_plan(buffers=2,exact=false)
+        @test_throws B.UnsupportedPlan B.reference_plan(buffers=3)
         badsource=B.compose_layout(B.BlockPad(128*16,8),p.copy_a.source)
         bad=B.CopyPlan(p.copy_a.map,badsource,p.copy_a.destination;width=8,alignment_bytes=16)
         @test_throws B.UnsupportedPlan B.validate_plan(B.GemmPlan(cfg,bad,p.copy_b))
@@ -112,18 +115,23 @@ function host_launch()
         small=PlanHostDevice(Mantle.DeviceCaps(caps;sharedbudget=1024),true)
         @test_throws ArgumentError B.launch(p,PlanHostArray(Float16,(128,128),small),
             PlanHostArray(Float16,(128,64),small),PlanHostArray(Float16,(64,128),small))
+        # The one-phase K16 recipe is a bounded schedule too: its cadence needs the
+        # compiler phase-boundary capability, so only a qualified device accepts it.
         mapped=B.reference_plan(depth=16,stagger=0)
-        accepted=B.launch(mapped,misaligned,a,b;β=.5f0,static=false)
+        @test B.bounded_reference_pipeline(mapped)
+        @test_throws B.UnsupportedPlan B.launch(mapped,misaligned,a,b;β=.5f0,static=false)
+        qualified=PlanHostDevice(caps,true,true)
+        qa=PlanHostArray(Float16,(128,64),qualified); qb=PlanHostArray(Float16,(64,128),qualified)
+        accepted=B.launch(mapped,PlanHostArray(Float16,(128,128),qualified;offset=2),qa,qb;β=.5f0,static=false)
         @test accepted.args[end]==.5f0
         @test accepted.args[10]===Val(false)
-        @test_throws ArgumentError B.launch(mapped,PlanHostArray(Float64,(128,128),d),a,b)
+        @test_throws ArgumentError B.launch(mapped,PlanHostArray(Float64,(128,128),qualified),qa,qb)
         unavailable=PlanHostDevice(caps,false)
         @test_throws B.UnsupportedPlan B.launch(mapped,PlanHostArray(Float16,(128,128),unavailable),
             PlanHostArray(Float16,(128,64),unavailable),PlanHostArray(Float16,(64,128),unavailable))
         bounded=B.reference_plan(depth=32,stagger=0)
         @test B.validate_plan(bounded)
         @test_throws B.UnsupportedPlan B.launch(bounded,c,a,b;static=false)
-        qualified=PlanHostDevice(caps,true,true)
         boundedlaunch=B.launch(bounded,PlanHostArray(Float16,(128,128),qualified),
             PlanHostArray(Float16,(128,64),qualified),PlanHostArray(Float16,(64,128),qualified);static=false)
         @test typeof(boundedlaunch.kern).parameters[1]===bounded

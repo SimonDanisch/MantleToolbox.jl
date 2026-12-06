@@ -57,5 +57,6 @@ reference-derived plans require explicit ranking or tuning. Mapped matrix suppor
 is queried through KI, and the bounded reference pipeline additionally requires
 compiler phase-boundary support. Unsupported plans are filtered during selection;
 direct plan launches report their unsupported constraints. Staggered traversal
-currently rejects split-K. Native CUDA has offline compilation coverage; runtime
+and the two-shared-buffer reference plan (`reference_plan(buffers=2)`) currently
+reject split-K. Native CUDA has offline compilation coverage; runtime
 correctness and performance on CUDA hardware remain unvalidated.

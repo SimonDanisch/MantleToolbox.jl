@@ -3,7 +3,7 @@
 mapped_capability(dev)=KI.supports_coopmat_mapped(dev,
     KI.MatrixShape(Float16,Float32,16,16,16,KI.SubgroupScope()))
 recipe_shared_bytes(cfg::Type{<:Config})=smem_bytes(cfg)
-recipe_shared_bytes(plan::GemmPlan)=params(plan_config(plan)).ST*sum(plan_storage(plan))*
+recipe_shared_bytes(plan::GemmPlan)=shared_elements(plan_placement(plan),params(plan_config(plan)).ST)*
     sizeof(stagingtype(plan_config(plan)))+plan_scratch_bytes(plan)
 measured_entry(choice)=MeasuredChoice(choice,recipe_shared_bytes(choice.config),wgsize(recipe_config(choice.config)))
 

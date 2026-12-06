@@ -71,7 +71,6 @@ function prepare_plan(plan::GemmPlan,C,A,B; splits::Int=1,
     a=gemmstrides(A); b=gemmstrides(B); c=gemmstrides(C)
     dev=device
     AI=Mantle.address_index_type(dev)
-    shared_bytes=params(cfg).ST*sum(plan_storage(plan))*sizeof(stagingtype(cfg))+plan_scratch_bytes(plan)
     I=params(cfg).I
     if mapped_matrix(plan)
         KI.supports_coopmat_mapped(dev,KI.MatrixShape(Float16,Float32,16,16,16,KI.SubgroupScope())) ||
@@ -111,9 +110,7 @@ struct PreparedPlan{P,VA,VB,NA,NB,AI} end
 prepared_plan(::Val{P},::Val{VA},::Val{VB},::Val{NA},::Val{NB},::Type{AI}) where {P,VA,VB,NA,NB,AI} =
     PreparedPlan{P,VA,VB,NA,NB,AI}()
 function launch(::PreparedPlan{P,VA,VB,NA,NB,AI},C,A,B;kwargs...) where {P,VA,VB,NA,NB,AI}
-    cfg=plan_config(P)
-    shared_bytes=params(cfg).ST*sum(plan_storage(P))*sizeof(stagingtype(cfg))+plan_scratch_bytes(P)
-    l=launch_configuration(cfg,C,A,B,Val(mapped_matrix(P)),shared_bytes;kwargs...)
+    l=launch_configuration(plan_config(P),C,A,B,Val(mapped_matrix(P)),recipe_shared_bytes(P);kwargs...)
     finish_plan_launch(Val(P),l,Val(VA),Val(VB),Val(NA),Val(NB),AI)
 end
 function launch(plan::GemmPlan,C,A,B;kwargs...)

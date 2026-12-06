@@ -204,19 +204,26 @@ byte alignment. Destination values may scatter. Construction records a plan;
 transfer's alignment/contiguity using its mandatory `source_base_bytes` address.
 Neither treats metadata as pointer proof. Zero is useful only for relative CPU
 proofs where the caller already knows that the actual base is suitably aligned.
+
+`bases=:shared` lowers every repetition from repetition 0's per-lane source and
+destination offsets plus a workgroup-uniform offset (Tensile's one address
+register per operand with constant offsets); plan validation must prove that
+every thread agrees. `:per_repetition` computes each repetition's lane offsets.
 """
-struct CopyPlan{Map,Source,Destination,Width,Alignment}
+struct CopyPlan{Map,Source,Destination,Width,Alignment,Bases}
     map::Map
     source::Source
     destination::Destination
 end
-function CopyPlan(map,source,destination; width::Integer=1,alignment_bytes::Integer=1)
+function CopyPlan(map,source,destination; width::Integer=1,alignment_bytes::Integer=1,bases::Symbol=:per_repetition)
     width > 0 && alignment_bytes > 0 && ispow2(alignment_bytes) ||
         throw(ArgumentError("copy width must be positive and alignment a power of two"))
-    CopyPlan{typeof(map),typeof(source),typeof(destination),Int(width),Int(alignment_bytes)}(map,source,destination)
+    bases in (:per_repetition,:shared) || throw(ArgumentError("copy bases must be :per_repetition or :shared"))
+    CopyPlan{typeof(map),typeof(source),typeof(destination),Int(width),Int(alignment_bytes),bases}(map,source,destination)
 end
 copy_width(::CopyPlan{M,S,D,W}) where {M,S,D,W} = W
 copy_alignment(::CopyPlan{M,S,D,W,A}) where {M,S,D,W,A} = A
+copy_bases(::CopyPlan{M,S,D,W,A,B}) where {M,S,D,W,A,B} = B
 @inline source_offset(p::CopyPlan,t,v,r,runtime::Tuple=()) = p.source(p.map(t,v,r),runtime)
 @inline destination_offset(p::CopyPlan,t,v,r,runtime::Tuple=()) = p.destination(p.map(t,v,r),runtime)
 

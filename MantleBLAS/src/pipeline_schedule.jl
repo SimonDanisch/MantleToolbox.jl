@@ -1,6 +1,10 @@
 # Generator-time pipeline operations. Operands are LOGICAL :A/:B throughout;
 # matrix lowering owns physical operand orientation. These operations are not
 # backend instructions, and a phase boundary is not a hardware barrier.
+#
+# Shared buffer parameters are rotation-relative: in tile t, buffer B is the
+# physical buffer mod(t+B, shared_buffers), so tile t's data lives in physical
+# buffer mod(t, shared_buffers). With one shared buffer every index is 0.
 abstract type PipelineOperation end
 struct ReadGlobal{Operand,Copy,Tile} <: PipelineOperation end
 struct WriteShared{Operand,Copy,Buffer,Tile} <: PipelineOperation end
@@ -9,8 +13,30 @@ struct LoadOperand{Operand,Phase,Fragment,Slot,Buffer} <: PipelineOperation end
 struct MatrixUpdate{Phase,Row,Column,Slot} <: PipelineOperation end
 struct FinishOperandPhase{Phase,Slot} <: PipelineOperation end
 struct ReleaseShared{Buffer} <: PipelineOperation end
+# One workgroup rendezvous carrying several shared effects, e.g. publishing the
+# next tile's buffer while releasing the current one. A single effect is spelled
+# as the PublishShared or ReleaseShared operation itself.
+struct SharedRendezvous{Effects} <: PipelineOperation end
 # Performance ordering only: no memory visibility or thread rendezvous.
 struct CompilerBoundary <: PipelineOperation end
+
+SharedRendezvous(effects::Union{PublishShared,ReleaseShared}...)=
+    (check_rendezvous(effects); SharedRendezvous{effects}())
+shared_effect_buffer(::PublishShared{B}) where B=B
+shared_effect_buffer(::ReleaseShared{B}) where B=B
+function check_rendezvous(effects)
+    effects isa Tuple && length(effects)>=2 && all(x->x isa Union{PublishShared,ReleaseShared},effects) ||
+        schedule_error("a rendezvous combines at least two publish or release effects")
+    allunique(map(shared_effect_buffer,effects)) ||
+        schedule_error("one rendezvous cannot apply two effects to the same shared buffer")
+    true
+end
+rendezvous_effects(op::Union{PublishShared,ReleaseShared})=(op,)
+rendezvous_effects(::SharedRendezvous{E}) where E=E
+releases_shared(op::PipelineOperation)=false
+releases_shared(op::Union{ReleaseShared,SharedRendezvous})=any(x->x isa ReleaseShared,rendezvous_effects(op))
+publishes_shared(op::PipelineOperation)=false
+publishes_shared(op::Union{PublishShared,SharedRendezvous})=any(x->x isa PublishShared,rendezvous_effects(op))
 
 struct PipelineSchedule{P,S,D}
     prologue::P
@@ -25,65 +51,137 @@ struct PipelineSchedule{P,S,D}
     copies_b::Int
 end
 
-"""Known one-buffer, one-operand-slot schedules, expressed using logical operations.
+physical_buffer(buffers::Integer,tile::Integer,relative::Integer,I=Int)=mod(tile+relative,buffers)
+# Runtime form for a physical tile buffer 0 <= tile < buffers: one uniform select.
+physical_buffer(buffers::Integer,tile::Symbol,relative::Integer,I)=relative==0 ? tile :
+    :(ifelse($tile>=$I($(buffers-relative)),$tile-$I($(buffers-relative)),$tile+$I($relative)))
 
-Each phase loads complete operand fragments. The first phase interleaves next
-tile copies with its matrix updates. The final phase releases shared storage
-after its reads have completed across the entire workgroup, then overlaps its
-last register-only updates with publication of the next tile.
+# Logical operation families shared by every reference schedule.
+struct ReferenceOperations
+    phases::Int
+    rows::Int
+    columns::Int
+    copies_a::Int
+    copies_b::Int
+end
+global_reads(o::ReferenceOperations,tile)=
+    tuple((ReadGlobal{:A,i,tile}() for i in 0:o.copies_a-1)...,(ReadGlobal{:B,i,tile}() for i in 0:o.copies_b-1)...)
+shared_writes(o::ReferenceOperations,buffer,tile)=
+    tuple((WriteShared{:A,i,buffer,tile}() for i in 0:o.copies_a-1)...,(WriteShared{:B,i,buffer,tile}() for i in 0:o.copies_b-1)...)
+operand_loads(o::ReferenceOperations,phase)=
+    tuple((LoadOperand{:A,phase,i,0,0}() for i in 0:o.rows-1)...,(LoadOperand{:B,phase,j,0,0}() for j in 0:o.columns-1)...)
+matrix_updates(o::ReferenceOperations,phase)=
+    tuple((MatrixUpdate{phase,i,j,0}() for j in 0:o.columns-1 for i in 0:o.rows-1)...)
+
+"""Known reference schedules with one operand slot, expressed using logical operations.
+
+Every phase loads complete operand fragments into the same slot (Tensile clamps
+PrefetchLocalRead to LoopIters-1), and the drain issues no next-tile copy.
+
+One shared buffer follows Tensile ScheduleIterAlg 3 (solutions 55 and 99): the
+first phase interleaves next tile copies with its matrix updates. The final
+phase releases shared storage after its reads have completed across the entire
+workgroup, then overlaps its last register-only updates with the next tile's
+shared writes and publication.
+
+Two rotating shared buffers follow ScheduleIterAlg 1 (solution 71): the first
+phase issues `loads_before_copies` operand loads, every next tile global copy and
+its remaining loads; each phase then issues its share of the next tile's shared
+writes and its matrix updates. One rendezvous per tile publishes the next buffer
+and releases the current one.
 """
-function reference_pipeline_schedule(;phases=2,rows=4,columns=4,copies_a=4,copies_b=4,compiler_order=true)
+function reference_pipeline_schedule(;phases=2,buffers=1,rows=4,columns=4,copies_a=4,copies_b=4,compiler_order=true,kwargs...)
     phases in (1,2) && rows==4 && columns==4 || throw(UnsupportedPlan(
         "reference schedule requires one or two phases and four-by-four fragment replication"))
-    copies_a>0 && copies_b>0 && copies_a+copies_b<=rows*columns ||
-        throw(ArgumentError("global copies must fit the first phase's update slots"))
-    reads=tuple((ReadGlobal{:A,i,0}() for i in 0:copies_a-1)...,
-                (ReadGlobal{:B,i,0}() for i in 0:copies_b-1)...)
-    writes=tuple((WriteShared{:A,i,0,0}() for i in 0:copies_a-1)...,
-                 (WriteShared{:B,i,0,0}() for i in 0:copies_b-1)...)
-    prologue=(reads...,writes...,PublishShared{0,0}())
-    loads(phase)=tuple((LoadOperand{:A,phase,i,0,0}() for i in 0:rows-1)...,
-                       (LoadOperand{:B,phase,j,0,0}() for j in 0:columns-1)...)
-    updates(phase)=tuple((MatrixUpdate{phase,i,j,0}() for j in 0:columns-1 for i in 0:rows-1)...)
-    nextreads=tuple((ReadGlobal{:A,i,1}() for i in 0:copies_a-1)...,
-                    (ReadGlobal{:B,i,1}() for i in 0:copies_b-1)...)
-    nextwrites=tuple((WriteShared{:A,i,0,1}() for i in 0:copies_a-1)...,
-                     (WriteShared{:B,i,0,1}() for i in 0:copies_b-1)...)
-    steady_ops=PipelineOperation[]
-    drain_ops=PipelineOperation[]
+    buffers in (1,2) || throw(UnsupportedPlan("reference schedule requires one or two shared buffers"))
+    copies_a>0 && copies_b>0 || throw(ArgumentError("global copies must be positive"))
+    o=ReferenceOperations(phases,rows,columns,copies_a,copies_b)
+    prologue=(global_reads(o,0)...,shared_writes(o,0,0)...,PublishShared{0,0}())
+    drain=PipelineOperation[]
     for phase in 0:phases-1
-        append!(steady_ops,loads(phase))
-        append!(drain_ops,loads(phase))
-        phase_updates=updates(phase)
-        for (q,update) in enumerate(phase_updates)
-            phase==0 && q<=length(nextreads) && push!(steady_ops,nextreads[q])
-            if phase==phases-1
-                q==length(phase_updates)-1 && push!(steady_ops,ReleaseShared{0}())
-                q==length(phase_updates) && append!(steady_ops,nextwrites)
-            end
-            push!(steady_ops,update)
-        end
-        push!(steady_ops,FinishOperandPhase{phase,0}())
-        append!(drain_ops,phase_updates)
-        push!(drain_ops,FinishOperandPhase{phase,0}())
+        append!(drain,operand_loads(o,phase))
+        append!(drain,matrix_updates(o,phase))
+        push!(drain,FinishOperandPhase{phase,0}())
     end
-    push!(steady_ops,PublishShared{0,1}())
-    schedule=PipelineSchedule(prologue,Tuple(steady_ops),Tuple(drain_ops),
-        phases,rows,columns,1,1,copies_a,copies_b)
+    schedule=PipelineSchedule(prologue,reference_steady(Val(buffers),o;kwargs...),Tuple(drain),
+        phases,rows,columns,1,buffers,copies_a,copies_b)
     validate_pipeline_schedule(schedule)
     compiler_order ? constrain_pipeline_cadence(schedule) : schedule
 end
 
-"Preserve copy/update and shared-reuse cadence using compiler-only IR operations."
+function reference_steady(::Val{1},o::ReferenceOperations)
+    o.copies_a+o.copies_b<=o.rows*o.columns ||
+        throw(ArgumentError("global copies must fit the first phase's update slots"))
+    nextreads=global_reads(o,1)
+    nextwrites=shared_writes(o,0,1)
+    ops=PipelineOperation[]
+    for phase in 0:o.phases-1
+        append!(ops,operand_loads(o,phase))
+        phase_updates=matrix_updates(o,phase)
+        for (q,update) in enumerate(phase_updates)
+            phase==0 && q<=length(nextreads) && push!(ops,nextreads[q])
+            if phase==o.phases-1
+                q==length(phase_updates)-1 && push!(ops,ReleaseShared{0}())
+                q==length(phase_updates) && append!(ops,nextwrites)
+            end
+            push!(ops,update)
+        end
+        push!(ops,FinishOperandPhase{phase,0}())
+    end
+    push!(ops,PublishShared{0,1}())
+    Tuple(ops)
+end
+
+# Tensile KernelWriter.py: makeSubIterSchedule (949–985) issues half of an
+# iteration's local reads, its global reads, the remaining reads, then its local
+# writes before the math. makeSchedule front-loads every global read into
+# iteration 0 (625–640) and gives local writes one per iteration from
+# max(0, iterations-writes), all remaining ones in the last iteration (790–806).
+# An operand load here is a whole fragment, so the read split is the number of
+# fragments issued before the copies: solution 71 issues 36 of its 72 LDS reads,
+# two whole A fragments and four scalar reads of a third (kernel-512.asm 359–398).
+function reference_steady(::Val{2},o::ReferenceOperations;loads_before_copies=2)
+    0<=loads_before_copies<=o.rows+o.columns ||
+        throw(ArgumentError("operand loads before copies must lie within one phase's loads"))
+    nextwrites=shared_writes(o,1,1)
+    writes=length(nextwrites); first_write_phase=max(0,o.phases-writes); written=0
+    ops=PipelineOperation[]
+    for phase in 0:o.phases-1
+        loads=operand_loads(o,phase)
+        if phase==0
+            append!(ops,loads[1:loads_before_copies])
+            append!(ops,global_reads(o,1))
+            append!(ops,loads[loads_before_copies+1:end])
+        else
+            append!(ops,loads)
+        end
+        share=phase<first_write_phase ? 0 : phase<o.phases-1 ? 1 : writes-written
+        append!(ops,nextwrites[written+1:written+share])
+        written+=share
+        append!(ops,matrix_updates(o,phase))
+        push!(ops,FinishOperandPhase{phase,0}())
+    end
+    push!(ops,SharedRendezvous(PublishShared{1,1}(),ReleaseShared{0}()))
+    Tuple(ops)
+end
+
+"""Preserve copy/update and shared-reuse cadence using compiler-only IR operations.
+
+Every global copy and every rendezvous that releases shared storage is enclosed
+by compiler boundaries, which keeps copies in issue order so the first shared
+write waits for the first copy only. Every maximal run of shared writes is
+enclosed as a whole; publication is preceded by a boundary.
+"""
 function constrain_pipeline_cadence(schedule::PipelineSchedule)
     ops=PipelineOperation[]
-    firstwrite=findfirst(x->x isa WriteShared,schedule.steady)
-    lastwrite=findlast(x->x isa WriteShared,schedule.steady)
-    for (i,op) in enumerate(schedule.steady)
-        bracket=op isa Union{ReadGlobal,ReleaseShared}
-        (bracket || i==firstwrite || op isa PublishShared) && push!(ops,CompilerBoundary())
+    boundary!()=(isempty(ops) || !(last(ops) isa CompilerBoundary)) && push!(ops,CompilerBoundary())
+    steady=schedule.steady
+    shared_write(i)=1<=i<=length(steady) && steady[i] isa WriteShared
+    for (i,op) in enumerate(steady)
+        bracket=op isa ReadGlobal || releases_shared(op)
+        (bracket || (shared_write(i) && !shared_write(i-1)) || publishes_shared(op)) && boundary!()
         push!(ops,op)
-        (bracket || i==lastwrite) && push!(ops,CompilerBoundary())
+        (bracket || (shared_write(i) && !shared_write(i+1))) && boundary!()
     end
     constrained=PipelineSchedule(schedule.prologue,Tuple(ops),schedule.drain,
         schedule.phases,schedule.rows,schedule.columns,schedule.operand_slots,
@@ -95,6 +193,7 @@ end
 # This simulator is a generator-time proof, not GPU code or runtime state.
 # Readiness covers every subgroup: ReleaseShared emits a workgroup rendezvous,
 # and is legal only after all subgroup-local operand reads in the common program.
+# Shared state is keyed by PHYSICAL buffer.
 mutable struct PipelineProof
     global_live::Dict{Tuple{Symbol,Int},Int}
     pending::Dict{Int,Tuple{Int,Set{Tuple{Symbol,Int}}}}
@@ -105,102 +204,112 @@ mutable struct PipelineProof
     products::Set{NTuple{4,Int}}
 end
 PipelineProof()=PipelineProof(Dict(),Dict(),Dict(),Set(),Dict(),Set(),Set())
-_schedule_error(message)=throw(ArgumentError("invalid pipeline schedule: "*message))
-_copy_count(s,op)=op===:A ? s.copies_a : op===:B ? s.copies_b : _schedule_error("unknown logical operand")
-_fragment_count(s,op)=op===:A ? s.rows : op===:B ? s.columns : _schedule_error("unknown logical operand")
-_valid_copy(s,op,i)=0<=i<_copy_count(s,op) || _schedule_error("copy index outside operand")
-_valid_buffer(s,b)=0<=b<s.shared_buffers || _schedule_error("shared buffer index outside budget")
-_valid_slot(s,slot)=0<=slot<s.operand_slots || _schedule_error("operand slot outside budget")
+schedule_error(message)=throw(ArgumentError("invalid pipeline schedule: "*message))
+copy_count(s,op)=op===:A ? s.copies_a : op===:B ? s.copies_b : schedule_error("unknown logical operand")
+fragment_count(s,op)=op===:A ? s.rows : op===:B ? s.columns : schedule_error("unknown logical operand")
+check_copy(s,op,i)=0<=i<copy_count(s,op) || schedule_error("copy index outside operand")
+check_buffer(s,b)=0<=b<s.shared_buffers || schedule_error("shared buffer index outside budget")
+check_slot(s,slot)=0<=slot<s.operand_slots || schedule_error("operand slot outside budget")
 
-_prove_operation!(p,s,::CompilerBoundary,tile,next)=nothing
+prove_operation!(p,s,::CompilerBoundary,tile,next)=nothing
 
-function _prove_operation!(p,s,::ReadGlobal{O,C,T},tile,next) where {O,C,T}
-    _valid_copy(s,O,C)
-    T in (0,1) && (T==0 || next) || _schedule_error("phantom next-tile fetch in drain")
+function prove_operation!(p,s,::ReadGlobal{O,C,T},tile,next) where {O,C,T}
+    check_copy(s,O,C)
+    T in (0,1) && (T==0 || next) || schedule_error("phantom next-tile fetch in drain")
     key=(O,C)
-    haskey(p.global_live,key) && _schedule_error("global register slot overwritten before shared store consumed it")
+    haskey(p.global_live,key) && schedule_error("global register slot overwritten before shared store consumed it")
     p.global_live[key]=tile+T
 end
-function _prove_operation!(p,s,::WriteShared{O,C,B,T},tile,next) where {O,C,B,T}
-    _valid_copy(s,O,C); _valid_buffer(s,B)
-    T in (0,1) && (T==0 || next) || _schedule_error("next-tile store in drain")
-    target=tile+T
-    get(p.global_live,(O,C),-1)==target || _schedule_error("shared store has no matching global value")
-    if haskey(p.published,B)
-        (B,p.published[B]) in p.released || _schedule_error("shared overwrite before all-subgroup release barrier")
+function prove_operation!(p,s,::WriteShared{O,C,B,T},tile,next) where {O,C,B,T}
+    check_copy(s,O,C); check_buffer(s,B)
+    T in (0,1) && (T==0 || next) || schedule_error("next-tile store in drain")
+    target=tile+T; buffer=physical_buffer(s.shared_buffers,tile,B)
+    get(p.global_live,(O,C),-1)==target || schedule_error("shared store has no matching global value")
+    if haskey(p.published,buffer)
+        (buffer,p.published[buffer]) in p.released || schedule_error("shared overwrite before all-subgroup release barrier")
     end
-    oldtarget,done=get!(p.pending,B) do
+    oldtarget,done=get!(p.pending,buffer) do
         (target,Set{Tuple{Symbol,Int}}())
     end
-    oldtarget==target || _schedule_error("shared stores from different tiles overlap")
-    (O,C) in done && _schedule_error("duplicate shared store")
+    oldtarget==target || schedule_error("shared stores from different tiles overlap")
+    (O,C) in done && schedule_error("duplicate shared store")
     push!(done,(O,C));delete!(p.global_live,(O,C))
 end
-function _prove_operation!(p,s,::PublishShared{B,T},tile,next) where {B,T}
-    _valid_buffer(s,B)
-    T in (0,1) && (T==0 || next) || _schedule_error("next-tile publish in drain")
-    haskey(p.pending,B) || _schedule_error("publish without shared writes")
-    target,done=p.pending[B]
-    target==tile+T && length(done)==s.copies_a+s.copies_b || _schedule_error("incomplete shared publication")
-    p.published[B]=target;delete!(p.pending,B)
+function prove_operation!(p,s,::PublishShared{B,T},tile,next) where {B,T}
+    check_buffer(s,B)
+    T in (0,1) && (T==0 || next) || schedule_error("next-tile publish in drain")
+    buffer=physical_buffer(s.shared_buffers,tile,B)
+    haskey(p.pending,buffer) || schedule_error("publish without shared writes")
+    target,done=p.pending[buffer]
+    target==tile+T && length(done)==s.copies_a+s.copies_b || schedule_error("incomplete shared publication")
+    p.published[buffer]=target;delete!(p.pending,buffer)
 end
-function _prove_operation!(p,s,::LoadOperand{O,P,F,S,B},tile,next) where {O,P,F,S,B}
-    _valid_slot(s,S);_valid_buffer(s,B)
-    0<=P<s.phases && 0<=F<_fragment_count(s,O) || _schedule_error("fragment coordinate outside tile")
-    get(p.published,B,-1)==tile || _schedule_error("operand read before matching tile publication")
-    (B,tile) in p.released && _schedule_error("operand read after shared release")
+function prove_operation!(p,s,::LoadOperand{O,P,F,S,B},tile,next) where {O,P,F,S,B}
+    check_slot(s,S);check_buffer(s,B)
+    0<=P<s.phases && 0<=F<fragment_count(s,O) || schedule_error("fragment coordinate outside tile")
+    buffer=physical_buffer(s.shared_buffers,tile,B)
+    get(p.published,buffer,-1)==tile || schedule_error("operand read before matching tile publication")
+    (buffer,tile) in p.released && schedule_error("operand read after shared release")
     key=(O,S,F)
-    haskey(p.fragments,key) && _schedule_error("operand register slot overwritten before last matrix consumer")
+    haskey(p.fragments,key) && schedule_error("operand register slot overwritten before last matrix consumer")
     read=(tile,O,P,F)
-    read in p.reads && _schedule_error("duplicate operand read")
+    read in p.reads && schedule_error("duplicate operand read")
     p.fragments[key]=(tile,P);push!(p.reads,read)
 end
-function _prove_operation!(p,s,::MatrixUpdate{P,I,J,S},tile,next) where {P,I,J,S}
-    _valid_slot(s,S)
-    0<=P<s.phases && 0<=I<s.rows && 0<=J<s.columns || _schedule_error("matrix product outside tile")
+function prove_operation!(p,s,::MatrixUpdate{P,I,J,S},tile,next) where {P,I,J,S}
+    check_slot(s,S)
+    0<=P<s.phases && 0<=I<s.rows && 0<=J<s.columns || schedule_error("matrix product outside tile")
     get(p.fragments,(:A,S,I),(-1,-1))==(tile,P) &&
-        get(p.fragments,(:B,S,J),(-1,-1))==(tile,P) || _schedule_error("matrix update uses unavailable operand phase")
+        get(p.fragments,(:B,S,J),(-1,-1))==(tile,P) || schedule_error("matrix update uses unavailable operand phase")
     product=(tile,P,I,J)
-    product in p.products && _schedule_error("duplicate matrix product")
+    product in p.products && schedule_error("duplicate matrix product")
     push!(p.products,product)
 end
-function _prove_operation!(p,s,::FinishOperandPhase{P,S},tile,next) where {P,S}
-    _valid_slot(s,S)
+function prove_operation!(p,s,::FinishOperandPhase{P,S},tile,next) where {P,S}
+    check_slot(s,S)
     all((tile,P,i,j) in p.products for j in 0:s.columns-1 for i in 0:s.rows-1) ||
-        _schedule_error("operand slot released before all matrix products consumed it")
-    for op in (:A,:B),i in 0:_fragment_count(s,op)-1
+        schedule_error("operand slot released before all matrix products consumed it")
+    for op in (:A,:B),i in 0:fragment_count(s,op)-1
         key=(op,S,i)
-        get(p.fragments,key,(-1,-1))==(tile,P) || _schedule_error("phase finish has no live operand slot")
+        get(p.fragments,key,(-1,-1))==(tile,P) || schedule_error("phase finish has no live operand slot")
         delete!(p.fragments,key)
     end
 end
-function _prove_operation!(p,s,::ReleaseShared{B},tile,next) where B
-    _valid_buffer(s,B)
-    get(p.published,B,-1)==tile || _schedule_error("release has no matching shared tile")
-    all((tile,op,phase,i) in p.reads for op in (:A,:B) for phase in 0:s.phases-1 for i in 0:_fragment_count(s,op)-1) ||
-        _schedule_error("shared release before all participating subgroup reads")
-    (B,tile) in p.released && _schedule_error("duplicate shared release")
-    push!(p.released,(B,tile))
+function prove_operation!(p,s,::ReleaseShared{B},tile,next) where B
+    check_buffer(s,B)
+    buffer=physical_buffer(s.shared_buffers,tile,B)
+    get(p.published,buffer,-1)==tile || schedule_error("release has no matching shared tile")
+    all((tile,op,phase,i) in p.reads for op in (:A,:B) for phase in 0:s.phases-1 for i in 0:fragment_count(s,op)-1) ||
+        schedule_error("shared release before all participating subgroup reads")
+    (buffer,tile) in p.released && schedule_error("duplicate shared release")
+    push!(p.released,(buffer,tile))
 end
-function _prove_tile_complete(p,s,tile)
+function prove_operation!(p,s,::SharedRendezvous{E},tile,next) where E
+    check_rendezvous(E)
+    foreach(effect->prove_operation!(p,s,effect,tile,next),E)
+end
+function prove_tile_complete(p,s,tile)
     all((tile,phase,i,j) in p.products for phase in 0:s.phases-1 for j in 0:s.columns-1 for i in 0:s.rows-1) ||
-        _schedule_error("tile has missing matrix products")
-    isempty(p.fragments) || _schedule_error("operand slots remain live at tile boundary")
-    isempty(p.global_live) || _schedule_error("unconsumed global register values at tile boundary")
-    isempty(p.pending) || _schedule_error("unpublished shared writes at tile boundary")
+        schedule_error("tile has missing matrix products")
+    isempty(p.fragments) || schedule_error("operand slots remain live at tile boundary")
+    isempty(p.global_live) || schedule_error("unconsumed global register values at tile boundary")
+    isempty(p.pending) || schedule_error("unpublished shared writes at tile boundary")
 end
 
-"Validate one-tile drain and repeated steady-state execution, including slot reuse."
+"""Validate one-tile drain and repeated steady-state execution, including slot reuse.
+
+Tile counts cover two full rotations of the shared buffers, so the drain runs
+from every physical buffer after every steady predecessor."""
 function validate_pipeline_schedule(s::PipelineSchedule)
     all(>(0),(s.phases,s.rows,s.columns,s.operand_slots,s.shared_buffers,s.copies_a,s.copies_b)) ||
-        _schedule_error("budgets and dimensions must be positive")
-    for tiles in (1,3)
+        schedule_error("budgets and dimensions must be positive")
+    for tiles in 1:2*s.shared_buffers+1
         p=PipelineProof()
-        foreach(op->_prove_operation!(p,s,op,0,false),s.prologue)
+        foreach(op->prove_operation!(p,s,op,0,false),s.prologue)
         for tile in 0:tiles-1
             ops=tile==tiles-1 ? s.drain : s.steady
-            foreach(op->_prove_operation!(p,s,op,tile,tile<tiles-1),ops)
-            _prove_tile_complete(p,s,tile)
+            foreach(op->prove_operation!(p,s,op,tile,tile<tiles-1),ops)
+            prove_tile_complete(p,s,tile)
         end
     end
     true
@@ -209,17 +318,25 @@ end
 # All callbacks below execute at GENERATION time. Returned GPU AST contains no
 # callback closures. The matrix callback maps logical operand roles to physical
 # atom roles; no native register ownership appears in the shared schedule.
-emit_pipeline_operation(::CompilerBoundary,e)=:(KI.compiler_phase_boundary())
-emit_pipeline_operation(::ReadGlobal{O,C,T},e) where {O,C,T}=e.read_global(O,C,T)
-emit_pipeline_operation(::WriteShared{O,C,B,T},e) where {O,C,B,T}=e.write_shared(O,C,B,T)
-emit_pipeline_operation(::LoadOperand{O,P,F,S,B},e) where {O,P,F,S,B}=e.load_operand(O,P,F,S,B)
-emit_pipeline_operation(::MatrixUpdate{P,I,J,S},e) where {P,I,J,S}=e.matrix_update(P,I,J,S)
-emit_pipeline_operation(::FinishOperandPhase{P,S},e) where {P,S}=e.phase_boundary(P,S)
-emit_pipeline_operation(::PublishShared,e)=:(KI.barrier(KI.LOCAL_MEM_FENCE))
-emit_pipeline_operation(::ReleaseShared,e)=:(KI.barrier(KI.LOCAL_MEM_FENCE))
-emit_pipeline_operations(ops,e)=Expr(:block,(emit_pipeline_operation(op,e) for op in ops)...)
+# `buffer` maps a rotation-relative buffer to the physical one.
+emit_pipeline_operation(::CompilerBoundary,e,buffer)=:(KI.compiler_phase_boundary())
+emit_pipeline_operation(::ReadGlobal{O,C,T},e,buffer) where {O,C,T}=e.read_global(O,C,T)
+emit_pipeline_operation(::WriteShared{O,C,B,T},e,buffer) where {O,C,B,T}=e.write_shared(O,C,buffer(B),T)
+emit_pipeline_operation(::LoadOperand{O,P,F,S,B},e,buffer) where {O,P,F,S,B}=e.load_operand(O,P,F,S,buffer(B))
+emit_pipeline_operation(::MatrixUpdate{P,I,J,S},e,buffer) where {P,I,J,S}=e.matrix_update(P,I,J,S)
+emit_pipeline_operation(::FinishOperandPhase{P,S},e,buffer) where {P,S}=e.phase_boundary(P,S)
+emit_pipeline_operation(::Union{PublishShared,ReleaseShared,SharedRendezvous},e,buffer)=:(KI.barrier(KI.LOCAL_MEM_FENCE))
+emit_pipeline_operations(ops,e,buffer)=Expr(:block,(emit_pipeline_operation(op,e,buffer) for op in ops)...)
 
 """Lower an exact-tile pipeline into the existing kernel's `kstart`, `K`, `k0` scope.
+
+With several shared buffers the loop carries the current tile's physical buffer
+in `pipeline_buffer` and rotates it after every tile, as Tensile does with
+ExpandPointerSwap=0. Emitters receive physical buffers: integers, or a uniform
+runtime expression of `pipeline_buffer`. Solution 71's ExpandPointerSwap=1 form
+(steady state unrolled once per buffer with constant offsets) is not used: on
+gfx1151 it kept every buffer's loop-invariant LDS addresses live and spilled
+384 VGPRs, accumulators included, inside the loop.
 
 The caller must select a qualified compiler phase-boundary implementation before
 claiming a bounded operand-slot plan. This generator does not inspect disassembly
@@ -228,16 +345,32 @@ or convert scheduling hints into synchronization.
 function pipeline_body(schedule::PipelineSchedule,BK::Integer,I::Type{<:Integer},emitters)
     0<BK<=typemax(I) || throw(ArgumentError("pipeline K tile must fit the index type"))
     validate_pipeline_schedule(schedule)
-    prologue=emit_pipeline_operations(schedule.prologue,emitters)
-    steady=emit_pipeline_operations(schedule.steady,emitters)
-    drain=emit_pipeline_operations(schedule.drain,emitters)
-    quote
+    n=schedule.shared_buffers
+    current=n==1 ? 0 : :pipeline_buffer
+    lower(ops,tile)=emit_pipeline_operations(ops,emitters,b->physical_buffer(n,tile,b,I))
+    prologue=lower(schedule.prologue,0)
+    steady=lower(schedule.steady,current)
+    drain=lower(schedule.drain,current)
+    n==1 && return quote
         k0=kstart
         if k0<K
             $prologue
             while k0+$I($BK)<K
                 $steady
                 k0+=$I($BK)
+            end
+            $drain
+        end
+    end
+    quote
+        k0=kstart
+        if k0<K
+            $prologue
+            pipeline_buffer=$I(0)
+            while k0+$I($BK)<K
+                $steady
+                k0+=$I($BK)
+                pipeline_buffer=$(physical_buffer(n,:pipeline_buffer,1,I))
             end
             $drain
         end

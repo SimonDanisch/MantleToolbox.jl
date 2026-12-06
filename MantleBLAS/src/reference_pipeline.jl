@@ -3,40 +3,39 @@
 # at generation time. No backend opcode or physical fragment is exposed here.
 function reference_pipeline_body(plan, LA, LB, VA, VB, TA, TB, NA, NB, AI,
                                  phase_boundary::Expr)
-    cfg=plan_config(plan);p=params(cfg);I=p.I
-    p.EXACT && p.ST==1 && p.KA in (1,2) && (p.STM,p.STN)==(4,4) ||
-        throw(UnsupportedPlan("reference pipeline lowering requires exact one-buffer K16/K32 four-by-four atoms"))
+    cfg=plan_config(plan);p=params(cfg);I=p.I;buffers=pipeline_params(plan.pipeline).buffers
+    p.EXACT && p.ST==buffers && p.KA in (1,2) && (p.STM,p.STN)==(4,4) ||
+        throw(UnsupportedPlan("reference pipeline lowering requires exact K16/K32 four-by-four atoms and matching shared buffers"))
     mapped_matrix(plan) || throw(UnsupportedPlan("reference pipeline requires mapped matrix operands"))
     copies_a=planned_copy_program(plan,:A,LA,VA ? :vec : :plain,TA,NA,AI)
     copies_b=planned_copy_program(plan,:B,LB,VB ? :vec : :plain,TB,NB,AI)
-    schedule=reference_pipeline_schedule(phases=p.KA,copies_a=length(copies_a.fetches),
+    schedule=reference_pipeline_schedule(phases=p.KA,buffers=buffers,copies_a=length(copies_a.fetches),
                                          copies_b=length(copies_b.fetches))
+    storage=plan_placement(plan);sw=sharedwidth(cfg)
     choose(op)=op===:A ? copies_a : copies_b
     read_global(op,copy,tile)=quote
         kf=$(traversal_source_k(plan,:(k0+$I($(tile*bk(cfg))))))
         $(choose(op).fetches[copy+1])
     end
-    write_shared(op,copy,buffer,tile)=begin
-        buffer==0 || throw(UnsupportedPlan("reference lowering has one shared buffer"))
-        quote
-            off=$I(0)
-            $(choose(op).stores[copy+1])
-        end
+    write_shared(op,copy,buffer,tile)=quote
+        off=$(shared_offset_code(storage,op,buffer,buffers,I;unit=sw))
+        $(choose(op).stores[copy+1])
     end
     load_operand(op,phase,fragment,slot,buffer)=begin
-        slot==buffer==0 || throw(UnsupportedPlan("reference lowering has one operand slot and shared buffer"))
+        slot==0 || throw(UnsupportedPlan("reference lowering has one operand slot"))
         name=Symbol(:pipeline_,op,:_,fragment)
+        base=shared_offset_code(storage,op,buffer,buffers,I)
         if op===:A
             layout=QuoteNode(reference_operand_layout(plan.copy_a.destination,:A))
             quote
-                operand_map=MatrixMemoryMap($layout,(s%$I(2),$I($fragment),$I($phase)),$I(0))
+                operand_map=MatrixMemoryMap($layout,(s%$I(2),$I($fragment),$I($phase)),$base)
                 $name=KI.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixB},
                     Mantle.retype_pointer(Float16,pointer(sA)),operand_map)
             end
         else
             layout=QuoteNode(reference_operand_layout(plan.copy_b.destination,:B))
             quote
-                operand_map=MatrixMemoryMap($layout,(s÷$I(2),$I($fragment),$I($phase)),$I(0))
+                operand_map=MatrixMemoryMap($layout,(s÷$I(2),$I($fragment),$I($phase)),$base)
                 $name=KI.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixA},
                     Mantle.retype_pointer(Float16,pointer(sB)),operand_map)
             end

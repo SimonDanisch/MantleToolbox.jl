@@ -1,9 +1,23 @@
 # A bounded recipe is selected from its pipeline semantics, not backend identity.
 function bounded_reference_pipeline(plan)
     p=params(plan_config(plan)); pp=pipeline_params(plan.pipeline)
-    mapped_matrix(plan) && p.EXACT && p.ST==1 && p.KA in (1,2) &&
+    mapped_matrix(plan) && p.EXACT && p.ST in (1,2) && p.KA in (1,2) &&
         (p.STM,p.STN,p.WM,p.WN)==(4,4,2,2) &&
-        pp==(;buffers=1,phases=p.KA,operand_slots=1,prefetch=true)
+        pp==(;buffers=p.ST,phases=p.KA,operand_slots=1,prefetch=true)
+end
+
+validate_shared_placement(plan,::Tuple)=true
+# Only the reference pipeline lowering addresses buffers through explicit bases.
+function validate_shared_placement(plan,arena::SharedArena)
+    cfg=plan_config(plan); sw=sharedwidth(cfg)
+    check_shared_arena(arena)
+    bounded_reference_pipeline(plan) ||
+        throw(UnsupportedPlan("an explicit shared arena requires the bounded reference pipeline lowering"))
+    shared_buffer_count(arena)==params(cfg).ST ||
+        throw(UnsupportedPlan("a shared arena must place exactly one region per pipeline buffer"))
+    arena_elements(arena)%sw==0 && all(x->x%sw==0,(shared_offset(arena,op,i) for op in (:A,:B),i in 0:shared_buffer_count(arena)-1)) ||
+        throw(UnsupportedPlan("shared arena offsets must be whole storage vectors"))
+    true
 end
 
 "Check every invariant required by the current opaque matrix-load lowering."
@@ -26,6 +40,7 @@ function validate_plan(plan::GemmPlan)
     validate_traversal(plan)
     all(n->n>0 && n%sharedwidth(cfg)==0,plan_storage(plan)) ||
         throw(ArgumentError("shared storage extents must contain whole storage vectors"))
+    validate_shared_placement(plan,plan_placement(plan))
     if !mapped_matrix(plan)
         plan_storage(plan)==(smem_len(cfg,:A)*sharedwidth(cfg),smem_len(cfg,:B)*sharedwidth(cfg)) ||
             throw(UnsupportedPlan("opaque matrix lowering requires its original shared allocation"))
@@ -53,9 +68,39 @@ function validate_plan(plan::GemmPlan)
             dst%chunk==0 && all(j->destination_offset(copy,t,v+j,rep)==dst+j,0:chunk-1) ||
                 throw(UnsupportedPlan("copy destination scatters within a shared vector"))
         end
+        repetition_offsets(copy,sw)
     end
     true
 end
+
+# A flat runtime-strided source is linear in its coordinates, so a uniform
+# coordinate delta is a workgroup-uniform element offset.
+linear_source(::Layout{S,D}) where {S,D} = S isa Tuple && all(x->x isa Integer,S)
+linear_source(source) = false
+function uniform_delta(f,threads)
+    deltas=Set(f(t) for t in 0:threads-1)
+    length(deltas)==1 || throw(UnsupportedPlan("copy repetitions do not differ uniformly across the workgroup"))
+    only(deltas)
+end
+"""Generation-time proof for a `bases=:shared` copy: per repetition, the logical
+coordinate delta from repetition 0 and, for every stored shared vector of `sw`
+elements, the destination delta in whole vectors. Every thread must agree."""
+function shared_repetition_offsets(copy,sw)
+    linear_source(copy.source) || throw(UnsupportedPlan("shared copy bases require a linear source layout"))
+    threads,values,repeats=map(_layout_size,layout_shape(copy.map.layout))
+    chunk=min(copy_width(copy),sw)
+    chunk==sw || throw(UnsupportedPlan("shared copy bases require whole shared-vector stores"))
+    map(0:repeats-1) do rep
+        coordinate=uniform_delta(t->copy.map(t,0,rep).-copy.map(t,0,0),threads)
+        destination=map(Tuple(0:chunk:values-1)) do value
+            delta=uniform_delta(t->destination_offset(copy,t,value,rep)-destination_offset(copy,t,0,0),threads)
+            delta%sw==0 || throw(UnsupportedPlan("shared copy destinations must differ by whole shared vectors"))
+            delta÷sw
+        end
+        (;coordinate,destination)
+    end
+end
+repetition_offsets(copy,sw)=copy_bases(copy)===:shared ? shared_repetition_offsets(copy,sw) : nothing
 
 # The plan's coordinate map, runtime source layout and static shared layout are
 # consumed here. No staging address comes from Config's old thread equations.
@@ -67,14 +112,22 @@ function planned_copy_program(plan, op, cont, mode, Tg, narrow, AI=Int64)
     s,X=op===:A ? (:sA,:A) : (:sB,:B)
     xo,xr,xk,r0,RT=op===:A ? (:ao,:ar,:ac,:tm,:M) : (:bo,:bc,:br,:tn,:N)
     setup=quote end; fetches=Expr[]; stores=Expr[]
+    offsets=repetition_offsets(copy,sw)
+    firstlo=Symbol(op,mode,:planlo,0); firstsi=Symbol(op,mode,:plansi,0,:_,0)
     for rep in 0:domain[3]-1
         fetch=quote end; store=quote end
         lo=Symbol(op,mode,:planlo,rep); vals=Symbol(op,mode,:planvalues,rep)
-        # Host proof established the byte range; truncation carries that proof
-        # without introducing a redundant device-side conversion exception.
-        push!(setup.args,:($lo = $(narrow ? :((source_offset($cp,tid,$I(0),$I($rep),($AI($xr),$AI($xk)))*$AI($(sizeof(Tg)))) % UInt32) : :(source_offset($cp,tid,$I(0),$I($rep),($AI($xr),$AI($xk)))*$AI($(sizeof(Tg)))))))
+        if offsets===nothing || rep==0
+            # Host proof established the byte range; truncation carries that proof
+            # without introducing a redundant device-side conversion exception.
+            push!(setup.args,:($lo = $(narrow ? :((source_offset($cp,tid,$I(0),$I($rep),($AI($xr),$AI($xk)))*$AI($(sizeof(Tg)))) % UInt32) : :(source_offset($cp,tid,$I(0),$I($rep),($AI($xr),$AI($xk)))*$AI($(sizeof(Tg)))))))
+            lane,uniform=lo,()
+        else
+            dr,dk=offsets[rep+1].coordinate
+            lane,uniform=firstlo,(:($AI($dr)*$AI($xr)+$AI($dk)*$AI($xk)),)
+        end
         if mode===:vec
-            ptr=:(pointer($X,$AI($xo)+$AI($r0)*$AI($xr)+$AI(kf)*$AI($xk))+$lo)
+            ptr=:(pointer($X,+($AI($xo),$AI($r0)*$AI($xr),$AI(kf)*$AI($xk),$(uniform...)))+$lane)
             if V*sizeof(Tg)==8 && Tg===Float16
                 push!(fetch.args,:($vals=(tosmem($(stagingtype(cfg)),plan_load8($ptr)),)))
             else
@@ -84,7 +137,9 @@ function planned_copy_program(plan, op, cont, mode, Tg, narrow, AI=Int64)
         end
         for w in 0:W-1
             si=Symbol(op,mode,:plansi,rep,:_,w); v=Symbol(op,mode,:planv,rep,:_,w)
-            push!(setup.args,:($si=$I(1)+destination_offset($cp,tid,$I($(w*chunk)),$I($rep))÷$I($sw)))
+            push!(setup.args,offsets===nothing || rep==w==0 ?
+                :($si=$I(1)+destination_offset($cp,tid,$I($(w*chunk)),$I($rep))÷$I($sw)) :
+                :($si=$firstsi+$I($(offsets[rep+1].destination[w+1]))))
             if mode===:vec
                 push!(fetch.args,:($v=$vals[$(w+1)]))
             else
@@ -142,6 +197,7 @@ struct PlannedGemmKernel{Plan,NarrowA,NarrowB,AddressIndex} <: Function end
         multiply_body=mapped_matrix(P) ? mapped_multiply_body(P) : nothing,
         epilogue_body=mapped_matrix(P) ? mapped_epilogue_body(P,AI) : nothing,
         shared_lengths=(plan_smem_len(P,:A),plan_smem_len(P,:B)),scratch_size=plan_scratch_bytes(P),
+        allocation_body=shared_allocation(plan_placement(P),cfg),
         kloop_body=bounded_reference_pipeline(P) ? reference_pipeline_body(P,LA,LB,VA,VB,eltype(A),eltype(B),NA,NB,AI,:(KI.compiler_phase_boundary())) : nothing)
     quote
         $(statics...)

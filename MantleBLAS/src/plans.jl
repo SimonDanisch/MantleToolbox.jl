@@ -19,6 +19,66 @@ TraversalPlan(; group=1, stagger=0, stagger_stride=0) = TraversalPlan{group,stag
 
 traversal_params(::TraversalPlan{G,S,D}) where {G,S,D} = (;group=G,stagger=S,stagger_stride=D)
 
+"""One shared allocation holding every operand buffer at explicit ELEMENT offsets.
+
+`extents=(a,b)` are one buffer's A and B tile elements and `bases[i]=(a,b)` place
+buffer `i-1`. Construction proves every region lies inside `elements` and that no
+two regions overlap, since all buffers of a rotating pipeline are live at once.
+A plan without an arena keeps separate A and B allocations, each holding its
+buffers contiguously.
+"""
+struct SharedArena{Elements,Extents,Bases} end
+function SharedArena(elements::Integer,extents::NTuple{2,Integer},bases::Tuple)
+    arena=SharedArena{Int(elements),map(Int,extents),map(b->map(Int,b),bases)}()
+    check_shared_arena(arena)
+    arena
+end
+arena_elements(::SharedArena{E}) where E = E
+shared_buffer_count(::SharedArena{E,X,B}) where {E,X,B} = length(B)
+storage_extents(extents::Tuple) = extents
+storage_extents(::SharedArena{E,X}) where {E,X} = X
+shared_elements(extents::Tuple,buffers) = buffers*sum(extents)
+shared_elements(arena::SharedArena,buffers) = arena_elements(arena)
+operand_index(op) = op===:A ? 1 : op===:B ? 2 : throw(ArgumentError("operand must be :A or :B"))
+function check_shared_arena(::SharedArena{E,X,B}) where {E,X,B}
+    X isa NTuple{2,Int} && all(>(0),X) && B isa Tuple && !isempty(B) &&
+        all(b->b isa NTuple{2,Int},B) || throw(ArgumentError("arena needs positive A/B extents and an (A,B) base per buffer"))
+    regions=[(b[i],b[i]+X[i]) for b in B for i in 1:2]
+    all(r->0<=r[1] && r[2]<=E,regions) || throw(ArgumentError("shared arena region outside the allocation"))
+    sort!(regions)
+    all(i->regions[i][2]<=regions[i+1][1],1:length(regions)-1) ||
+        throw(ArgumentError("shared arena regions overlap"))
+    true
+end
+
+"""Tensile's two-buffer placement (SolutionStructs.py 4108–4124): A, then B, and the
+second buffer at the next power of two, so switching buffers toggles one address bit."""
+function pointer_swap_arena(extents::NTuple{2,Integer})
+    a,b=extents; block=nextpow(2,a+b)
+    SharedArena(block+a+b,extents,((0,a),(block,block+a)))
+end
+
+# Element offset of operand `op`'s tile in physical shared buffer `buffer`.
+shared_offset(extents::Tuple,op,buffer::Integer) = buffer*extents[operand_index(op)]
+shared_offset(::SharedArena{E,X,B},op,buffer::Integer) where {E,X,B} = B[buffer+1][operand_index(op)]
+"""Generated offset, in units of `unit` elements, of `op`'s tile in physical `buffer`.
+A runtime buffer selects among every buffer's constant offset."""
+function shared_offset_code(storage,op,buffer::Integer,buffers,I;unit=1)
+    0<=buffer<buffers || throw(UnsupportedPlan("shared buffer outside the pipeline's buffers"))
+    offset=shared_offset(storage,op,buffer)
+    offset%unit==0 || throw(UnsupportedPlan("shared offset is not a whole storage unit"))
+    :($I($(offset÷unit)))
+end
+shared_offset_code(storage,op,buffer::Union{Symbol,Expr},buffers,I;unit=1) =
+    foldr((b,rest)->:(ifelse($buffer==$I($b),$(shared_offset_code(storage,op,b,buffers,I;unit)),$rest)),0:buffers-2;
+          init=shared_offset_code(storage,op,buffers-1,buffers,I;unit))
+# Separate operand allocations are gemm_body's default; an arena replaces them.
+shared_allocation(::Tuple,cfg) = nothing
+shared_allocation(arena::SharedArena,cfg) = quote
+    sA=KI.localmemory($(smemtype(cfg)),Val(($(arena_elements(arena)÷sharedwidth(cfg)),)))
+    sB=sA
+end
+
 struct GemmPlan{Config,A,B,Matrix,Pipeline,Traversal,Storage}
     copy_a::A
     copy_b::B
@@ -27,7 +87,8 @@ struct GemmPlan{Config,A,B,Matrix,Pipeline,Traversal,Storage}
     traversal::Traversal
 end
 plan_config(::GemmPlan{C}) where C = C
-plan_storage(::GemmPlan{C,A,B,M,P,T,S}) where {C,A,B,M,P,T,S} = S
+plan_placement(::GemmPlan{C,A,B,M,P,T,S}) where {C,A,B,M,P,T,S} = S
+plan_storage(plan) = storage_extents(plan_placement(plan))
 plan_smem_len(plan,op) = plan_storage(plan)[op===:A ? 1 : 2]÷sharedwidth(plan_config(plan))
 function GemmPlan(cfg::Type{<:Config}, a::CopyPlan, b::CopyPlan;
                   matrix=MatrixPlan(atomof(cfg);replication=(params(cfg).STM,params(cfg).STN,params(cfg).KA)),
@@ -73,10 +134,17 @@ struct UnsupportedPlan <: Exception
 end
 Base.showerror(io::IO,e::UnsupportedPlan)=print(io,"unsupported GEMM plan: ",e.reason)
 
-"Exact reference memory maps and matrix/pipeline requirements; not an approximation."
-function reference_plan(; depth=32, buffers=1, group=8, stagger=depth==32 ? 32 : 0, exact=true)
-    buffers==1 || throw(UnsupportedPlan("reference double-buffer placement requires explicit storage offsets"))
+"""Exact reference memory maps and matrix/pipeline requirements; not an approximation.
+
+Recipes: K16 one buffer (rocBLAS solution 55), K32 one buffer (99) and K32 two
+buffers (71). Defaults for tile order and K stagger follow the same solutions;
+the two-buffer recipe places both buffers in Tensile's shared arena."""
+function reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
+                        stagger=(depth,buffers)==(32,1) ? 32 : 0, exact=true)
     depth in (16,32) || throw(ArgumentError("reference depth must be 16 or 32"))
+    buffers==1 || (buffers,depth)==(2,32) ||
+        throw(UnsupportedPlan("reference shared double buffering exists only for the K32 recipe"))
+    buffers==1 || exact || throw(UnsupportedPlan("reference shared double buffering requires exact tiles"))
     cfg=Config{Coop,4,4,2,2,depth÷16,(0,1),exact,group,Int32,Pipeline{buffers,true,true}}
     base=GemmPlan(cfg)
     width=depth÷4
@@ -85,14 +153,18 @@ function reference_plan(; depth=32, buffers=1, group=8, stagger=depth==32 ? 32 :
     bmap=LogicalMap(Layout((((4,8),4),width,4),(((128*width,1),32),128,8)),(128,depth))
     shared_a=Layout((128,depth),(1,128))
     shared_b=compose_layout(BlockPad(64,8),Layout((128,depth),(depth,1)))
-    a=CopyPlan(amap,base.copy_a.source,shared_a;width=width,alignment_bytes=2width)
-    b=CopyPlan(bmap,base.copy_b.source,shared_b;width=width,alignment_bytes=2width)
+    # One-buffer recipes keep per-repetition copy offsets: shared bases moved eight
+    # address reloads into the K32 one-buffer loop on gfx1151 (unmeasured on GPU).
+    bases=buffers==2 ? :shared : :per_repetition
+    a=CopyPlan(amap,base.copy_a.source,shared_a;width=width,alignment_bytes=2width,bases)
+    b=CopyPlan(bmap,base.copy_b.source,shared_b;width=width,alignment_bytes=2width,bases)
     atom_a=LogicalMap(Layout((((16,2),(2,2)),16,4),(((4,0),(64,0)),128,1)),(128,16))
     atom_b=LogicalMap(Layout((((16,2),(2,2)),16,(2,2)),(((2,0),(0,32)),128,(1,64))),(128,16))
     atom_c=LogicalMap(Layout((((16,2),(2,2)),8,(4,(2,2))),
         (((4,256),(64,4096)),512,(1,(128,8192)))),(128,128))
+    extents=(128*depth,128*depth+8*(128*depth÷64))
     GemmPlan(cfg,a,b;matrix=MatrixPlan(Coop;replication=(4,4,depth÷16),orientation=:transpose_product,interleave=(4,2),ownership=(atom_a,atom_b,atom_c)),
         pipeline=PipelinePlan(buffers=buffers,phases=depth÷16,operand_slots=1,prefetch=exact),
         traversal=TraversalPlan(group=group,stagger=stagger,stagger_stride=stagger==0 ? 0 : 256),
-        storage_elements=(128*depth,128*depth+8*(128*depth÷64)))
+        storage_elements=buffers==1 ? extents : pointer_swap_arena(extents))
 end
