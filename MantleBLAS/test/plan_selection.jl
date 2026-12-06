@@ -13,8 +13,8 @@ mutable struct ProbeDevice <: Mantle.Device
     launches::Any
 end
 Mantle.caps(d::ProbeDevice)=d.limits
-Mantle.address_index_type(d::ProbeDevice)=d.address
-Mantle.supports_workgroup_bound(::Type{ProbeDevice})=true
+B.address_index_type(d::ProbeDevice)=d.address
+B.supports_workgroup_bound(::Type{ProbeDevice})=true
 Shaders.supports_coopmat_mapped(d::ProbeDevice,::Shaders.MatrixShape)=d.mapped
 Shaders.supports_compiler_phase_boundary(d::ProbeDevice)=d.phase
 struct ProbeArray{T,N} <: AbstractArray{T,N}
@@ -33,7 +33,7 @@ Mantle.gemmstrides(a::ProbeArray{T,2}) where T=(a,a.offset,a.steps...)
 Mantle.basealignment(a::ProbeArray)=a.alignment
 Mantle.KernelAbstractions.get_backend(a::ProbeArray)=a.device
 KI.allocate(d::ProbeDevice,::Type{T},dims::Tuple) where T=probe(T,dims,d)
-Mantle.runlaunches!(d::ProbeDevice,launches)=(d.launches=launches;nothing)
+B.launch!(d::ProbeDevice,launches::Union{Tuple,AbstractVector})=(d.launches=launches;nothing)
 
 function cpu()
     caps=Mantle.DeviceCaps(true,16,32,32,65536,1024,20,32)
@@ -153,7 +153,7 @@ function gpu(d)
         b=KI.allocate(d,Float16,size(bh));copyto!(b,bh)
         c=KI.allocate(d,Float32,(128,128));fill!(c,7f0)
         p=B.reference_plan(depth=16,stagger=0)
-        bound=Mantle.supports_workgroup_bound(d) ? 128 : nothing
+        bound=B.supports_workgroup_bound(d) ? 128 : nothing
         choice=ExecutionChoice(p,1;workgroup_bound=bound)
         split=ExecutionChoice(p,2;workgroup_bound=bound)
         expected=Float32.(ah)*Float32.(bh)

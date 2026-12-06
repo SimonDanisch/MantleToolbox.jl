@@ -410,18 +410,18 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
     if N == 1 && gemvok(A)
         S = get!(() -> gemvpolicy(dev, M, K, eltype(A)), CHOSEN, (:gemv_policy, objectid(dev), M, K, eltype(A)))
         P = S isa Int ? partials(dev, M, 1, S) : nothing
-        runlaunches!(dev, gemv_launches(C, A, B, S, P; α, β, bias, epi))
+        launch!(dev, gemv_launches(C, A, B, S, P; α, β, bias, epi))
         return C
     end
     choice = selectexecution(dev,C,A,B,M,N,K; α,β,bias,epi,ranking)
     cfg, splits = execution_recipe(choice), choice.splits
     if splits > 1
         P = partials(dev, M, N, splits)
-        runlaunches!(dev, [launch(cfg, C, A, B; splits, partials = P, workgroup_bound=choice.workgroup_bound),
-                          reduce_launch(C, P; α, β, bias, epi)])
+        launch!(dev, [launch(cfg, C, A, B; splits, partials = P, workgroup_bound=choice.workgroup_bound),
+                      reduce_launch(C, P; α, β, bias, epi)])
         return C
     end
-    runlaunches!(dev, [launch(cfg, C, A, B; α, β, bias, epi, workgroup_bound=choice.workgroup_bound)])
+    launch!(dev, [launch(cfg, C, A, B; α, β, bias, epi, workgroup_bound=choice.workgroup_bound)])
     return C
 end
 
@@ -442,7 +442,7 @@ function selectexecution(dev,C,A,B,M,N,K; α=1f0,β=0f0,bias=nothing,epi=identit
     return get!(CHOSEN, (:gemm_execution_policy, objectid(dev), M, N, K, eltype(A), eltype(B), eltype(C), objectid(ranking), guarded_output, layouts)) do
         caps = Mantle.caps(dev)
         chooseexecution(caps, M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking, layouts, guarded_output,
-                        workgroup_bound_supported=Mantle.supports_workgroup_bound(dev))
+                        workgroup_bound_supported=supports_workgroup_bound(dev))
     end
 end
 

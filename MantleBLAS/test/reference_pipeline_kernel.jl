@@ -24,12 +24,12 @@ function check(d,plan,M,N,K;ta=false,tb=false,output=Float32,splits=1)
     α=.75f0;β=.25f0
     if splits==1
         main=MB.launch(plan,C,A,B;α,β,bias=bias_d,epi=abs,static=false,workgroup_bound=128)
-        Mantle.runlaunches!(d,(main,))
+        MB.launch!(d,(main,))
     else
         partial=MB.partials(d,M,N,splits)
         main=MB.launch(plan,C,A,B;splits,partials=partial,static=false,workgroup_bound=128)
         reduction=MB.reduce_launch(C,partial;α,β,bias=bias_d,epi=abs)
-        Mantle.runlaunches!(d,(main,reduction))
+        MB.launch!(d,(main,reduction))
     end
     KI.synchronize(d)
     reference=abs.(output.(α.*(Float32.(ah)*Float32.(bh)).+β.*Float32.(ch).+bias))
@@ -47,7 +47,7 @@ function supported(d)
     MB.supported(MB.Coop,caps,Float16,Float16) &&
         Shaders.supports_coopmat_mapped(d,shape) &&
         Shaders.supports_compiler_phase_boundary(d) &&
-        Mantle.supports_workgroup_bound(d) &&
+        MB.supports_workgroup_bound(d) &&
         MB.wgsize(cfg)<=128<=caps.workgrouplimit && caps.workgrouplimit>=256 &&
         MB.recipe_shared_bytes(plan)<=caps.sharedbudget
 end

@@ -316,7 +316,7 @@ function supported(d)
     plan=MB.reference_plan(depth=32,buffers=2);caps=Mantle.caps(d)
     shape=Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope())
     MB.supported(MB.Coop,caps,Float16,Float16) && Shaders.supports_coopmat_mapped(d,shape) &&
-        Shaders.supports_compiler_phase_boundary(d) && Mantle.supports_workgroup_bound(d) &&
+        Shaders.supports_compiler_phase_boundary(d) && MB.supports_workgroup_bound(d) &&
         caps.workgrouplimit>=256 && MB.wgsize(MB.plan_config(plan))<=128 &&
         MB.recipe_shared_bytes(plan)<=caps.sharedbudget
 end

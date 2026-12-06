@@ -47,8 +47,8 @@ function operandkey(A)
 end
 function measuredkey(dev,C,A,B,M,N,K)
     (M,N,K,operandkey(C),operandkey(A),operandkey(B),guardedoutput(gemmstrides(C)),
-     capabilitykey(Mantle.caps(dev)),Mantle.supports_workgroup_bound(dev),
-     Mantle.address_index_type(dev),mapped_capability(dev),Shaders.supports_compiler_phase_boundary(dev))
+     capabilitykey(Mantle.caps(dev)),supports_workgroup_bound(dev),
+     address_index_type(dev),mapped_capability(dev),Shaders.supports_compiler_phase_boundary(dev))
 end
 function installchoice!(dev,C,A,B,M,N,K,choice::ExecutionChoice)
     Mantle.refuseretired(dev)
@@ -79,7 +79,7 @@ function measuredchoice(dev,C,A,B,M,N,K)
         choice = measured.choice
         bound = choice.workgroup_bound
         if !(measured.shared_bytes <= caps.sharedbudget && measured.workgroup_size <= caps.workgrouplimit &&
-             (bound === nothing || (measured.workgroup_size <= bound <= caps.workgrouplimit && Mantle.supports_workgroup_bound(dev))))
+             (bound === nothing || (measured.workgroup_size <= bound <= caps.workgrouplimit && supports_workgroup_bound(dev))))
             delete!(entries,key)
             return nothing
         end

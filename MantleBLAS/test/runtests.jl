@@ -23,6 +23,8 @@ include(joinpath(@__DIR__, "traversal.jl"))
 TraversalTests.cpu()
 include(joinpath(@__DIR__, "mapped_matrix_reference.jl"))
 MappedMatrixReferenceTests.cpu()
+include(joinpath(@__DIR__, "launches.jl"))
+LaunchTests.cpu()
 
 """`C = α A B + β C + bias` on `d` with `cfg` (or the selector's choice), its error relative
 to a Float64 reference."""
@@ -36,10 +38,10 @@ function gemmerr(d, cfg, M, K, N; tA = false, tB = false, α = 1f0, β = 0f0, Ta
     if cfg === nothing
         gemm!(Cd, A, B; α, β, bias = bd, epi)
     elseif splits == 1
-        Mantle.runlaunches!(d, [launch(cfg, Cd, A, B; α, β, bias = bd, static, epi)])
+        MantleBLAS.launch!(d, [launch(cfg, Cd, A, B; α, β, bias = bd, static, epi)])
     else
         P = KI.allocate(d, Float32, (M, N, splits))
-        Mantle.runlaunches!(d, [launch(cfg, Cd, A, B; static, splits, partials = P),
+        MantleBLAS.launch!(d, [launch(cfg, Cd, A, B; static, splits, partials = P),
             MantleBLAS.reduce_launch(Cd, P; α, β, bias = bd, epi)])
     end
     KI.synchronize(d)
@@ -92,7 +94,7 @@ function tuningtests(d)
             result = tune(output, A, B; configs=pool, rounds=1, target_seconds=0.001)
             expected = MantleBLAS.tuningchoices(pool,caps,128,128,128,T,T;
                 guarded_output=MantleBLAS.guardedoutput(Mantle.gemmstrides(output)),
-                workgroup_bound_supported=Mantle.supports_workgroup_bound(d))
+                workgroup_bound_supported=MantleBLAS.supports_workgroup_bound(d))
             @test Array(C) == original
             @test length(result.ranking) == length(expected) && issorted(result.seconds) && all(>(0), result.seconds)
             @test Set(result.ranking) == Set(expected)
@@ -162,8 +164,8 @@ function localgemvtests(d)
             # depending on support for arbitrary two-dimensional SubArray views.
             args = (C,A,x,bias,abs,policy,Int32(m),Int32(k),Int32(1),Int32(mp),
                     Int32(off),Int32(step),Int32(off),Int32(step),0.7f0,-0.3f0)
-            l = Mantle.ArrayLaunch(MantleBLAS.gemv_local_kernel!,args,cld(m,8width)*256,256)
-            Mantle.runlaunches!(d,[l]); KI.synchronize(d)
+            l = MantleBLAS.KernelLaunch(MantleBLAS.gemv_local_kernel!,args,cld(m,8width)*256,256)
+            MantleBLAS.launch!(d,[l]); KI.synchronize(d)
             ref = abs.(Tc.(Float64(0.7f0) .* (Float64.(ah[1:m,:]) * Float64.(xh)) .+
                           Float64(-0.3f0) .* Float64.(ch) .+ Float64.(bh)))
             @test Array(C)[ci] ≈ ref rtol=(Tc === Float16 ? 2e-3 : 1e-5) atol=(Tc === Float16 ? 5e-4 : 1e-6)

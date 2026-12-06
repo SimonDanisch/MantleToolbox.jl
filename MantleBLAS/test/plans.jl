@@ -16,7 +16,7 @@ struct PlanHostDevice <: Mantle.Device
 end
 PlanHostDevice(limits,mapped)=PlanHostDevice(limits,mapped,false)
 Mantle.caps(d::PlanHostDevice)=d.limits
-Mantle.address_index_type(::Type{PlanHostDevice})=Int64
+B.address_index_type(::Type{PlanHostDevice})=Int64
 Shaders.supports_coopmat_mapped(d::PlanHostDevice,::Shaders.MatrixShape)=d.mapped
 Shaders.supports_compiler_phase_boundary(d::PlanHostDevice)=d.phase_boundary
 struct PlanHostArray{T} <: AbstractMatrix{T}
@@ -56,7 +56,7 @@ function cpu()
         @test !B.plan_address_legal(Int32,(65536,65536),1,(1,65536),1)
         @test B.plan_address_legal(Int32,(128,128),1,(1,128),2)
         @test !B.plan_address_legal(Int64,(128,128),1,(1,-128),2)
-        @test Mantle.address_index_type(Mantle.Device)==Int32
+        @test B.address_index_type(Mantle.Device)==Int32
         for depth in (16,32)
             ref=B.reference_plan(;depth,stagger=depth==32 ? 32 : 0)
             @test B.pipeline_params(ref.pipeline).phases==depth÷16
@@ -182,10 +182,10 @@ function checkcase(d,cfg,shape; input=Float16,output=Float32,ta=false,tb=false,
             P=MB.partials(d,M,N,splits)
             main=MB.launch(candidate,C,A,B;splits,partials=P,static=false)
             reduction=MB.reduce_launch(C,P;α,β,bias=bias_d,epi)
-            Mantle.runlaunches!(d,(main,reduction))
+            MB.launch!(d,(main,reduction))
             nothing
         end
-        launch===nothing || Mantle.runlaunches!(d,(launch,))
+        launch===nothing || MB.launch!(d,(launch,))
         KI.synchronize(d)
         got=Array(C)
         tolerance=output===Float16 ? 0.0015 : 3e-5

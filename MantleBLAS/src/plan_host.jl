@@ -61,7 +61,7 @@ end
 function finish_plan_launch(::Val{P},l,::Val{VA},::Val{VB},::Val{NA},::Val{NB},::Type{AI}) where {P,VA,VB,NA,NB,AI}
     args=Base.setindex(Base.setindex(l.args,Val(VA),8),Val(VB),9)
     mapped_matrix(P) && (args=Base.setindex(args,Val(false),10))
-    ArrayLaunch(PlannedGemmKernel{P,NA,NB,AI}(),args,l.ndrange,l.group;workgroup_bound=l.workgroup_bound)
+    KernelLaunch(PlannedGemmKernel{P,NA,NB,AI}(),args,l.ndrange,l.group;workgroup_bound=l.workgroup_bound)
 end
 
 function prepare_plan(plan::GemmPlan,C,A,B; splits::Int=1,
@@ -70,7 +70,7 @@ function prepare_plan(plan::GemmPlan,C,A,B; splits::Int=1,
     cfg=plan_config(plan)
     a=gemmstrides(A); b=gemmstrides(B); c=gemmstrides(C)
     dev=device
-    AI=Mantle.address_index_type(dev)
+    AI=address_index_type(dev)
     I=params(cfg).I
     if mapped_matrix(plan)
         Shaders.supports_coopmat_mapped(dev,Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope())) ||

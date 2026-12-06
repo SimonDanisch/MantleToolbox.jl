@@ -8,7 +8,17 @@ LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Mantle = "8f4c1f2e-6a3d-4b71-9c05-2e7d8a1b6f34"
 Shaders = "db21850c-3912-49b5-b1da-d25e1b8ca438"
 
+[weakdeps]
+AMDGPU = "21141c5a-9bdb-4563-92ae-f87d6854732e"
+CUDACore = "bd0ed864-bdfe-4181-a5ed-ce625a5fdea2"
+
+[extensions]
+MantleBLASCUDAExt = ["CUDACore", "Mantle"]
+MantleBLASROCmExt = ["AMDGPU", "Mantle"]
+
 [compat]
+AMDGPU = "2"
+CUDACore = "6.5"
 julia = "1.12"
 
 [sources]

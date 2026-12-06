@@ -11,7 +11,7 @@ import KernelInterface as KI
 # The device vocabulary: matrices, mapped loads and stores, phase boundaries.
 import Shaders
 using Mantle
-using Mantle: splitidx, gemmstrides, ArrayLaunch, runlaunches!, AcceleratedMatrix,
+using Mantle: splitidx, gemmstrides, AcceleratedMatrix,
               MatrixA, MatrixB, Accumulator, coopmat_length, coopmat_getcomp, coopmat_setcomp
 
 const V4f = NTuple{4,VecElement{Float32}}
@@ -27,6 +27,7 @@ include("traversal.jl")
 include("pipeline_schedule.jl")
 include("fragments.jl")
 include("kernel.jl")
+include("launches.jl")
 include("host.jl")
 include("mapped_matrix.jl")
 include("plan_lowering.jl")

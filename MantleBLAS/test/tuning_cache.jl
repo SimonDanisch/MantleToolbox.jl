@@ -7,7 +7,7 @@ mutable struct ProbeDevice <: Mantle.Device
     caps::Mantle.DeviceCaps
 end
 Mantle.caps(d::ProbeDevice) = d.caps
-Mantle.supports_workgroup_bound(::Type{ProbeDevice}) = true
+MB.supports_workgroup_bound(::Type{ProbeDevice}) = true
 struct ProbeMatrix{T} <: AbstractMatrix{T}
     dims::Tuple{Int,Int}
     offset::Int
@@ -73,7 +73,7 @@ function gpu(d)
     A=KI.allocate(d,T,size(ah));copyto!(A,ah)
     B=KI.allocate(d,T,size(bh));copyto!(B,bh)
     C=KI.allocate(d,Float32,(128,128));fill!(C,7f0)
-    bound = Mantle.supports_workgroup_bound(d) ? MB.wgsize(cfg) : nothing
+    bound = MB.supports_workgroup_bound(d) ? MB.wgsize(cfg) : nothing
     exact = ExecutionChoice(cfg,2;workgroup_bound=bound)
     @testset "explicit tune installation and public reuse" begin
         clear_tuning!(d)

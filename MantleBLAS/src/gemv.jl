@@ -139,7 +139,7 @@ struct LocalGemv{R,KP,U} end
 end
 
 """
-    gemv_launches(y, A, x, splits, partials; α, β, bias, epi) -> Vector{ArrayLaunch}
+    gemv_launches(y, A, x, splits, partials; α, β, bias, epi) -> Vector{KernelLaunch}
 
 `y = epi.(α * A * x + β * y .+ bias)` for a column-major `A` (unit row stride, 16-byte
 aligned columns): the split product into `partials` (M x 1 x splits, Float32), then the reduce.
@@ -154,7 +154,7 @@ function gemv_launches(y, A, x, splits::Int, P; α = 1f0, β = 0f0, bias = nothi
     # x as a vector: element k (0-based) at xs[1][xo + k*stride]
     xo, xstride = xs[2], (size(x, 1) == 1 ? xs[4] : xs[3])
     args = (P, a[1], xs[1], Val(wg), Int32(M), Int32(K), Int32(a[2]), Int32(a[4]), Int32(xo), Int32(xstride), Int32(kchunk), Int32(nrb))
-    return [ArrayLaunch(gemv_kernel!, args, splits * nrb * wg, wg), reduce_launch(y, P; α, β, bias, epi)]
+    return [KernelLaunch(gemv_kernel!, args, splits * nrb * wg, wg), reduce_launch(y, P; α, β, bias, epi)]
 end
 
 """Whether `gemv_launches` can run this product: column-major A whose columns start on
@@ -179,7 +179,7 @@ function gemv_launches(y,A,x,policy::LocalGemv{R,KP,U},::Nothing;
     args=(c[1],a[1],v[1],bias,epi,policy,Int32(M),Int32(K),Int32(a[2]),Int32(a[4]),Int32(v[2]),
           Int32(size(x,1)==1 ? v[4] : v[3]),Int32(c[2]),Int32(c[3]),Float32(α),Float32(β))
     wg=R*KP
-    [ArrayLaunch(gemv_local_kernel!,args,cld(M,R*gemv_rows(eltype(A)))*wg,wg)]
+    [KernelLaunch(gemv_local_kernel!,args,cld(M,R*gemv_rows(eltype(A)))*wg,wg)]
 end
 
 function gemvpolicy(dev,M,K,::Type{T}) where {T}

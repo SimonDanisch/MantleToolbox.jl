@@ -48,10 +48,10 @@ function tune(C, A, B; configs=nothing, rounds::Int=5, target_seconds::Real=0.01
         end
         # Both the GEMM and reduction put their output buffer first.
         lastlaunch = last(launches)
-        launches[end] = ArrayLaunch(lastlaunch.kern,
+        launches[end] = KernelLaunch(lastlaunch.kern,
             (storage, Base.tail(lastlaunch.args)...), lastlaunch.ndrange, lastlaunch.group;
             workgroup_bound=lastlaunch.workgroup_bound)
-        runlaunches!(dev, launches); KI.synchronize(dev)
+        launch!(dev, launches); KI.synchronize(dev)
         push!(trials, launches)
     end
     # Compile the whole search first. Interleaving compilation with measurement
@@ -132,7 +132,7 @@ end
 function timedlaunches(dev, launches, n)
     start = time_ns()
     for _ in 1:n
-        runlaunches!(dev, launches)
+        launch!(dev, launches)
     end
     KI.synchronize(dev)
     return (time_ns() - start) * 1e-9 / n

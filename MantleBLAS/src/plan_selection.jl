@@ -35,11 +35,11 @@ end
 
 function prepare_execution(choice::ExecutionChoice{<:Type{<:Config}},dev,C,A,B,M,N,K;β=0f0)
     executionlegal(choice,Mantle.caps(dev),M,N,K,eltype(A),eltype(B),guardedoutput(gemmstrides(C),β);
-        workgroup_bound_supported=Mantle.supports_workgroup_bound(dev)) ? choice : nothing
+        workgroup_bound_supported=supports_workgroup_bound(dev)) ? choice : nothing
 end
 function prepare_execution(choice::ExecutionChoice{R},dev,C,A,B,M,N,K;β=0f0) where {R<:GemmPlan}
     executionlegal(choice,Mantle.caps(dev),M,N,K,eltype(A),eltype(B),guardedoutput(gemmstrides(C),β);
-        Tc=eltype(C),workgroup_bound_supported=Mantle.supports_workgroup_bound(dev),
+        Tc=eltype(C),workgroup_bound_supported=supports_workgroup_bound(dev),
         mapped_supported=mapped_capability(dev),phase_supported=Shaders.supports_compiler_phase_boundary(dev)) || return nothing
     proof=try
         prepare_plan(choice.config,C,A,B;splits=choice.splits,device=dev)
@@ -78,7 +78,7 @@ function select_plan_ranking(dev,C,A,B,M,N,K,ranking;α=1f0,β=0f0,bias=nothing,
             end
             chooseexecution(caps,M,N,K,eltype(A),eltype(B);Tc=eltype(C),layouts,
                 guarded_output=guardedoutput(gemmstrides(C),β),
-                workgroup_bound_supported=Mantle.supports_workgroup_bound(dev))
+                workgroup_bound_supported=supports_workgroup_bound(dev))
         end
     end
 end
@@ -92,7 +92,7 @@ function operation_tuningchoices(available,dev,C,A,B,M,N,K)
             (choice,)
         else
             tuningchoices((entry,),caps,M,N,K,eltype(A),eltype(B);layouts,
-                guarded_output=guarded,workgroup_bound_supported=Mantle.supports_workgroup_bound(dev))
+                guarded_output=guarded,workgroup_bound_supported=supports_workgroup_bound(dev))
         end
         for choice in pool
             selected=prepare_execution(choice,dev,C,A,B,M,N,K)

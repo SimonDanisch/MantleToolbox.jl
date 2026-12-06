@@ -133,12 +133,12 @@ function gpu_case(d,p,shape;output=Float32,ta=false,tb=false,β=.25f0,offset=tru
     c=offset ? reshape(view(storage,2:m*n+1),m,n) : KI.allocate(d,output,(m,n))
     copyto!(c,ch)
     if splits==1
-        Mantle.runlaunches!(d,(MB.launch(p,c,a,b;α,β,bias,epi,static=false),))
+        MB.launch!(d,(MB.launch(p,c,a,b;α,β,bias,epi,static=false),))
     else
         partial=MB.partials(d,m,n,splits)
         main=MB.launch(p,c,a,b;splits,partials=partial,static=false)
         reduce=MB.reduce_launch(c,partial;α,β,bias,epi)
-        Mantle.runlaunches!(d,(main,reduce))
+        MB.launch!(d,(main,reduce))
     end
     KI.synchronize(d)
     expected=epi.(output.(α.*(Float32.(ah)*Float32.(bh)).+β.*Float32.(ch).+bias_h))

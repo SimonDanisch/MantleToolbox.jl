@@ -24,7 +24,7 @@ specializeshape(cfg, caps, ::Type{Tc}, layouts) where {Tc} =
     params(cfg).ST == 1 && packed_staging(cfg) && !prefetch_staging(cfg) && layouts == (:r,:k)
 
 """
-    launch(cfg, C, A, B; α=1, β=0, bias=nothing, epi=identity) -> ArrayLaunch
+    launch(cfg, C, A, B; α=1, β=0, bias=nothing, epi=identity) -> KernelLaunch
 
 `C = epi.(α * A * B + β * C .+ bias)` with config `cfg`. Operand offsets and strides
 from `gemmstrides`; `EXACT` configs require exact tiles (checked here). `static=true`
@@ -98,7 +98,7 @@ function launch_configuration(cfg::Type{<:Config}, C, A, B, ::Val{Mapped}, share
     args = (c[1], a[1], b[1], bias, epi, Val(la), Val(lb), Val(va), Val(vb), Val(so), Val(splits > 1),
             (static ? map(x -> Val(I(x)), shape) : map(I, shape))...,
             Float32(α), Float32(β))
-    return ArrayLaunch(GemmKernel{cfg}(), args, splits * nblk * wgsize(cfg), wgsize(cfg); workgroup_bound)
+    return KernelLaunch(GemmKernel{cfg}(), args, splits * nblk * wgsize(cfg), wgsize(cfg); workgroup_bound)
 end
 
 """`C = epi.(α * Σ_s P[:, :, s] + β * C .+ bias)`: the end of a split-K product."""
@@ -123,5 +123,5 @@ function reduce_launch(C, partials; α = 1f0, β = 0f0, bias = nothing, epi = id
     M, N, S = size(partials)
     c = gemmstrides(C)
     args = (c[1], partials, bias, epi, Int32(M), Int32(N), Int32(S), Int32(c[2]), Int32(c[3]), Int32(c[4]), Float32(α), Float32(β))
-    return ArrayLaunch(splitk_reduce!, args, M * N, 256)
+    return KernelLaunch(splitk_reduce!, args, M * N, 256)
 end
