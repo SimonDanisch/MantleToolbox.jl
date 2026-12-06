@@ -11,10 +11,12 @@ Their `.config`, `.splits` and `.workgroup_bound` describe the actual launches m
 Tuning writes to a separate output with the same strides as `C`; it preserves `C`,
 `A`, and `B`. It measures the complete default operation (α=1, β=0, no epilogue),
 including any split-K reduction. Matrix-vector tuning is not supported. It can
-compile many kernels, so call it explicitly when a shape will be reused. `configs`
-restricts the search to a supplied collection of configurations, GemmPlans or
-explicit execution choices. Plans are preserved unchanged and tested against
-the actual operation and backend capabilities. Legal guarded and exact candidates are both measured.
+compile many kernels, so call it explicitly when a shape will be reused. The default
+search includes the reference plans for half-precision inputs. `configs` restricts the
+search to a supplied collection of configurations, GemmPlans or explicit execution
+choices. Plans are preserved unchanged and tested against the actual operation and
+backend capabilities; like configurations, a bare plan is measured with and without a
+compiler bound and split. Legal guarded and exact candidates are both measured.
 
 With `cache=true`, install the winner for ordinary `gemm!` calls on the same
 device, shape, types, strides, offsets and alignment class. It applies only to
@@ -102,8 +104,17 @@ function tuningcandidates(caps, M, N, K, Ta, Tb, Tc; layouts=(:r,:k))
     # general search does not enumerate. Always measure the untuned choice too.
     base = tuningcandidates(caps, Ta, Tb)
     pushfirst!(base, choose(caps, M, N, K, Ta, Tb; Tc, layouts))
-    return base
+    # Reference plans need mapped matrix memory and a compiler phase boundary;
+    # operation_tuningchoices keeps only those the device and operation prove.
+    Ta === Tb === Float16 && supported(Coop, caps, Ta, Tb) || return base
+    return vcat(base, reference_candidates())
 end
+
+# Tile order and K stagger change the reference recipes by 3-7% on gfx1151 at
+# 2048-4096 (group 1 or 2 ahead of the recipes' 8), so all of them are measured.
+reference_candidates() = [reference_plan(; depth, buffers, group, stagger)
+    for (depth, buffers, staggers) in ((16, 1, (0,)), (32, 1, (0, 32)), (32, 2, (0,)))
+    for group in (1, 2, 4, 8) for stagger in staggers]
 
 function tuningcandidates(caps, Ta, Tb)
     base = candidates(caps, Ta, Tb)

@@ -127,10 +127,52 @@ function cpu()
         clear_tuning!(d)
         @test B.measuredchoice(d,c,a,b,128,128,64)===nothing
         @test !haskey(B.PLAN_RANKED.devices,d)
-        @test B.selectexecution(d,c,a,b,128,128,64;β=.5f0).config isa Type
+        @test B.selectexecution(d,c,a,b,128,128,64;β=.5f0)==default_choice()
         clear_tuning!()
     end
+    # On gfx1151 the Config policy ran at 58-87% of the fastest measured kernel at all
+    # 13 fp16 shapes from 512^3 to 4096^3; the bounded K32 reference plan at 85-100%.
+    @testset "default plan where the device proves it" begin
+        clear_tuning!()
+        selected=B.selectexecution(d,c,a,b,128,128,64)
+        @test selected==default_choice() && selected.prepared isa B.PreparedPlan
+        gemm!(c,a,b;α=.5f0,β=.25f0,epi=abs)
+        @test typeof(only(d.launches).kern)<:B.PlannedGemmKernel
+        @test only(d.launches).workgroup_bound==128
+        # Ragged shapes, transposed or single-precision inputs and devices without
+        # mapped matrices or phase boundaries keep the Config policy.
+        ra=probe(Float16,(127,64),d);rc=probe(Float32,(127,128),d)
+        @test B.selectexecution(d,rc,ra,b,127,128,64).config isa Type
+        rowmajor=probe(Float16,(128,64),d;steps=(64,1))
+        @test B.selectexecution(d,c,rowmajor,b,128,128,64).config isa Type
+        sa=probe(Float32,(128,64),d);sb=probe(Float32,(64,128),d)
+        @test B.selectexecution(d,c,sa,sb,128,128,64).config isa Type
+        d.phase=false
+        @test B.selectexecution(d,c,a,b,128,128,64).config isa Type
+        d.phase=true;d.mapped=false
+        @test B.selectexecution(d,c,a,b,128,128,64).config isa Type
+        d.mapped=true
+        clear_tuning!()
+    end
+    @testset "tuning measures the reference plans" begin
+        @test B.supported(B.Coop,caps,Float16,Float16)
+        available=B.tuningcandidates(caps,128,128,64,Float16,Float16,Float32)
+        @test Set(filter(x->x isa B.GemmPlan,available))==Set(B.reference_candidates())
+        @test B.reference_plan(depth=32) in available && B.reference_plan(depth=32,buffers=2) in available
+        @test B.reference_plan(depth=16) in available && default_choice().config in available
+        @test !any(x->x isa B.GemmPlan,B.tuningcandidates(caps,128,128,64,Float32,Float32,Float32))
+        # A bare plan is measured like a Config: with and without a matching bound.
+        # Unbounded, the reference plans ran at 4 TFLOPS on gfx1151.
+        k16=B.reference_plan(depth=16,stagger=0)
+        @test Set(B.operation_tuningchoices((k16,),d,c,a,b,128,128,64))==
+            Set((ExecutionChoice(k16,1),ExecutionChoice(k16,1;workgroup_bound=128)))
+        @test B.operation_tuningchoices((choice,),d,c,a,b,128,128,64)==[choice]
+        d.mapped=false
+        @test isempty(B.operation_tuningchoices((k16,),d,c,a,b,128,128,64))
+        d.mapped=true
+    end
 end
+default_choice()=ExecutionChoice(B.reference_plan(depth=32,group=2,stagger=0),1;workgroup_bound=128)
 
 function gpu(d)
     mapped=Shaders.supports_coopmat_mapped(d,Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope()))
@@ -180,6 +222,23 @@ function gpu(d)
         gemm!(c,a,b);KI.synchronize(d)
         @test Array(c)≈expected rtol=3e-5
         @test Array(a)==ah && Array(b)==bh
+        clear_tuning!(d)
+        # Without tuning, exact half-precision products take the default plan where
+        # the device proves it; the ragged one keeps the Config policy.
+        planned=B.defaultplans(d,Float16,Float16,Float16,(:r,:k))!==nothing
+        for (m,n,k) in ((256,384,512),(255,384,512))
+            ah=rand(Float16,m,k).-Float16(.5);bh=rand(Float16,k,n).-Float16(.5)
+            ch=rand(Float16,m,n).-Float16(.5);biash=rand(Float32,m).-.5f0
+            a=KI.allocate(d,Float16,(m,k));copyto!(a,ah)
+            b=KI.allocate(d,Float16,(k,n));copyto!(b,bh)
+            c=KI.allocate(d,Float16,(m,n));copyto!(c,ch)
+            bias=KI.allocate(d,Float32,(m,));copyto!(bias,biash)
+            @test (B.selectexecution(d,c,a,b,m,n,k).config isa B.GemmPlan)==(planned && m%128==0)
+            gemm!(c,a,b;α=.75f0,β=-.25f0,bias,epi=abs);KI.synchronize(d)
+            ref=abs.(.75 .* (Float64.(ah)*Float64.(bh)) .- .25 .* Float64.(ch) .+ Float64.(biash))
+            @test maximum(abs.(Float64.(Array(c)).-ref))/maximum(ref)<2e-3
+            @test Array(a)==ah && Array(b)==bh
+        end
         clear_tuning!(d)
     end
 end

@@ -399,8 +399,9 @@ guardedoutput(output, β=0f0) = !iszero(β) || !wideok(output, (output[3], outpu
 """
     gemm!(C, A, B; α = 1, β = 0, bias = nothing, epi = identity, ranking = nothing) -> C
 
-`C = epi.(α * A * B + β * C .+ bias)` on `C`'s device, the config from [`choose`](@ref),
-K split ([`splitsfor`](@ref)) when the output has too few tiles to fill the device.
+`C = epi.(α * A * B + β * C .+ bias)` on `C`'s device: a choice installed by `tune`, else
+the device's default plan where it applies to the operation, else the config from
+[`choose`](@ref), K split ([`splitsfor`](@ref)) when the output has too few tiles to fill the device.
 The output must not alias either input, which remains read-only during the product.
 """
 function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, ranking = nothing)
@@ -438,6 +439,10 @@ function selectexecution(dev,C,A,B,M,N,K; α=1f0,β=0f0,bias=nothing,epi=identit
     if ranking === nothing && defaultoperation(α,β,bias,epi)
         measured = measuredchoice(dev,C,A,B,M,N,K)
         measured === nothing || return measured
+    end
+    if ranking === nothing
+        planned = defaultplans(dev, eltype(A), eltype(B), eltype(C), layouts)
+        planned === nothing || return select_plan_ranking(dev,C,A,B,M,N,K,planned;α,β,bias,epi)
     end
     return get!(CHOSEN, (:gemm_execution_policy, objectid(dev), M, N, K, eltype(A), eltype(B), eltype(C), objectid(ranking), guarded_output, layouts)) do
         caps = Mantle.caps(dev)

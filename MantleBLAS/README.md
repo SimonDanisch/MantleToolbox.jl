@@ -52,8 +52,11 @@ and capabilities. Other operations retain normal selection. Call `clear_tuning!(
 installed measurements and prepared ranking entries.
 
 The plan constructors and layout algebra are experimental and currently qualified
-through `MantleBLAS`. Default selection still uses the established configurations;
-reference-derived plans require explicit ranking or tuning. Mapped matrix support
+through `MantleBLAS`. On devices with mapped matrices, compiler phase boundaries and
+compiler workgroup bounds, the default for half-precision column-major inputs is the
+K32 one-buffer reference plan where it applies; elsewhere default selection uses the
+established configurations. `tune` measures the reference plans for half-precision
+inputs alongside the configurations. Mapped matrix support
 is queried through KI, and the bounded reference pipeline additionally requires
 compiler phase-boundary support. Unsupported plans are filtered during selection;
 direct plan launches report their unsupported constraints. Staggered traversal
