@@ -71,21 +71,18 @@ function candidates(::Type{AT}) where {AT<:Cooperative}
      for KA in (1, 2, 4) for PAD in ((2,2), (2,6)) for E in (true, false)]
 end
 
-"""Legal candidates from every supported instruction shape, for measured tuning."""
+"""Legal candidates from every instruction shape in the device's table, for measured
+tuning. Flexible dimensions (`caps.shape_ranges`) add the bounded `flexiblecandidates`."""
 function candidates(caps, ::Type{Ta}, ::Type{Tb}) where {Ta,Tb}
     default = atomfor(caps, Ta, Tb)
     atoms = Any[default]
     default === FMA && push!(atoms, OuterProduct)
     if default <: Cooperative
         for s in caps.shapes
+            # An integer entry's extents can be legal for fp16 only through a range.
+            s.ab === Ta && s.acc === Float32 || continue
             at = Cooperative{s.M,s.N,s.K}
             supported(at, caps, Ta, Tb) && !(at in atoms) && push!(atoms, at)
-        end
-        for r in caps.shape_ranges, M in (16,32,64), N in (16,32,64), K in (16,32,64)
-            s = Mantle.MatrixShape(Ta, Float32, M, N, K, Mantle.SubgroupScope())
-            Mantle.supports(r, s) || continue
-            at = Cooperative{M,N,K}
-            at in atoms || push!(atoms, at)
         end
     end
     filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), vcat(candidates.(atoms)...))

@@ -104,6 +104,7 @@ function tuningcandidates(caps, M, N, K, Ta, Tb, Tc; layouts=(:r,:k))
     # general search does not enumerate. Always measure the untuned choice too.
     base = tuningcandidates(caps, Ta, Tb)
     pushfirst!(base, choose(caps, M, N, K, Ta, Tb; Tc, layouts))
+    append!(base, flexiblecandidates(caps, M, N, K, Ta, Tb))
     # Reference plans need mapped matrix memory and a compiler phase boundary;
     # operation_tuningchoices keeps only those the device and operation prove.
     Ta === Tb === Float16 && supported(Coop, caps, Ta, Tb) || return base
@@ -115,6 +116,47 @@ end
 reference_candidates() = [reference_plan(; depth, buffers, group, stagger)
     for (depth, buffers, staggers) in ((16, 1, (0,)), (32, 1, (0, 32)), (32, 2, (0,)))
     for group in (1, 2, 4, 8) for stagger in staggers]
+
+# Flexible matrix dimensions (VK_NV_cooperative_matrix2) make every multiple of the
+# granularity up to its maximum legal; tiling each of 27 such shapes like a table shape
+# gave 7281 tuning choices at 1024^3 on an RTX 3070 Laptop, aborted after 80 minutes.
+# Here one instruction per subgroup covers that subgroup's whole output tile, and the
+# search is the block tiles a vendor library uses on such devices: at most
+# length(tiles) * length(depths) * length(policies) configurations for any range.
+# `tiles` (rows, columns, subgroups along rows, along columns) are the block tiles that
+# cuBLASLt 13.8 ranked first for 107 of 108 fp16 products with fp32 accumulation
+# (256 to 8192 per dimension, RTX 3070 Laptop), with CUTLASS's subgroup arrangements;
+# subgroup tiles stay within 64x64 (128 fp32 accumulators per lane). cuBLAS's K blocks
+# are 32 and 64 deep; 16 fits two shared buffers of the larger tiles in 48 KB. The
+# policies overlap the next block's loads with the multiply through registers or a
+# second shared buffer; without either, 256x128 and 128x256 ran 10-20% slower at 1024^3.
+function flexiblecandidates(caps, M, N, K, ::Type{Ta}, ::Type{Tb};
+        tiles=((256,128,4,2), (128,256,2,4), (128,128,2,2), (128,64,2,2), (64,128,2,2), (64,64,2,2)),
+        depths=(16,32,64), policies=(Pipeline{1,true,true}, Pipeline{2,true,false})) where {Ta,Tb}
+    found = []
+    for (BM, BN, WM, WN) in tiles
+        AT = flexibleatom(caps, BM ÷ WM, BN ÷ WN, Ta)
+        AT === nothing && continue
+        for BK in depths, policy in policies
+            BK % atom_k(AT) == 0 || continue
+            # Skip blocks padding any dimension by half a block or more.
+            any(((E, B),) -> 2 * (cld(E, B) * B - E) >= B, ((M, BM), (N, BN), (K, BK))) && continue
+            c = Config{AT,1,1,WM,WN,BK ÷ atom_k(AT),(1,1),true,8,Int32,policy}
+            M % BM == N % BN == K % BK == 0 || (c = guardedconfig(c))
+            fitsdevice(c, caps, Ta) && legal(c, Tb) && !(c in found) && push!(found, c)
+        end
+    end
+    return found
+end
+
+"The subgroup instruction of an `m x n` output tile from a flexible-dimension range, if any."
+function flexibleatom(caps, m, n, ::Type{T}) where {T}
+    for r in caps.shape_ranges
+        s = Mantle.MatrixShape(T, Float32, m, n, r.granularity.K, Mantle.SubgroupScope())
+        Mantle.supports(r, s) && return Cooperative{m,n,s.K}
+    end
+    return nothing
+end
 
 function tuningcandidates(caps, Ta, Tb)
     base = candidates(caps, Ta, Tb)
