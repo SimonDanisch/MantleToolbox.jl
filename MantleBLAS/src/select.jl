@@ -424,6 +424,15 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
 end
 
 function selectexecution(dev,C,A,B,M,N,K; α=1f0,β=0f0,bias=nothing,epi=identity,ranking=nothing)
+    if ranking === nothing && defaultoperation(α,β,bias,epi)
+        measured = measuredchoice(dev,C,A,B,M,N,K)
+        measured === nothing || return measured
+    end
+    defaultexecution(dev,C,A,B,M,N,K; α,β,bias,epi,ranking)
+end
+
+"The choice `gemm!` makes without an installed tuning: the reference `tune` measures."
+function defaultexecution(dev,C,A,B,M,N,K; α=1f0,β=0f0,bias=nothing,epi=identity,ranking=nothing)
     if ranking !== nothing
         # A stateful iterator must be consumed once, not by both plan detection
         # and selection. Existing tuple/vector rankings keep their fast path.
@@ -433,10 +442,6 @@ function selectexecution(dev,C,A,B,M,N,K; α=1f0,β=0f0,bias=nothing,epi=identit
     output = gemmstrides(C)
     guarded_output = guardedoutput(output, β)
     layouts = inputlayouts(A, B)
-    if ranking === nothing && defaultoperation(α,β,bias,epi)
-        measured = measuredchoice(dev,C,A,B,M,N,K)
-        measured === nothing || return measured
-    end
     if ranking === nothing
         planned = defaultplans(dev, eltype(A), eltype(B), eltype(C), layouts)
         planned === nothing || return select_plan_ranking(dev,C,A,B,M,N,K,planned;α,β,bias,epi)

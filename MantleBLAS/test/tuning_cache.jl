@@ -32,6 +32,8 @@ function cpu()
         @test MB.measuredchoice(d,a,a,a,128,128,128) === nothing
         MB.installchoice!(d,a,a,a,128,128,128,winner)
         @test MB.selectexecution(d,a,a,a,128,128,128) === winner
+        # tune's reference stays the untuned choice while another one is installed.
+        @test MB.defaultexecution(d,a,a,a,128,128,128) == fallback
         @test MB.measuredchoice(other,a,a,a,128,128,128) === nothing
         @test d !== other && !isequal(d,other)
         @test MB.TUNED.devices isa WeakKeyDict
