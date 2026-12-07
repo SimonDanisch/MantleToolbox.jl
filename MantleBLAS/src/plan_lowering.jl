@@ -94,24 +94,28 @@ end
     shared_stores(copy, sw) -> (stores, unit)
 
 How a thread stores its copied values into shared memory, the same for every thread:
-`unit` elements per store, the widest of `sw`, `sw÷2`, ... down to two elements for
-which every aligned group a thread writes is complete in its own values. Each store,
-in destination order, lists the (repetition, value) sources of its consecutive
-elements and `ready`, the repetition after whose fetch it is issued. A `direct` store
-is one repetition's consecutive values; any other gathers values of several
-repetitions, as the two K values of a register in a paired layout. A store's
-destination is its first source's.
+`unit` elements per store, the widest of `sw`, `sw÷2`, ... for which every aligned
+group a thread writes is complete in its own values: down to two elements that may
+gather several repetitions' values (the copy's `stores=:gathered`), or down to single
+elements of one repetition each (`:separate`). Each store, in destination order, lists
+the (repetition, value) sources of its consecutive elements and `ready`, the
+repetition after whose fetch it is issued. A `direct` store is one repetition's whole
+fetched chunk; any other extracts its elements, gathering values of several
+repetitions where the destination interleaves them, as the two K values of a register
+in a paired layout. A store's destination is its first source's.
 """
 function shared_stores(copy,sw)
     threads,values,repeats=map(_layout_size,layout_shape(copy.map.layout))
     chunk=min(copy_width(copy),sw)
+    form=Val(copy_stores(copy))
     function pattern(t,unit)
         at=Dict(destination_offset(copy,t,v,q)=>(q,v) for q in 0:repeats-1 for v in 0:values-1)
         starts=sort!(unique(d-mod(d,unit) for d in keys(at)))
         all(s->all(i->haskey(at,s+i),0:unit-1),starts) || return nothing
-        [[at[s+i] for i in 0:unit-1] for s in starts]
+        stores=[[at[s+i] for i in 0:unit-1] for s in starts]
+        all(sources->store_sources_legal(form,sources),stores) ? stores : nothing
     end
-    units=[sw>>i for i in 0:trailing_zeros(sw)-1]
+    units=store_units(form,sw)
     unit=something(findfirst(u->all(t->pattern(t,u)!==nothing,0:threads-1),units),0)
     unit==0 && throw(UnsupportedPlan("copy destination scatters within a shared vector"))
     unit=units[unit]
@@ -125,6 +129,11 @@ function shared_stores(copy,sw)
     end
     stores,unit
 end
+store_units(::Val{:gathered},sw)=[sw>>i for i in 0:trailing_zeros(sw)-1]
+store_units(::Val{:separate},sw)=[sw>>i for i in 0:trailing_zeros(sw)]
+store_sources_legal(::Val{:gathered},sources)=true
+store_sources_legal(::Val{:separate},sources)=
+    all(i->sources[i]==(sources[1][1],sources[1][2]+i-1),eachindex(sources))
 
 """Generation-time proof for a `bases=:shared` copy: per repetition the logical
 coordinate delta from repetition 0, and per store of [`shared_stores`](@ref) the
@@ -236,8 +245,16 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
         push!(stores[store.ready+1].args,unit==sw ? :(@inbounds $s[$(dest(n))+off]=$value) :
             :(plan_store_part!(pointer($s),off*$I($sw)+$(dest(n)),$value,$T)))
     end
+    foreach(block->separate_stores!(Val(copy_stores(copy)),block),stores)
     (;setup,fetches=Tuple(fetches),stores=Tuple(stores))
 end
+
+# A compiler boundary after each repetition's stores (every repetition has some, each
+# store holding one repetition's values) keeps `:separate` stores separate: LLVM merged
+# the single-element K16 stores of neighbouring repetitions back into register pairs,
+# 10 v_mov_b16 per tile on gfx1151, the moves `:separate` exists to avoid.
+separate_stores!(::Val{:gathered},block)=block
+separate_stores!(::Val{:separate},block)=push!(block.args,:(Shaders.compiler_phase_boundary()))
 
 # Element `i` (from zero) of a fetched shared vector, for a store that gathers several.
 @inline shared_element(v::U4,i)=reinterpret(Float16,(v[(i>>1)+1].value>>(16*(i&1)))%UInt16)
@@ -255,27 +272,29 @@ end
 
 include("reference_pipeline.jl")
 
-"The kernel body a plan generates, for the operand layouts and element types of one launch."
-function planned_gemm_body(P,UA,UB,AI,LA,LB,VA,VB,SO,TA,TB,SPLIT)
+"""The kernel body a plan generates, for the operand layouts and element types of one
+launch. `VC`: the host proved [`vector_output`](@ref) for the output it writes."""
+function planned_gemm_body(P,UA,UB,VC,AI,LA,LB,VA,VB,SO,TA,TB,SPLIT)
     cfg=plan_config(P); AA=copy_address(UA,AI); AB=copy_address(UB,AI)
     gemm_body(cfg,LA,LB,VA,VB,SO,TA,TB,SPLIT;
         staging_emitter=(c,op,cont,mode,T)->planned_copy_program(P,op,cont,mode,T,op===:A ? AA : AB,AI),
         multiply_body=mapped_matrix(P) ? mapped_multiply_body(P) : MultiplyBody(cfg),
-        epilogue_body=mapped_matrix(P) ? mapped_epilogue_body(P,AI) : nothing,
+        epilogue_body=mapped_matrix(P) ? mapped_epilogue_body(P,AI,VC) : nothing,
         shared_lengths=(plan_smem_len(P,:A),plan_smem_len(P,:B)),scratch_size=plan_scratch_bytes(P),
         allocation_body=shared_allocation(plan_placement(P),cfg),
         kloop_body=bounded_reference_pipeline(P) ? reference_pipeline_body(P,LA,LB,VA,VB,TA,TB,AA,AB,AI,:(Shaders.compiler_phase_boundary())) : nothing)
 end
 
-# UniformA/UniformB: the host proved UniformBase copy addressing for that operand.
-struct PlannedGemmKernel{Plan,UniformA,UniformB,AddressIndex} <: Function end
-@generated function (::PlannedGemmKernel{P,UA,UB,AI})(C,A,B,bias,epi,::Val{LA},::Val{LB},::Val{VA},::Val{VB},::Val{SO},::Val{SPLIT},
-        M,N,K,co,cr,cc,ao,ar,ac,bo,br,bc,ksplit,ps,α,β) where {P,UA,UB,AI,LA,LB,VA,VB,SO,SPLIT}
+# UniformA/UniformB: the host proved UniformBase copy addressing for that operand;
+# VectorC: it proved vector_output for the output the launch writes.
+struct PlannedGemmKernel{Plan,UniformA,UniformB,VectorC,AddressIndex} <: Function end
+@generated function (::PlannedGemmKernel{P,UA,UB,VC,AI})(C,A,B,bias,epi,::Val{LA},::Val{LB},::Val{VA},::Val{VB},::Val{SO},::Val{SPLIT},
+        M,N,K,co,cr,cc,ao,ar,ac,bo,br,bc,ksplit,ps,α,β) where {P,UA,UB,VC,AI,LA,LB,VA,VB,SO,SPLIT}
     cfg=plan_config(P); I=params(cfg).I
     names=(:M,:N,:K,:co,:cr,:cc,:ao,:ar,:ac,:bo,:br,:bc,:ksplit,:ps)
     types=(M,N,K,co,cr,cc,ao,ar,ac,bo,br,bc,ksplit,ps)
     statics=[:($n=$(I(t.parameters[1]))) for (n,t) in zip(names,types) if t<:Val]
-    body=planned_gemm_body(P,UA,UB,AI,LA,LB,VA,VB,SO,eltype(A),eltype(B),SPLIT)
+    body=planned_gemm_body(P,UA,UB,VC,AI,LA,LB,VA,VB,SO,eltype(A),eltype(B),SPLIT)
     quote
         $(statics...)
         $body

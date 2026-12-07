@@ -153,8 +153,12 @@ function mapped_store_body(plan,AI)
 end
 
 # A fragment copy atom groups the logical-M fragments specified by this recipe.
-# Their scalar coordinates stay opaque here; KI's backend proves vectorability.
-function mapped_epilogue_body(plan,AI)
+# Their scalar coordinates stay opaque here; KI's backend proves vectorability at run
+# time unless the host proved it for the launch (`vector`, see vector_output).
+bundle_store(results,maps,masks,vector::Bool)=vector ?
+    :(Shaders.coopmat_store_bundle_mapped(pointer(C),$results,$maps,$masks,Shaders.ProvenVectorBundle())) :
+    :(Shaders.coopmat_store_bundle_mapped(pointer(C),$results,$maps,$masks))
+function mapped_epilogue_body(plan,AI,vector::Bool)
     p=params(plan_config(plan))
     results=Expr(:tuple,[Symbol(:copy_result_,i) for i in 1:p.STM]...)
     maps=Expr(:tuple,[Symbol(:copy_map_,i) for i in 1:p.STM]...)
@@ -167,7 +171,7 @@ function mapped_epilogue_body(plan,AI)
                 copy_map_i=output_map
                 copy_mask_i=output_mask
             end
-            Shaders.coopmat_store_bundle_mapped(pointer(C),$results,$maps,$masks)
+            $(bundle_store(results,maps,masks,vector))
         end
     end
 end

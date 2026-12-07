@@ -10,23 +10,26 @@ function cpu()
     @testset "Exact K-stagger source order" begin
         traversal=B.TraversalPlan(group=8,stagger=32,stagger_stride=256)
         @test B.stagger_step(traversal,32,2)==4
+        # The shipped gfx1151 library's K16 solution 38 (SU32, SUS256) has staggerStrideShift 3.
+        @test B.stagger_step(traversal,16,2)==8
         @test B.stagger_step(B.TraversalPlan(stagger=32,stagger_stride=257),32,2)==8
         @test_throws B.UnsupportedPlan B.stagger_step(B.TraversalPlan(stagger=3,stagger_stride=256),32,2)
         @test_throws B.UnsupportedPlan B.stagger_step(B.TraversalPlan(stagger=32,stagger_stride=32),32,2)
         cases=((0,0),(32,0),(64,0),(96,0),(128,0),(256,1),(512,3),
                (1024,7),(1120,7),(2048,15),(3584,15),(4096,31))
-        for I in (Int32,Int64), (K,mask) in cases
-            @test B.stagger_mask(Val(32),Val(4),I(K÷32))==I(mask)
+        # A 256-byte stride is 4 K32 or 8 K16 tiles: the same masks and K rotations.
+        for I in (Int32,Int64), (depth,step) in ((32,4),(16,8)), (K,mask) in cases
+            @test B.stagger_mask(Val(32),Val(step),I(K÷depth))==I(mask)
             for tile_m in 0:63
-                rotation=B.stagger_offset(Val(32),Val(4),I(K÷32),I(tile_m),I(32))
+                rotation=B.stagger_offset(Val(32),Val(step),I(K÷depth),I(tile_m),I(depth))
                 @test rotation==I((tile_m & mask)*128)
-                order=[B.rotate_k(I(k),I(0),I(K),rotation) for k in 0:32:K-1]
+                order=[B.rotate_k(I(k),I(0),I(K),rotation) for k in 0:depth:K-1]
                 # Modulo is the independent mathematical reference, including
                 # non-power-of-two tile counts. Production avoids overflowing add.
-                expected=[I(mod(big(k)+(tile_m & mask)*128,K)) for k in 0:32:K-1]
+                expected=[I(mod(big(k)+(tile_m & mask)*128,K)) for k in 0:depth:K-1]
                 @test order==expected
-                @test sort(order)==I.(collect(0:32:K-1))
-                @test all(k->0<=k<K && k%32==0,order)
+                @test sort(order)==I.(collect(0:depth:K-1))
+                @test all(k->0<=k<K && k%depth==0,order)
             end
         end
         # A near-limit coordinate would overflow Int32 if rotation were added
@@ -57,8 +60,24 @@ function cpu()
         # traversal_source_k to both operands. GPU cases exercise that wiring.
         @test B.validate_plan(B.reference_plan(depth=32))
         @test B.validate_plan(B.reference_plan(depth=32,stagger=0))
-        @test_throws B.UnsupportedPlan B.validate_plan(B.reference_plan(depth=16,stagger=32))
         @test_throws B.UnsupportedPlan B.validate_plan(B.reference_plan(depth=32,stagger=3))
+    end
+    # Every recipe of the reference pipeline lowering staggers: rocBLAS's K16 solution 38
+    # (1024x1024x4096 on gfx1151) is the K16 one-buffer recipe with tile order 1 and K
+    # stagger 32. The Config K loop applies no traversal and keeps rejecting it.
+    @testset "K stagger on every reference recipe" begin
+        for (depth,buffers) in ((16,1),(32,1),(32,2))
+            plan=B.reference_plan(;depth,buffers,group=1,stagger=32)
+            @test B.validate_plan(plan)
+            body=string(B.planned_gemm_body(plan,true,true,true,Int64,:r,:k,true,true,false,Float16,Float16,false))
+            @test occursin("rotate_k",body) && occursin("krotation",body)
+        end
+        @test !occursin("rotate_k",string(B.planned_gemm_body(B.reference_plan(depth=16,stagger=0),
+            true,true,true,Int64,:r,:k,true,true,false,Float16,Float16,false)))
+        cfg=B.Config{B.Coop,4,4,2,2,1,(0,1),true,2,Int32,B.Pipeline{1,true,true}}
+        config=B.GemmPlan(cfg)
+        staggered=B.GemmPlan(cfg,config.copy_a,config.copy_b;traversal=B.TraversalPlan(group=2,stagger=32,stagger_stride=256))
+        @test_throws B.UnsupportedPlan B.validate_plan(staggered)
     end
 end
 
@@ -71,15 +90,17 @@ function gpu(d,checkcase)
             @test_skip qualified
             return nothing
         end
-        plan=B.reference_plan(depth=32)
-        @testset "zero K" checkcase(d,plan,(128,128,0))
-        @testset "multiple rotated M tiles K=$k" for k in (256,512,1120)
-            checkcase(d,plan,(512,256,k);ta=k==1120,tb=k==1120,
-                output=k==256 ? Float16 : Float32)
+        @testset "K$depth $buffers-buffer" for (depth,buffers,group) in ((32,1,8),(16,1,8),(16,1,1),(32,2,1))
+            plan=B.reference_plan(;depth,buffers,group,stagger=32)
+            @testset "zero K" checkcase(d,plan,(128,128,0))
+            @testset "multiple rotated M tiles K=$k" for k in (256,512,1120)
+                checkcase(d,plan,(512,256,k);ta=k==1120,tb=k==1120,
+                    output=k==256 ? Float16 : Float32)
+            end
+            # Eleven N tiles exercise a full G8 group and a final short group of3.
+            @testset "short final tile group" checkcase(d,plan,(512,1408,512))
+            @testset "non-power-of-two large K" checkcase(d,plan,(512,256,3584))
         end
-        # Eleven N tiles exercise a full G8 group and a final short group of3.
-        @testset "short final tile group" checkcase(d,plan,(512,1408,512))
-        @testset "non-power-of-two large K" checkcase(d,plan,(512,256,3584))
     end
     nothing
 end

@@ -159,9 +159,9 @@ function cpu(;artifact_dir=nothing)
     matrix=amd.ROCDeviceArray{Float16,2,amd.AS.Global}
     gemm_tt=Tuple{matrix,matrix,matrix,Nothing,typeof(identity),Val{:r},Val{:k},Val{true},Val{true},Val{false},Val{false},
                   ntuple(_->Int32,14)...,Float32,Float32}
-    function gemm_asm(kernel,name)
+    function gemm_asm(kernel,name;tt=gemm_tt)
         world=Base.get_world_counter()
-        job=gc.CompilerJob(gc.methodinstance(typeof(kernel),gemm_tt,world),config,world)
+        job=gc.CompilerJob(gc.methodinstance(typeof(kernel),tt,world),config,world)
         asm=sprint(io->gc.code_native(io,job))
         artifact_dir===nothing || write(joinpath(mkpath(artifact_dir),name*".s"),asm)
         asm
@@ -190,14 +190,51 @@ function cpu(;artifact_dir=nothing)
     @testset "Native reference A fragments read whole registers" begin
         for depth in (16,32)
             plan=MB.reference_plan(;depth)
-            asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,Int64}(),"reference-k$depth-paired")
+            asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,true,Int64}(),"reference-k$depth-paired")
             loop=main_loop_lines(asm)
             @test main_loop(asm).wmma==depth
-            @test !any(l->startswith(l,"ds_load_u16") || startswith(l,"ds_load_b64") || occursin("2addr_b64",l),loop)
+            @test !any(l->startswith(l,"ds_load_u16") || startswith(l,"ds_load_b64") || startswith(l,"ds_load_2addr_b64"),loop)
             @test count(startswith("ds_load_2addr_b32"),loop)==depth
             @test count(startswith("ds_load_b128"),loop)==depth÷2
             @test occursin(r"\.private_segment_fixed_size:\s*0",asm)
         end
+    end
+    # The K16 recipe's A pairs are interleaved by single-element shared stores, one
+    # compiler region per repetition: no register moves in the loop. Unfenced, LLVM merged
+    # the element stores of neighbouring repetitions back into pairs (10 v_mov_b16). K32
+    # keeps its register pairs (`stores=:gathered`).
+    @testset "Native K16 reference interleaves A pairs in shared memory" begin
+        for depth in (16,32)
+            asm=gemm_asm(MB.PlannedGemmKernel{MB.reference_plan(;depth),true,true,true,Int64}(),"reference-k$depth-stores")
+            loop=main_loop_lines(asm)
+            elements=count(l->startswith(l,"ds_store_b16 ") || startswith(l,"ds_store_b16_d16_hi "),loop)
+            moves=count(startswith("v_mov_b16"),loop)
+            @test depth==16 ? (elements,moves)==(16,0) : elements==0 && moves>0
+        end
+        # Its four copies of each operand share one lane offset; the copies' deltas are
+        # uniform bases (`bases=:shared`): one vector address operation per operand.
+        loop=main_loop_lines(gemm_asm(MB.PlannedGemmKernel{MB.reference_plan(depth=16),true,true,true,Int64}(),"reference-k16-stores"))
+        @test count(l->startswith(l,"v_") && !startswith(l,"v_wmma"),loop)==2
+        @test count(startswith("global_load_b64 "),loop)==8
+    end
+    # A launch whose output the host proved (vector_output) stores every register of a
+    # four-fragment bundle with one 64-bit store and no run-time contiguity or alignment
+    # test. Those tests, their 64-bit address compares and the scalar fallback cost the
+    # K32 plan 6% at 4096x4096x256 on gfx1151 (25.7 vs 27.2 TFLOPS).
+    @testset "Native reference epilogue stores proven bundles as vectors" begin
+        plan=MB.reference_plan(depth=32,stagger=0)
+        for vector in (false,true)
+            asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,vector,Int64}(),"reference-k32-output-$(vector ? "proven" : "checked")")
+            @test count(r"(?m)^\s*global_store_b64 ",asm)==32
+            @test count(r"(?m)^\s*global_store_b16 ",asm)==(vector ? 0 : 64)
+            @test count(r"(?m)^\s*v_cmp_ne_u64",asm)==(vector ? 0 : 64)
+        end
+        # α = 1 launches pass UnitScale: the epilogue multiplies by nothing.
+        unit=Tuple{gemm_tt.parameters[1:end-2]...,MB.UnitScale,Float32}
+        asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,true,Int64}(),"reference-k32-output-unit-alpha";tt=unit)
+        vector_multiply=r"v_(?:dual_)?mul_f32"
+        @test !occursin(vector_multiply,asm) && count(r"(?m)^\s*global_store_b64 ",asm)==32
+        @test occursin(vector_multiply,gemm_asm(MB.PlannedGemmKernel{plan,true,true,true,Int64}(),"reference-k32-output-proven"))
     end
     tt=Tuple{single,half,half}
     @testset "Native compiler operand phase boundary" begin

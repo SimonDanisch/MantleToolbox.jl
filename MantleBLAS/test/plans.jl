@@ -79,16 +79,31 @@ function cpu()
             @test all(sa((row(w,c,f),2p+2))==sa((row(w,c,f),2p))+64 for w in 0:1,c in 0:15,f in 0:3,p in 0:depth÷2-2)
             @test all(sa((row(w,c,f+1),0))==sa((row(w,c,f),0))+32depth for w in 0:1,c in 0:15,f in 0:2)
             @test sort([sa((r,k)) for r in 0:127,k in 0:depth-1][:])==0:128depth-1
-            # Each thread stores whole registers: the K pair of one row from consecutive
-            # repetitions, two rows (16 bytes) or one row (8 bytes) at a time.
+            # K32 stores whole registers: the K pair of one row from consecutive
+            # repetitions, two rows (16 bytes) at a time. K16 stores each repetition's
+            # values on their own, one element at a time: shared memory pairs them.
             stores,unit=B.shared_stores(ref.copy_a,B.sharedwidth(B.plan_config(ref)))
-            @test unit==(depth==16 ? 2 : 4)
+            @test B.copy_stores(ref.copy_a)===(depth==16 ? :separate : :gathered)
+            @test B.copy_stores(ref.copy_b)===:gathered
+            @test B.copy_bases(ref.copy_a)===B.copy_bases(ref.copy_b)===(depth==16 ? :shared : :per_repetition)
             @test all(!s.direct for s in stores)
-            @test all(stores) do s
-                (q,v),(q1,v1)=s.sources[1],s.sources[2]
-                q1==q+1 && v1==v && ref.copy_a.map(0,v1,q1)==ref.copy_a.map(0,v,q).+(0,1)
+            if depth==32
+                @test unit==4
+                @test all(stores) do s
+                    (q,v),(q1,v1)=s.sources[1],s.sources[2]
+                    q1==q+1 && v1==v && ref.copy_a.map(0,v1,q1)==ref.copy_a.map(0,v,q).+(0,1)
+                end
+            else
+                @test unit==1 && length(stores)==16
+                @test all(s->length(s.sources)==1 && s.ready==first(only(s.sources)),stores)
+                @test sort([only(s.sources) for s in stores])==[(q,v) for q in 0:3 for v in 0:3]
             end
             @test all(s->s.direct,first(B.shared_stores(ref.copy_b,8)))
+            separate=B.CopyPlan(ref.copy_b.map,ref.copy_b.source,ref.copy_b.destination;
+                width=B.copy_width(ref.copy_b),alignment_bytes=B.copy_alignment(ref.copy_b),stores=:separate)
+            # B's values are consecutive in shared memory: separate stores are its whole chunks.
+            @test first(B.shared_stores(separate,8))==first(B.shared_stores(ref.copy_b,8))
+            @test_throws ArgumentError B.CopyPlan(ref.copy_a.map,ref.copy_a.source,ref.copy_a.destination;stores=:other)
         end
         # Shared double buffering is a K32 recipe only (solution 71), exact tiles only.
         @test_throws B.UnsupportedPlan B.reference_plan(depth=16,buffers=2)
@@ -121,7 +136,7 @@ function host_launch()
             planned=B.launch(p,c,aa,bb;static=false,workgroup_bound=256)
             @test planned.args===old.args
             @test (planned.ndrange,planned.group,planned.workgroup_bound)==(old.ndrange,old.group,old.workgroup_bound)
-            @test typeof(planned.kern)===B.PlannedGemmKernel{p,na && offset==1,nb && offset==1,Int64}
+            @test typeof(planned.kern)===B.PlannedGemmKernel{p,na && offset==1,nb && offset==1,false,Int64}
             @test typeof(old.kern)===B.GemmKernel{cfg,na && offset==1,nb && offset==1,Int64}
         end
         # Fallback decided per launch: one K block's offsets fit 32 bits either way,
@@ -131,7 +146,7 @@ function host_launch()
             bb=PlanHostArray(Float16,(k,128),d;steps=(1,k+8))
             planned=B.launch(p,c,aa,bb;static=false)
             old=B.launch(cfg,c,aa,bb;static=false)
-            @test typeof(planned.kern)===B.PlannedGemmKernel{p,uniform,true,Int64}
+            @test typeof(planned.kern)===B.PlannedGemmKernel{p,uniform,true,false,Int64}
             @test typeof(old.kern)===B.GemmKernel{cfg,uniform,true,Int64}
             @test planned.args[8]===old.args[8]===Val(true)
         end
@@ -174,6 +189,32 @@ function host_launch()
         staggered=B.reference_plan(depth=32)
         @test_throws B.UnsupportedPlan B.launch(staggered,PlanHostArray(Float16,(128,128),qualified),
             PlanHostArray(Float16,(128,256),qualified),PlanHostArray(Float16,(256,128),qualified);splits=2)
+        # A mapped exact plan's epilogue stores whole fragment bundles (four consecutive
+        # rows) as vectors only where the host proves a unit row stride and a four-element
+        # aligned start for every bundle of the output: zero-based offset, column stride and
+        # base alignment. Run-time checked stores everywhere else.
+        vector(T,plan=mapped;kw...)=typeof(B.launch(plan,PlanHostArray(T,(128,128),qualified;kw...),qa,qb;static=false).kern).parameters[4]
+        @test vector(Float16)
+        @test vector(Float16;offset=5)
+        @test !vector(Float16;offset=2)
+        @test !vector(Float16;alignment=4)
+        @test vector(Float16;alignment=8)
+        @test vector(Float32)
+        @test !vector(Float32;alignment=8)
+        @test vector(Float16;steps=(1,132))
+        @test !vector(Float16;steps=(1,130))
+        @test !vector(Float16;steps=(128,1))
+        @test !vector(Float16,B.reference_plan(depth=16,stagger=0,exact=false))
+        @test B.vector_output(mapped,PlanHostArray(Float32,(128,128),qualified),1,1,128,128*128)
+        @test !B.vector_output(mapped,PlanHostArray(Float32,(128,128),qualified),1,1,128,128*128+2)
+        # Proven stores address the output with 32-bit byte offsets: at most 2^32 bytes.
+        @test B.vector_output(mapped,PlanHostArray(Float16,(65536,32768),qualified),1,1,65536,0)
+        @test !B.vector_output(mapped,PlanHostArray(Float16,(65536,32772),qualified),1,1,65536,0)
+        # α = 1 reaches the epilogue as UnitScale, which scales by nothing.
+        @test B.launch(mapped,PlanHostArray(Float16,(128,128),qualified),qa,qb;static=false).args[end-1]===B.UnitScale()
+        @test B.launch(mapped,PlanHostArray(Float16,(128,128),qualified),qa,qb;α=.5f0,static=false).args[end-1]===.5f0
+        @test B.launch(cfg,c,a,b;static=false).args[end-1]===B.UnitScale()
+        @test 3f0*B.UnitScale()===3f0
         # 8-byte copy eligibility uses actual declared alignment and tile origins.
         copy=mapped.copy_a
         @test first(B.plan_copy_access_static(Val(copy),(1,128),8,1,64,Float16))

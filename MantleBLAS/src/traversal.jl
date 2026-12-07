@@ -38,7 +38,10 @@ function validate_traversal(plan::GemmPlan)
         t.stagger_stride==0 || throw(UnsupportedPlan("zero stagger requires zero stagger stride"))
         return true
     end
-    p.KA==2 && bounded_reference_pipeline(plan) || throw(UnsupportedPlan("K stagger currently requires an exact bounded K32 pipeline"))
+    # The reference pipeline lowering is the K loop that reads source K through
+    # traversal_source_k; it rotates every recipe the same way (K16 and K32, one or two
+    # shared buffers), as Tensile applies StaggerU to any DepthU (solution 38: K16, 99: K32).
+    bounded_reference_pipeline(plan) || throw(UnsupportedPlan("K stagger requires the reference pipeline lowering"))
     step=stagger_step(plan.traversal,bk(cfg),sizeof(stagingtype(cfg)))
     Int128(step)*t.stagger<=div(Int128(typemax(p.I)),bk(cfg)) ||
         throw(UnsupportedPlan("stagger range exceeds the kernel index type"))

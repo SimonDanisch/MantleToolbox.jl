@@ -66,6 +66,14 @@ end
     return Mantle.coopmat_mul(c, α)
 end
 
+"""The launch's α when it is exactly one (the default and every split-K product): the
+epilogue then multiplies by nothing. Its multiplies were 1% of the K32 reference plan
+at 4096x4096x256 on gfx1151, where the epilogue is a large part of each tile's work."""
+struct UnitScale end
+@inline scale(c::AcceleratedMatrix{Float32,M,N,Accumulator}, ::UnitScale) where {M,N} = c
+@inline Base.:*(v::Float32, ::UnitScale) = v
+epilogue_scale(α::Float32) = α == 1f0 ? UnitScale() : α
+
 # Epilogue of one output element: alpha, beta, row bias, conversion, then `epi`.
 @inline function store_fragment!(C, off, ld, c::AcceleratedMatrix{Float32,M,N,Accumulator}, epi::F) where {M,N,F}
     m = convert(AcceleratedMatrix{eltype(C),M,N,Accumulator}, c)

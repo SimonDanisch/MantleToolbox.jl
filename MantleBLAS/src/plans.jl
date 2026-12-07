@@ -149,7 +149,8 @@ function reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
     base=GemmPlan(cfg)
     width=depth÷4
     # Every thread copies the two K values of a pair in consecutive repetitions, so
-    # it can store whole shared vectors of the paired A layout below.
+    # it can store whole shared vectors of the paired A layout below (K32; K16 stores
+    # them separately, see `stores`).
     amap=depth==16 ? LogicalMap(Layout(((32,4),4,4),((4,512),1,128)),(128,16)) :
         LogicalMap(Layout((((16,2),4),8,(2,2)),(((8,256),1024),1,(128,512))),(128,32))
     bmap=LogicalMap(Layout((((4,8),4),width,4),(((128*width,1),32),128,8)),(128,depth))
@@ -165,10 +166,19 @@ function reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
     # into one 128-bit read per lane and moved them apart, spilling the K32 loop.
     shared_a=Layout(((4,16,2),(2,depth÷2)),((32depth,2,32),(1,64)))
     shared_b=compose_layout(BlockPad(64,8),Layout((128,depth),(depth,1)))
-    # One-buffer recipes keep per-repetition copy offsets: shared bases moved eight
-    # address reloads into the K32 one-buffer loop on gfx1151 (unmeasured on GPU).
-    bases=buffers==2 ? :shared : :per_repetition
-    a=CopyPlan(amap,base.copy_a.source,shared_a;width=width,alignment_bytes=2width,bases)
+    # The K32 one-buffer recipe keeps per-repetition copy offsets: shared bases moved
+    # eight address reloads into its loop on gfx1151 and ran within 0.3% of them at
+    # 4096x4096x256. The K16 recipe shares one lane offset per operand among its four
+    # copies, with each copy's delta in its own uniform base, as Tensile does: 2 instead
+    # of 8 vector address operations per tile, +0.7% at 1024x1024x4096 on gfx1151.
+    bases=buffers==2 || depth==16 ? :shared : :per_repetition
+    # Shared memory, not registers, interleaves the K16 tile's A pairs: 16 single-element
+    # stores replaced 12 v_mov_b16 and 5 stores per tile, +1.6% at 1024x1024x4096 and +1.9%
+    # at 1024^3 on gfx1151, where the loop runs at the speed of its VALU work (16 extra
+    # FMAs per tile cost 2.5%). K32 keeps the register pairs: its 32 element stores per
+    # tile ran 1.2% below 24 moves and 7 stores at 4096x4096x256.
+    stores=depth==16 ? :separate : :gathered
+    a=CopyPlan(amap,base.copy_a.source,shared_a;width=width,alignment_bytes=2width,bases,stores)
     b=CopyPlan(bmap,base.copy_b.source,shared_b;width=width,alignment_bytes=2width,bases)
     atom_a=LogicalMap(Layout((((16,2),(2,2)),16,4),(((4,0),(64,0)),128,1)),(128,16))
     atom_b=LogicalMap(Layout((((16,2),(2,2)),16,(2,2)),(((2,0),(0,32)),128,(1,64))),(128,16))

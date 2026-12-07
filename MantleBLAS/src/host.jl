@@ -101,7 +101,7 @@ function launch_configuration(cfg::Type{<:Config}, C, A, B, ::Val{Mapped}, share
              ksplit, splits == 1 ? 0 : M * N)
     args = (c[1], a[1], b[1], bias, epi, Val(la), Val(lb), Val(va), Val(vb), Val(so), Val(splits > 1),
             (static ? map(x -> Val(I(x)), shape) : map(I, shape))...,
-            Float32(α), Float32(β))
+            epilogue_scale(Float32(α)), Float32(β))
     kern = config_kernel(cfg, ua, ub, address_index_type(dev))
     return KernelLaunch(kern, args, splits * nblk * wgsize(cfg), wgsize(cfg); workgroup_bound)
 end

@@ -44,7 +44,7 @@ function cpu(B=MB)
             pipeline=B.PipelinePlan(buffers=1,phases=2,operand_slots=2,prefetch=true),
             storage_elements=B.plan_storage(original))
         @test B.prefetch_staging(B.plan_config(p)) && !B.bounded_reference_pipeline(p)
-        body=macroexpand(B,B.planned_gemm_body(p,true,true,Int64,:r,:k,true,true,false,Float16,Float16,false))
+        body=macroexpand(B,B.planned_gemm_body(p,true,true,false,Int64,:r,:k,true,true,false,Float16,Float16,false))
         loop,seq,ordered=prefetch_loop(body,(:physical_a_4,:physical_b_4),:c_1_1)
         @test ordered
         @test count(==(:coopmat_load_mapped),seq)==2*(4+4)
@@ -208,7 +208,8 @@ function upload(d,x)
     uploaded
 end
 
-function gpu_case(d,p,shape;output=Float32,ta=false,tb=false,β=.25f0,offset=true,splits=1)
+# `vector`: the epilogue's expected host proof (vector_output), checked when given.
+function gpu_case(d,p,shape;output=Float32,ta=false,tb=false,β=.25f0,offset=true,splits=1,vector=nothing)
     m,n,k=shape; α=.75f0; epi=abs
     cfg=MB.plan_config(p)
     bytes=MB.params(cfg).ST*sum(MB.plan_storage(p))*sizeof(MB.stagingtype(cfg))+MB.plan_scratch_bytes(p)
@@ -227,14 +228,14 @@ function gpu_case(d,p,shape;output=Float32,ta=false,tb=false,β=.25f0,offset=tru
     storage=KI.allocate(d,output,(m*n+2,)); fill!(storage,output(-7))
     c=offset ? reshape(view(storage,2:m*n+1),m,n) : KI.allocate(d,output,(m,n))
     copyto!(c,ch)
-    if splits==1
-        MB.launch!(d,(MB.launch(p,c,a,b;α,β,bias,epi,static=false),))
+    launches=if splits==1
+        (MB.launch(p,c,a,b;α,β,bias,epi,static=false),)
     else
         partial=MB.partials(d,m,n,splits)
-        main=MB.launch(p,c,a,b;splits,partials=partial,static=false)
-        reduce=MB.reduce_launch(c,partial;α,β,bias,epi)
-        MB.launch!(d,(main,reduce))
+        (MB.launch(p,c,a,b;splits,partials=partial,static=false),MB.reduce_launch(c,partial;α,β,bias,epi))
     end
+    vector===nothing || @test typeof(first(launches).kern).parameters[4]===vector
+    MB.launch!(d,launches)
     KI.synchronize(d)
     expected=epi.(output.(α.*(Float32.(ah)*Float32.(bh)).+β.*Float32.(ch).+bias_h))
     tolerance=output===Float16 ? .0015 : 3e-5
@@ -265,6 +266,14 @@ function gpu(d)
         end
         @testset "K16 split K" begin
             gpu_case(d,exact,(128,128,64);splits=3)
+        end
+        # Aligned dense outputs (and split partials) store bundles through the host's
+        # vector proof; an output at an odd offset keeps the run-time checked store.
+        @testset "K$depth proven vector output $output offset=$offset" for depth in (16,32),
+                output in (Float16,Float32),offset in (false,true)
+            plan=MB.reference_plan(;depth,stagger=0)
+            gpu_case(d,plan,(256,384,2depth);output,offset,vector=!offset)
+            gpu_case(d,plan,(256,384,2depth);output,offset,β=0f0,splits=2,vector=true)
         end
         @testset "K32 layout only exact=$isexact" for isexact in (false,true)
             original=MB.reference_plan(depth=32,stagger=0,exact=isexact)

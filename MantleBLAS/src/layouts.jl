@@ -209,21 +209,29 @@ proofs where the caller already knows that the actual base is suitably aligned.
 destination offsets plus a workgroup-uniform offset (Tensile's one address
 register per operand with constant offsets); plan validation must prove that
 every thread agrees. `:per_repetition` computes each repetition's lane offsets.
+
+`stores=:gathered` writes shared memory in the widest units a thread's values fill,
+gathering values of several repetitions in registers where the destination interleaves
+them. `:separate` writes each repetition's consecutive values on their own, down to
+single elements, so shared memory does the interleaving instead of register moves.
 """
-struct CopyPlan{Map,Source,Destination,Width,Alignment,Bases}
+struct CopyPlan{Map,Source,Destination,Width,Alignment,Bases,Stores}
     map::Map
     source::Source
     destination::Destination
 end
-function CopyPlan(map,source,destination; width::Integer=1,alignment_bytes::Integer=1,bases::Symbol=:per_repetition)
+function CopyPlan(map,source,destination; width::Integer=1,alignment_bytes::Integer=1,bases::Symbol=:per_repetition,
+                  stores::Symbol=:gathered)
     width > 0 && alignment_bytes > 0 && ispow2(alignment_bytes) ||
         throw(ArgumentError("copy width must be positive and alignment a power of two"))
     bases in (:per_repetition,:shared) || throw(ArgumentError("copy bases must be :per_repetition or :shared"))
-    CopyPlan{typeof(map),typeof(source),typeof(destination),Int(width),Int(alignment_bytes),bases}(map,source,destination)
+    stores in (:gathered,:separate) || throw(ArgumentError("copy stores must be :gathered or :separate"))
+    CopyPlan{typeof(map),typeof(source),typeof(destination),Int(width),Int(alignment_bytes),bases,stores}(map,source,destination)
 end
 copy_width(::CopyPlan{M,S,D,W}) where {M,S,D,W} = W
 copy_alignment(::CopyPlan{M,S,D,W,A}) where {M,S,D,W,A} = A
 copy_bases(::CopyPlan{M,S,D,W,A,B}) where {M,S,D,W,A,B} = B
+copy_stores(::CopyPlan{M,S,D,W,A,B,T}) where {M,S,D,W,A,B,T} = T
 @inline source_offset(p::CopyPlan,t,v,r,runtime::Tuple=()) = p.source(p.map(t,v,r),runtime)
 @inline destination_offset(p::CopyPlan,t,v,r,runtime::Tuple=()) = p.destination(p.map(t,v,r),runtime)
 

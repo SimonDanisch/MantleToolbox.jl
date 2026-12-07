@@ -171,7 +171,7 @@ function gpu(d)
             # Operands contiguous along their copy vectors take 16-byte copies from one
             # uniform base (A transposed and B as is, for this atom).
             va = (ta ? :k : :r) === MB.vecdim(cfg, Val(:A)); vb = (tb ? :r : :k) === MB.vecdim(cfg, Val(:B))
-            @test typeof(l.kern) === MB.PlannedGemmKernel{p,va,vb,MB.address_index_type(d)}
+            @test typeof(l.kern) === MB.PlannedGemmKernel{p,va,vb,false,MB.address_index_type(d)}
             @test l.args[8] === Val(va) && l.args[9] === Val(vb)
             (ta, tb) == (true, false) && @test va && vb
             MB.launch!(d, (l,)); KI.synchronize(d)

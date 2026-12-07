@@ -59,10 +59,35 @@ end
 # Val(runtime_bool) / Kernel{runtime_bool} construction otherwise boxes the
 # entire launch tuple and performs dynamic type construction on every call.
 @inline plan_flag(x::Bool)=x ? Val(true) : Val(false)
+launch_value(x)=x
+launch_value(::Val{x}) where x=x
+
+"""
+    vector_output(plan, output, co, cr, cc, ps) -> Bool
+
+Host proof that a mapped exact plan's epilogue may store its fragment bundles as
+vectors ([`Shaders.ProvenVectorBundle`](@ref)) into `output`, the array its launch
+writes (C or the split partials), with one-based offset `co`, row and column strides
+`cr`, `cc` and split plane stride `ps`. A bundle holds the `STM` fragments of rows
+`4c+f` (`ReferenceCMap`), so a unit row stride makes its destinations consecutive, and
+its first row, a multiple of `STM`, starts a whole vector when the zero-based offset,
+the column stride, the plane stride and the base alignment are multiples of it. The
+destinations lie in `output`, so an output of at most 2^32 bytes keeps them within
+2^32 bytes of its pointer.
+"""
+function vector_output(plan,output,co,cr,cc,ps)
+    p=params(plan_config(plan));width=p.STM
+    mapped_matrix(plan) && p.EXACT && cr==1 && (co-1)%width==0 && cc%width==0 && ps%width==0 &&
+        Mantle.basealignment(output)>=width*sizeof(eltype(output)) &&
+        Int128(length(output))*sizeof(eltype(output))<=Int128(typemax(UInt32))+1
+end
+
 function finish_plan_launch(::Val{P},l,::Val{VA},::Val{VB},::Val{UA},::Val{UB},::Type{AI}) where {P,VA,VB,UA,UB,AI}
     args=Base.setindex(Base.setindex(l.args,Val(VA),8),Val(VB),9)
     mapped_matrix(P) && (args=Base.setindex(args,Val(false),10))
-    KernelLaunch(PlannedGemmKernel{P,UA,UB,AI}(),args,l.ndrange,l.group;workgroup_bound=l.workgroup_bound)
+    co,cr,cc,ps=map(launch_value,(args[15],args[16],args[17],args[25]))
+    kern=vector_output(P,args[1],co,cr,cc,ps) ? PlannedGemmKernel{P,UA,UB,true,AI}() : PlannedGemmKernel{P,UA,UB,false,AI}()
+    KernelLaunch(kern,args,l.ndrange,l.group;workgroup_bound=l.workgroup_bound)
 end
 
 function prepare_plan(plan::GemmPlan,C,A,B; splits::Int=1,
