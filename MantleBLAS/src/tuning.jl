@@ -453,7 +453,7 @@ end
 
 # Tile order and K stagger change the reference recipes by 3-7% on gfx1151 at
 # 2048-4096 (group 1 or 2 ahead of the recipes' 8), so all of them are measured.
-# Tuned with padded shared B only: on gfx1151 (HP; out/mantleblas/validation-54bfcf93) at
+# Tuned with padded shared B only: on gfx1151 (measured 2026-12-07) at
 # 1024^3, 1024x1024x4096 and 4096^3, swizzled B ran at 0.98-1.02x padded in the K16
 # recipe and 0.83-1.01x in the K32 one-buffer recipe (256 VGPRs, scratch), and lifted
 # the two-buffer recipe to at most 25.1 TFLOPS, below the best padded recipe (26.8-30.3).
@@ -536,8 +536,8 @@ function flexibleatom(caps, m, n, ::Type{T}) where {T}
     return nothing
 end
 
-# Register tiles are tuned with padded shared rows only: on gfx1151 (HP;
-# out/mantleblas/validation-54bfcf93) the best swizzled Float32 tile ran 1-4% below the
+# Register tiles are tuned with padded shared rows only: on gfx1151 (measured
+# 2026-12-07) the best swizzled Float32 tile ran 1-4% below the
 # best padded one from 512^3 to 4096^3, its XORs costing 30-75 more VGPRs in the
 # outer-product tiles. Swizzled rows stay available through `swizzled_rows`.
 function tuningcandidates(caps, Ta, Tb)
