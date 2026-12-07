@@ -136,10 +136,12 @@ end
 """A runnable plan for the existing matrix atom, with independently chosen copy ownership.
 `input_types` determine global copy width, not shared storage or accumulator type.
 """
-function GemmPlan(cfg::Type{<:Config}; input_types=(Float16,Float16), copy_order=(:r,:k))
-    GemmPlan(cfg,operand_copy_plan(cfg,:A,input_types[1];order=copy_order[1]),
-                 operand_copy_plan(cfg,:B,input_types[2];order=copy_order[2]))
-end
+GemmPlan(cfg::Type{<:Config}; input_types=(Float16,Float16), copy_order=(:r,:k)) =
+    GemmPlan(cfg,input_types...,Val(copy_order))
+# The layout algebra derives the plan once per signature, when this method specializes;
+# calls return it as a constant.
+@generated GemmPlan(::Type{C},::Type{Ta},::Type{Tb},::Val{O}) where {C<:Config,Ta,Tb,O} =
+    GemmPlan(C,operand_copy_plan(C,:A,Ta;order=O[1]),operand_copy_plan(C,:B,Tb;order=O[2]))
 
 struct UnsupportedPlan <: Exception
     reason::String
@@ -153,8 +155,11 @@ buffers (71). Defaults for tile order and K stagger follow the same solutions;
 the two-buffer recipe places both buffers in Tensile's shared arena. `swizzled_b`
 replaces shared B's padding by the narrowest swizzle under which its fragment row reads
 and copy stores are free of bank conflicts ([`conflict_free_swizzle`](@ref))."""
-function reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
-                        stagger=(depth,buffers)==(32,1) ? 32 : 0, exact=true, swizzled_b=false)
+reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
+               stagger=(depth,buffers)==(32,1) ? 32 : 0, exact=true, swizzled_b=false) =
+    reference_plan(Val((depth,buffers,group,stagger,exact,swizzled_b)))
+# The derivation, which the generated `reference_plan(::Val)` runs once per recipe.
+function reference_plan(depth,buffers,group,stagger,exact,swizzled_b)
     depth in (16,32) || throw(ArgumentError("reference depth must be 16 or 32"))
     buffers==1 || (buffers,depth)==(2,32) ||
         throw(UnsupportedPlan("reference shared double buffering exists only for the K32 recipe"))

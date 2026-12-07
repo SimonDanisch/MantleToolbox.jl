@@ -154,6 +154,21 @@ function cpu()
         d.mapped=true
         clear_tuning!()
     end
+    # The layout algebra derives a plan once per signature, at generation time. At
+    # 54bfcf93 every default selection rebuilt the reference plan, 1.5 MB and 1.2 ms per
+    # call on gfx1151, and the untuned gemm! fell from 26.6 to 1.5 TFLOPS at 1024^3.
+    @testset "default selection derives no plan per call" begin
+        clear_tuning!()
+        reference()=B.reference_plan(depth=32,group=2,stagger=0)
+        canonical()=B.GemmPlan(cfg;input_types=(Float16,Float16))
+        selection()=B.selectexecution(d,c,a,b,128,128,64)
+        reference();canonical();selection()
+        @test @allocated(reference())==0
+        @test @allocated(canonical())==0
+        # A cached lookup: 2352 bytes in 24 allocations on Julia 1.12.
+        @test @allocated(selection())<=4096
+        clear_tuning!()
+    end
     @testset "tuning measures the reference plans" begin
         @test B.supported(B.Coop,caps,Float16,Float16)
         available=B.tuningcandidates(caps,128,128,64,Float16,Float16,Float32)

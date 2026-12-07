@@ -319,3 +319,7 @@ end
     validate_plan(P)
     :(true)
 end
+
+# The layout algebra derives a reference recipe's plan once, when this method specializes
+# on the recipe; calls return it as a constant. Defined after every function it calls.
+@generated reference_plan(::Val{R}) where R = reference_plan(R...)
