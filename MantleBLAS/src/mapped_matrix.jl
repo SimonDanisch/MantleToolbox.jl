@@ -1,34 +1,11 @@
-# Reference composition in LOGICAL matrix coordinates. No lane or fragment
-# component index is inspected here; KI's backend owns physical representation.
-struct ReferenceAMap{L,I}
-    layout::L
-    wave_m::I
-    fragment::I
-    phase::I
-    base::I
-end
-@inline function (m::ReferenceAMap)(row,column)
-    I=typeof(m.base)
-    # Physical matrix B is logical A transpose.
-    r=I(64)*m.wave_m+I(4)*I(column)+m.fragment
-    k=I(16)*m.phase+I(row)
-    m.base+m.layout((r,k))
-end
-struct ReferenceBMap{L,I}
-    layout::L
-    wave_n::I
-    fragment::I
-    phase::I
-    base::I
-end
-@inline function (m::ReferenceBMap)(row,column)
-    I=typeof(m.base)
-    # Physical matrix A is logical B transpose.
-    n=I(32)*m.wave_n+I(2)*I(row)+rem(m.fragment,I(2))+I(64)*div(m.fragment,I(2))
-    k=I(16)*m.phase+I(column)
-    m.base+m.layout((n,k))
-end
-struct ReferenceCMap{I}
+# Mapped matrix memory operations in LOGICAL matrix coordinates, derived from the plan's
+# tiled MMA (partitions.jl). No lane or fragment component index is inspected here;
+# KI's backend owns the physical representation.
+
+"""The output of one accumulator fragment: the tile's row and column of each element
+(row, column) of the physical fragment, `M` and `N` the tiled MMA's output partition
+([`partition_output`](@ref)) at the fragment's subgroup and index, and its element offset."""
+struct OutputMap{M,N,I}
     tile_m::I
     tile_n::I
     wave_m::I
@@ -39,28 +16,37 @@ struct ReferenceCMap{I}
     row_stride::I
     column_stride::I
 end
-@inline function matrix_coordinates(m::ReferenceCMap,row,column)
-    I=typeof(m.offset)
-    r=m.tile_m+I(64)*m.wave_m+I(4)*I(column)+m.fragment_m
-    c=m.tile_n+I(32)*m.wave_n+I(2)*I(row)+rem(m.fragment_n,I(2))+I(64)*div(m.fragment_n,I(2))
-    r,c
+"The output map type of a tiled MMA, for generated code."
+output_map_type(mma::TiledMMA,::Type{I}) where I = OutputMap{partition_output(mma)...,I}
+@inline function matrix_coordinates(o::OutputMap{M,N},row,column) where {M,N}
+    I=typeof(o.offset)
+    accumulate_offset(o.tile_m,M,(o.wave_m,I(row),I(column),o.fragment_m)),
+        accumulate_offset(o.tile_n,N,(o.wave_n,I(row),I(column),o.fragment_n))
 end
-@inline function (m::ReferenceCMap)(row,column)
-    r,c=matrix_coordinates(m,row,column)
-    m.offset+r*m.row_stride+c*m.column_stride
+@inline function (o::OutputMap)(row,column)
+    r,c=matrix_coordinates(o,row,column)
+    o.offset+r*o.row_stride+c*o.column_stride
 end
-struct ReferenceBiasMap{M}
+struct OutputBiasMap{M}
     output::M
 end
-@inline (m::ReferenceBiasMap)(r,c)=first(matrix_coordinates(m.output,r,c))
-struct ReferenceBounds{Map,I}
+@inline (m::OutputBiasMap)(r,c)=first(matrix_coordinates(m.output,r,c))
+struct OutputBounds{Map,I}
     output::Map
     rows::I
     columns::I
 end
-@inline function (m::ReferenceBounds)(r,c)
+@inline function (m::OutputBounds)(r,c)
     row,column=matrix_coordinates(m.output,r,c)
     row<m.rows && column<m.columns
+end
+
+"""Whether a subgroup's row fragments hold consecutive rows, the first a multiple of their
+count, at every fragment element: what lets the epilogue store them as one vector."""
+function bundled_output_rows(mma::TiledMMA)
+    m=first(partition_output(mma)); stm=mma_params(mma).atoms[1]
+    modes=layout_modes(m)
+    last(modes)===Layout(stm,1) && all(d->d%stm==0,flatten_tuple(map(layout_stride,modes[1:end-1])))
 end
 
 # A generic logical matrix slice of a static coordinate layout. The first two
@@ -76,33 +62,12 @@ end
     m.base+m.layout((I(row),I(column),m.coordinates...))
 end
 
-# Recipe-to-layout composition runs during kernel generation. Shared memory's
-# own layout is composed with logical A/B coordinates, then generic bounded
-# simplification preserves affine fragment offsets across blocked padding.
-function reference_operand_layout(memory,op)
-    shape=layout_shape(memory)
-    length(shape)==2 || throw(UnsupportedPlan("reference operand memory must have a 128×K logical domain"))
-    rows,depth=map(shape_size,shape)
-    rows==128 && depth%16==0 ||
-        throw(UnsupportedPlan("reference operand memory must have a 128×K logical domain"))
-    domain=((2,8),16,2,(2,2),depth÷16)
-    if op===:A
-        row=Layout(domain,((0,0),4,64,(1,2),0))
-        k=Layout(domain,((1,2),0,0,(0,0),16))
-    elseif op===:B
-        row=Layout(domain,((2,4),0,32,(1,64),0))
-        k=Layout(domain,((0,0),1,0,(0,0),16))
-    else
-        throw(ArgumentError("operand must be :A or :B"))
-    end
-    compose_coordinate_layout(memory,(row,k))
-end
-
-mapped_matrix(plan)=matrix_params(plan.matrix).orientation===:transpose_product
+mapped_matrix(plan)=mapped(plan.matrix)
+operand_memory_layout(plan,op)=operand_memory_layout(plan.matrix,op,plan.copy_a.destination,plan.copy_b.destination)
 plan_scratch_bytes(plan)=mapped_matrix(plan) ? 0 : scratch_bytes(plan_config(plan))
 function mapped_multiply_body(plan)
     cfg=plan_config(plan); p=params(cfg); I=p.I
-    ma=QuoteNode(reference_operand_layout(plan.copy_a.destination,:A)); mb=QuoteNode(reference_operand_layout(plan.copy_b.destination,:B))
+    ma=QuoteNode(operand_memory_layout(plan,:A)); mb=QuoteNode(operand_memory_layout(plan,:B))
     b=quote
         map_b=MatrixMemoryMap($mb,(s÷$I(2),$I(j-1),$I(kt-1)),oB*$I($(sharedwidth(cfg))))
         physical_a_j=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixA},
@@ -117,9 +82,9 @@ function mapped_multiply_body(plan)
 end
 
 function mapped_epilogue_value_body(plan,AI)
-    mask=params(plan_config(plan)).EXACT ? :(Shaders.unmasked_matrix_element) : :(ReferenceBounds(output_map,$AI(M),$AI(N)))
+    mask=params(plan_config(plan)).EXACT ? :(Shaders.unmasked_matrix_element) : :(OutputBounds(output_map,$AI(M),$AI(N)))
     quote
-        output_map=ReferenceCMap($AI(tm),$AI(tn),$AI(s%Int32(2)),$AI(s÷Int32(2)),
+        output_map=$(output_map_type(plan.matrix,AI))($AI(tm),$AI(tn),$AI(s%Int32(2)),$AI(s÷Int32(2)),
             $AI(i-1),$AI(j-1),$AI(co)-$AI(1),$AI(cr),$AI(cc))
         output_mask=$mask
         acc=scale(c_i_j,α)
@@ -130,7 +95,7 @@ function mapped_epilogue_value_body(plan,AI)
         end
         if bias!==nothing
             b=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float32,16,16,Accumulator},
-                pointer(bias),ReferenceBiasMap(output_map),output_mask)
+                pointer(bias),OutputBiasMap(output_map),output_mask)
             acc=Shaders.coopmat_add(acc,b)
         end
         # Convert before the user's elementwise operation, matching gemm!'s

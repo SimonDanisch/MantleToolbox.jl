@@ -36,15 +36,12 @@ end
 "Check every invariant required by the current opaque matrix-load lowering."
 function validate_plan(plan::GemmPlan)
     cfg=plan_config(plan); p=params(cfg)
-    expected=MatrixPlan(p.AT;replication=(p.STM,p.STN,p.KA))
+    mp=mma_params(plan.matrix)
+    mp.atom===MatrixAtom(p.AT;transposed=atom_transposed(mp.atom)) && mp.subgroups==(p.WM,p.WN) &&
+        mp.atoms==(p.STM,p.STN,p.KA) || throw(UnsupportedPlan("the tiled MMA must tile the configuration's atom"))
     if mapped_matrix(plan)
-        mp=matrix_params(plan.matrix)
-        p.AT===Coop && mp.atom===p.AT && mp.replication==(p.STM,p.STN,p.KA) &&
-            (p.STM,p.STN,p.WM,p.WN)==(4,4,2,2) && mp.interleave==(4,2) ||
-            throw(UnsupportedPlan("mapped reference matrix tiling must be 4×4 atoms in 2×2 subgroups"))
-    else
-        typeof(plan.matrix)===typeof(expected) || throw(UnsupportedPlan(
-            "matrix orientation/interleaving requires a mapped matrix-load capability"))
+        p.AT===Coop && (p.STM,p.STN,p.WM,p.WN)==(4,4,2,2) && bundled_output_rows(plan.matrix) ||
+            throw(UnsupportedPlan("mapped reference matrix tiling must be 4×4 atoms in 2×2 subgroups whose row fragments are adjacent"))
     end
     pp=pipeline_params(plan.pipeline)
     (pp == (;buffers=p.ST,phases=p.KA,operand_slots=p.KA,prefetch=prefetch_staging(cfg)) ||

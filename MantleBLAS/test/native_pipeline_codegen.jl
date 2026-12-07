@@ -10,13 +10,14 @@ const MB=MantleBLAS
 struct PhaseKernel{Hint} <: Function end
 @generated function (::PhaseKernel{Hint})(C,A,B) where Hint
     plan=MB.reference_plan(depth=32)
-    la=QuoteNode(plan.copy_a.destination);lb=QuoteNode(plan.copy_b.destination)
+    la=QuoteNode(MB.operand_memory_layout(plan,:A));lb=QuoteNode(MB.operand_memory_layout(plan,:B))
+    output=MB.output_map_type(plan.matrix,Int32)
     phases=Expr(:block)
     for phase in 0:1
         for i in 0:3
             a=Symbol(:a_,i)
             push!(phases.args,quote
-                map_a=MB.ReferenceAMap($la,wave%Int32(2),Int32($i),Int32($phase),Int32(0))
+                map_a=MB.MatrixMemoryMap($la,(wave%Int32(2),Int32($i),Int32($phase)),Int32(0))
                 $a=Shaders.coopmat_load_mapped(Shaders.AcceleratedMatrix{Float16,16,16,Shaders.MatrixB},
                     pointer(sA),map_a)
             end)
@@ -24,7 +25,7 @@ struct PhaseKernel{Hint} <: Function end
         for j in 0:3
             b=Symbol(:b_,j)
             push!(phases.args,quote
-                map_b=MB.ReferenceBMap($lb,wave÷Int32(2),Int32($j),Int32($phase),Int32(0))
+                map_b=MB.MatrixMemoryMap($lb,(wave÷Int32(2),Int32($j),Int32($phase)),Int32(0))
                 $b=Shaders.coopmat_load_mapped(Shaders.AcceleratedMatrix{Float16,16,16,Shaders.MatrixA},
                     pointer(sB),map_b)
             end)
@@ -40,7 +41,7 @@ struct PhaseKernel{Hint} <: Function end
         c=Symbol(:c_,i,:_,j)
         push!(init.args,:($c=Shaders.coopmat_zero(Shaders.AcceleratedMatrix{Float32,16,16,Shaders.Accumulator})))
         push!(store.args,quote
-            map_c=MB.ReferenceCMap(Int32(0),Int32(0),wave%Int32(2),wave÷Int32(2),
+            map_c=$output(Int32(0),Int32(0),wave%Int32(2),wave÷Int32(2),
                 Int32($i),Int32($j),Int32(0),Int32(1),Int32(128))
             Shaders.coopmat_store_mapped(pointer(C),$c,map_c)
         end)

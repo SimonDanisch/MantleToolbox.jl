@@ -26,14 +26,14 @@ function reference_pipeline_body(plan, LA, LB, VA, VB, TA, TB, AA, AB, AI,
         name=Symbol(:pipeline_,op,:_,fragment)
         base=shared_offset_code(storage,op,buffer,buffers,I)
         if op===:A
-            layout=QuoteNode(reference_operand_layout(plan.copy_a.destination,:A))
+            layout=QuoteNode(operand_memory_layout(plan,:A))
             quote
                 operand_map=MatrixMemoryMap($layout,(s%$I(2),$I($fragment),$I($phase)),$base)
                 $name=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixB},
                     Mantle.retype_pointer(Float16,pointer(sA)),operand_map)
             end
         else
-            layout=QuoteNode(reference_operand_layout(plan.copy_b.destination,:B))
+            layout=QuoteNode(operand_memory_layout(plan,:B))
             quote
                 operand_map=MatrixMemoryMap($layout,(s÷$I(2),$I($fragment),$I($phase)),$base)
                 $name=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixA},

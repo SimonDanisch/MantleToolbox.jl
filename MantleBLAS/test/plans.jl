@@ -62,12 +62,14 @@ function cpu()
             ref=B.reference_plan(;depth,stagger=depth==32 ? 32 : 0)
             @test B.pipeline_params(ref.pipeline).phases==depth÷16
             @test B.pipeline_params(ref.pipeline).operand_slots==1
-            @test B.matrix_params(ref.matrix).orientation===:transpose_product
-            cmap=B.matrix_params(ref.matrix).ownership[3]
-            @test all(cmap(t,v,i+4j)==(64*((t÷32)&1)+4*(t&15)+i,
-                32*(t÷64)+4v+2*((t%32)÷16)+(j%2)+64*(j÷2))
-                for t in 0:127,v in 0:7,i in 0:3,j in 0:3)
-            @test length(Set(cmap(t,v,f) for t in 0:127,v in 0:7,f in 0:15))==128*128
+            # The tiled MMA computes C^T = B^T A^T with interleaved row and paired
+            # column fragments: its output partition places every accumulator element.
+            @test B.atom_transposed(B.mma_atom(ref.matrix)) && B.mapped(ref.matrix)
+            m,n=B.partition_output(ref.matrix)
+            place(w,r,c,i,j)=(m((w%2,r,c,i)),n((w÷2,r,c,j)))
+            @test all(place(w,r,c,i,j)==(64*(w%2)+4c+i,32*(w÷2)+2r+(j%2)+64*(j÷2))
+                for w in 0:3,r in 0:15,c in 0:15,i in 0:3,j in 0:3)
+            @test length(Set(place(w,r,c,i,j) for w in 0:3,r in 0:15,c in 0:15,i in 0:3,j in 0:3))==128*128
             @test B.validate_copy(ref.copy_a;runtime_strides=(1,128))
             @test B.validate_copy(ref.copy_b;runtime_strides=(depth,1))
             @test B.validate_plan(ref)

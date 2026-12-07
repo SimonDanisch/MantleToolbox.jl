@@ -91,18 +91,27 @@ function cpu(B=MB)
         end
     end
 
+    # The operand and output maps are derived from the recipes' tiled MMA; these
+    # tests hold them to the independent equations above.
+    mma(depth)=B.reference_plan(;depth,stagger=0).matrix
+    amap(layout,wave,fragment,phase,base)=B.MatrixMemoryMap(layout,(wave,fragment,phase),base)
+    output(m,wave,i,j,offset,rs,cs)=B.output_map_type(m,Int64)(Int64(0),Int64(0),Int64(wave%2),Int64(wave÷2),
+        Int64(i),Int64(j),Int64(offset),Int64(rs),Int64(cs))
     @testset "Mapped reference operand coordinates" begin
         for depth in (16,32)
             la=B.Layout((128,depth),(1,128))
             lb=B.compose_layout(B.BlockPad(64,8),B.Layout((128,depth),(depth,1)))
-            ca=B.reference_operand_layout(la,:A)
-            cb=B.reference_operand_layout(lb,:B)
+            ca=B.operand_memory_layout(mma(depth),:A,la,lb)
+            cb=B.operand_memory_layout(mma(depth),:B,la,lb)
             @test ca isa B.Layout
             @test cb isa B.Layout
-            @test B.layout_shape(ca)==B.layout_shape(cb)==((2,8),16,2,(2,2),depth÷16)
+            # One coordinate domain for both: fragments in the column pairs of the B
+            # permutation, rows where padded shared B's blocks split them (K16).
+            @test B.layout_shape(ca)==B.layout_shape(cb)==B.fragment_domain(mma(depth),la,lb)==
+                (depth==16 ? (2,8) : 16,16,2,(2,2),depth÷16)
             for wave in 0:3,fragment in 0:3,phase in 0:depth÷16-1
-                ma=B.ReferenceAMap(la,Int32(wave%2),Int32(fragment),Int32(phase),Int32(256))
-                mb=B.ReferenceBMap(lb,Int32(wave÷2),Int32(fragment),Int32(phase),Int32(512))
+                ma=amap(ca,Int32(wave%2),Int32(fragment),Int32(phase),Int32(256))
+                mb=amap(cb,Int32(wave÷2),Int32(fragment),Int32(phase),Int32(512))
                 @test all(ma(r,c)==256+expected_m(wave%2,fragment,c)+128*(16phase+r)
                           for r in 0:15,c in 0:15)
                 @test all(begin
@@ -111,26 +120,22 @@ function cpu(B=MB)
                 end for r in 0:15,c in 0:15)
                 @test ma(Int32(1),Int32(2)) isa Int32
                 @test mb(Int32(1),Int32(2)) isa Int32
-                generic_a=B.MatrixMemoryMap(ca,(Int32(wave%2),Int32(fragment),Int32(phase)),Int32(256))
-                generic_b=B.MatrixMemoryMap(cb,(Int32(wave÷2),Int32(fragment),Int32(phase)),Int32(512))
-                @test all(generic_a(r,c)==ma(r,c) for r in 0:15,c in 0:15)
-                @test all(generic_b(r,c)==mb(r,c) for r in 0:15,c in 0:15)
-                @test generic_a(Int32(1),Int32(2)) isa Int32
-                @test generic_b(Int32(1),Int32(2)) isa Int32
             end
-            wide=B.MatrixMemoryMap(cb,(Int64(1),Int64(3),Int64(depth÷16-1)),Int64(1)<<32)
-            reference=B.ReferenceBMap(lb,Int64(1),Int64(3),Int64(depth÷16-1),Int64(1)<<32)
-            @test all(wide(r,c)==reference(r,c) for r in 0:15,c in 0:15)
+            wide=amap(cb,Int64(1),Int64(3),Int64(depth÷16-1),Int64(1)<<32)
+            @test all(begin
+                dense=(16*(depth÷16-1)+c)+depth*expected_n(1,3,r)
+                wide(r,c)==(Int64(1)<<32)+dense+8*(dense÷64)
+            end for r in 0:15,c in 0:15)
             @test wide(Int32(1),Int32(2)) isa Int64
             # The recipes' paired shared A (K pairs together, one block per fragment)
             # composes through the generic coordinate layout.
-            paired=B.reference_plan(;depth).copy_a.destination
-            cp=B.reference_operand_layout(paired,:A)
-            @test B.layout_shape(cp)==((2,8),16,2,(2,2),depth÷16)
+            plan=B.reference_plan(;depth)
+            paired=plan.copy_a.destination
+            cp=B.operand_memory_layout(plan,:A)
+            @test cp isa B.CoordinateLayout && B.layout_shape(cp)==((2,8),16,2,(2,2),depth÷16)
             for wave in 0:1,fragment in 0:3,phase in 0:depth÷16-1
-                ma=B.ReferenceAMap(paired,Int32(wave),Int32(fragment),Int32(phase),Int32(256))
-                generic=B.MatrixMemoryMap(cp,(Int32(wave),Int32(fragment),Int32(phase)),Int32(256))
-                @test all(generic(r,c)==ma(r,c)==256+paired((expected_m(wave,fragment,c),16phase+r))
+                generic=amap(cp,Int32(wave),Int32(fragment),Int32(phase),Int32(256))
+                @test all(generic(r,c)==256+paired((expected_m(wave,fragment,c),16phase+r))
                           for r in 0:15,c in 0:15)
                 @test generic(Int32(1),Int32(2)) isa Int32
             end
@@ -139,10 +144,9 @@ function cpu(B=MB)
     @testset "Mapped output, bias, tails and large offsets" begin
         offsets=Int[]
         for wave in 0:3,i in 0:3,j in 0:3
-            cm=B.ReferenceCMap(Int64(0),Int64(0),Int64(wave%2),Int64(wave÷2),
-                              Int64(i),Int64(j),Int64(5),Int64(1),Int64(137))
-            bias=B.ReferenceBiasMap(cm)
-            mask=B.ReferenceBounds(cm,Int64(119),Int64(113))
+            cm=output(mma(32),wave,i,j,5,1,137)
+            bias=B.OutputBiasMap(cm)
+            mask=B.OutputBounds(cm,Int64(119),Int64(113))
             @test all(B.matrix_coordinates(cm,r,c)==(expected_m(wave%2,i,c),expected_n(wave÷2,j,r))
                       for r in 0:15,c in 0:15)
             @test all(bias(r,c)==expected_m(wave%2,i,c) for r in 0:15,c in 0:15)
@@ -152,16 +156,17 @@ function cpu(B=MB)
         end
         @test length(unique(offsets))==128*128
         @test Set(offsets)==Set(5+m+137n for m in 0:127,n in 0:127)
-        wide=B.ReferenceCMap(Int64(0),Int64(0),Int64(0),Int64(0),Int64(0),Int64(0),
-                            Int64(1)<<30,Int64(1),Int64(137))
+        wide=output(mma(32),0,0,0,Int64(1)<<30,1,137)
         @test wide(Int32(1),Int32(1))==(Int64(1)<<30)+4+274
         @test 2*wide(Int32(1),Int32(1))>typemax(Int32)
         @test wide(Int32(1),Int32(1)) isa Int64
         # Four fragments, not four components of one fragment, form the reference
         # fp16 store group. The adapter may exploit this without exposing lanes.
-        maps=ntuple(i->B.ReferenceCMap(Int64(0),Int64(0),Int64(0),Int64(0),
-            Int64(i-1),Int64(0),Int64(0),Int64(1),Int64(128)),4)
+        maps=ntuple(i->output(mma(32),0,i-1,0,0,1,128),4)
         @test all(maps[i](r,c)==maps[1](r,c)+i-1 for i in 1:4,r in 0:15,c in 0:15)
+        @test B.bundled_output_rows(mma(32))
+        # Fragments one atom apart are no bundle.
+        @test !B.bundled_output_rows(B.TiledMMA(B.MatrixAtom(B.Coop;transposed=true);subgroups=(2,2),atoms=(4,4,2)))
     end
     @testset "Transposed physical product preserves logical GEMM" begin
         depth=32
@@ -176,19 +181,20 @@ function cpu(B=MB)
             sa=zeros(Float32,B.layout_span(la)); sb=zeros(Float32,B.layout_span(lb))
             for m in 0:127,k in 0:depth-1; sa[la((m,k))+1]=a[m+1,k+1]; end
             for n in 0:127,k in 0:depth-1; sb[lb((n,k))+1]=b[k+1,n+1]; end
+            ca=B.operand_memory_layout(mma(depth),:A,la,lb)
+            cb=B.operand_memory_layout(mma(depth),:B,la,lb)
             fill!(actual,0)
             for wave in 0:3,i in 0:3,j in 0:3
                 physical=zeros(Float32,16,16)
                 for phase in 0:1
-                    ma=B.ReferenceAMap(la,Int32(wave%2),Int32(i),Int32(phase),Int32(0))
-                    mb=B.ReferenceBMap(lb,Int32(wave÷2),Int32(j),Int32(phase),Int32(0))
+                    ma=amap(ca,Int32(wave%2),Int32(i),Int32(phase),Int32(0))
+                    mb=amap(cb,Int32(wave÷2),Int32(j),Int32(phase),Int32(0))
                     # Physical A = logical B transpose; physical B = logical A transpose.
                     for c in 0:15,r in 0:15,k in 0:15
                         physical[r+1,c+1]=muladd(sb[mb(r,k)+1],sa[ma(k,c)+1],physical[r+1,c+1])
                     end
                 end
-                cm=B.ReferenceCMap(Int64(0),Int64(0),Int64(wave%2),Int64(wave÷2),
-                    Int64(i),Int64(j),Int64(0),Int64(1),Int64(128))
+                cm=output(mma(depth),wave,i,j,0,1,128)
                 for c in 0:15,r in 0:15; actual[cm(r,c)+1]=physical[r+1,c+1]; end
             end
             @test reshape(actual,128,128)==a*b

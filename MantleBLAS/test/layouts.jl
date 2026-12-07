@@ -176,17 +176,70 @@ function cpu()
         @test_throws UndefKeywordError MB.copy_vector_legal(plan,0,0,0;runtime_strides=(136,))
         @test_throws ArgumentError MB.validate_copy(MB.CopyPlan(ownership,flat,MB.Layout((128,32),(0,1))))
     end
-    @testset "reference operand ownership" begin
-        # Reference wave32 read ownership: duplicated reads are legitimate.
-        # No claim is made about opaque cooperative-matrix component order.
-        a = MB.LogicalMap(MB.Layout((((16,2),(2,2)),16,4),(((4,0),(64,0)),128,1)),(128,16))
-        b = MB.LogicalMap(MB.Layout((((16,2),(2,2)),16,(2,2)),(((2,0),(0,32)),128,(1,64))),(128,16))
-        @test all(t->all(v->all(f->a(t,v,f)==(64*((t÷32)&1)+4*(t&15)+f,v),0:3),0:15),0:127)
-        @test all(t->all(v->all(f->b(t,v,f)==(32*(t÷64)+2*(t&15)+(f%2)+64*(f÷2),v),0:3),0:15),0:127)
-        @test length(Set(a(t,v,f) for t=0:127,v=0:15,f=0:3))==128*16
-        @test length(Set(b(t,v,f) for t=0:127,v=0:15,f=0:3))==128*16
-        @test all(c->0<=c[1]<128 && 0<=c[2]<16,(a(t,v,f) for t=0:127,v=0:15,f=0:3))
-        @test all(c->0<=c[1]<128 && 0<=c[2]<16,(b(t,v,f) for t=0:127,v=0:15,f=0:3))
+    @testset "tiled copies and MMAs derive the recipes' maps" begin
+        # Each derivation reproduces the map 90cc4b1a spelled out by hand. The generated
+        # address arithmetic follows a layout's nesting, so the test is ===, not equal
+        # offsets: a regrouped thread mode changed gfx1151 code.
+        @test MB.subgroup_shape(MB.Layout((16,8)),32)==((16,2),4)
+        @test MB.subgroup_shape(MB.Layout((32,4)),32)==(32,4)
+        @test MB.subgroup_shape(MB.Layout((32,4),(4,1)),32)==((4,8),4)
+        @test MB.thread_order_shape(MB.Layout((32,4),(4,1)))==(4,32)
+        @test_throws ArgumentError MB.subgroup_shape(MB.Layout((3,8)),32)
+        for depth in (16,32)
+            ref=MB.reference_plan(;depth,stagger=0); w=depth÷4
+            @test ref.copy_a.map===(depth==16 ? MB.LogicalMap(L(((32,4),4,4),((4,512),1,128)),(128,16)) :
+                MB.LogicalMap(L((((16,2),4),8,(2,2)),(((8,256),1024),1,(128,512))),(128,32)))
+            @test ref.copy_b.map===MB.LogicalMap(L((((4,8),4),w,4),(((128w,1),32),128,8)),(128,depth))
+            @test ref.copy_a.destination===L(((4,16,2),(2,depth÷2)),((32depth,2,32),(1,64)))
+            # partition_D: (thread, value, repetition) -> the offset the copy stores at
+            pd=MB.copy_partition(ref.copy_a.map,ref.copy_a.destination)
+            @test all(pd((t,v,r))==MB.destination_offset(ref.copy_a,t,v,r) for t in 0:127,v in 0:w-1,r in 0:3)
+            # partition_A/B over (row, column, subgroup, fragment, phase)
+            rows,k=MB.partition_operand(ref.matrix,:A)
+            @test all(rows((r,c,s,f,p))==64s+4c+f && k((r,c,s,f,p))==16p+r
+                      for r in 0:15,c in 0:15,s in 0:1,f in 0:3,p in 0:depth÷16-1)
+            rows,k=MB.partition_operand(ref.matrix,:B)
+            @test all(rows((r,c,s,f,p))==32s+2r+f%2+64*(f÷2) && k((r,c,s,f,p))==16p+c
+                      for r in 0:15,c in 0:15,s in 0:1,f in 0:3,p in 0:depth÷16-1)
+            domain=((2,8),16,2,(2,2),depth÷16)
+            @test MB.fragment_domain(ref.matrix,ref.copy_a.destination,ref.copy_b.destination)==domain
+            @test MB.operand_memory_layout(ref,:A)===MB.CoordinateLayout(ref.copy_a.destination,
+                (L(domain,((0,0),4,64,(1,2),0)),L(domain,((1,2),0,0,(0,0),16))))
+            @test MB.operand_memory_layout(ref,:B)===(depth==16 ? L(domain,((32,72),1,576,(16,1152),16)) :
+                L(domain,((72,144),1,1152,(32,2304),16)))
+        end
+        @test MB.common_refinement((2,8),(4,4))==(2,2,4) && MB.common_refinement(16,(2,8))==(2,8)
+        @test_throws ArgumentError MB.common_refinement((3,4),(2,6))
+        @test_throws ArgumentError MB.TiledMMA(MB.MatrixAtom(MB.Coop);subgroups=(2,2),atoms=(4,4,1),
+            permutation=(MB.Layout((16,4,2),(4,2,64)),nothing))
+        # Configuration copies: each thread walks the blocks along the copy order; one
+        # pass covers WG blocks of that dimension or, where it has fewer, all of them.
+        # Against 90cc4b1a's coverage equations: same function, same thread and value
+        # modes (rest modes may drop a size-one mode: repetitions are generation-time
+        # constants in the lowered copy).
+        function coverage(cfg,op,V,order)
+            R=op===:A ? MB.bm(cfg) : MB.bn(cfg); K=MB.bk(cfg); WG=MB.wgsize(cfg)
+            vd=MB.vecdim(cfg,Val(op)); nr,nk=vd===:r ? (R÷V,K) : (R,K÷V)
+            rs,ks=vd===:r ? (V,R) : (1,R*V)
+            fast,slow,fs,ss=order===:r ? (nr,nk,rs,ks) : (nk,nr,ks,rs)
+            ts,td,reps,rd=WG<=fast ? (WG,fs,(fast÷WG,slow),(WG*fs,ss)) : ((fast,WG÷fast),(fs,ss),slow÷(WG÷fast),(WG÷fast)*ss)
+            L((ts,V,reps),(td,vd===:r ? 1 : R,rd))
+        end
+        C=MB.Config; P=MB.Pipeline
+        for cfg in (C{MB.Coop,4,4,2,2,2,(2,2),true,8,Int32,1},C{MB.Coop,2,4,2,2,1,(0,1),true,4,Int32,P{1,true,true}},
+                    C{MB.Coop,3,4,4,2,4,(0,1),true,8,Int32,P{1,true,true}},C{MB.Cooperative{64,64,16},1,1,2,2,2,(1,1),true,8,Int32,1},
+                    C{MB.FMA{2,2},2,2,2,2,4,(1,1),true,8,Int32,1},C{MB.OuterFMA{4,4},2,2,2,2,32,(1,1),true,8,Int32,1}),
+            op in (:A,:B),V in (4,8),order in (:r,:k)
+            MB.staginglegal(cfg,op,V) || continue
+            R=op===:A ? MB.bm(cfg) : MB.bn(cfg); WG=MB.wgsize(cfg)
+            blocks=MB.vecdim(cfg,Val(op))===:r ? (R÷V,MB.bk(cfg)) : (R,MB.bk(cfg)÷V)
+            fast,slow=order===:r ? blocks : reverse(blocks)
+            WG<=fast ? fast%WG==0 : WG%fast==0 && slow%(WG÷fast)==0 || continue
+            old=coverage(cfg,op,V,order)
+            derived=MB.copy_ownership(MB.config_tiled_copy(cfg,op,V;order),(R,MB.bk(cfg))).layout
+            @test MB.layout_mode(derived,1)===MB.layout_mode(old,1) && MB.layout_mode(derived,2)===MB.layout_mode(old,2)
+            @test offsets(MB.flatten(derived))==offsets(MB.flatten(old))
+        end
     end
     @testset "bounded affine composition" begin
         # Expanded logical coordinate modes: row, wave, nested fragment,

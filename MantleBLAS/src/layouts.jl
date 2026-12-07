@@ -131,18 +131,30 @@ machine_stride(d::Tuple)=all(machine_stride,d)
 int_stride(d::Integer)=Int(d)
 int_stride(d::Tuple)=map(int_stride,d)
 
+# Split every mode that steps within a block of `b` elements but runs past it into its
+# in-block part and the rest, which steps by whole blocks: CuTe's composition of the
+# block layout (b, n÷b):(1, b) with the mode, where it divides.
+block_refinement(s::Integer,d::Integer,b)=
+    0<d<b && b%d==0 && b÷d<s && s%(b÷d)==0 ? ((b÷d,s÷(b÷d)),(d,b)) : (s,d)
+function block_refinement(s::Tuple,d::Tuple,b)
+    r=map((x,y)->block_refinement(x,y,b),s,d)
+    map(first,r),map(last,r)
+end
+
 """Simplify a layout while preserving offsets within its declared coordinate domain.
 
-For `BlockPad ∘ Layout`, an affine result exists when the sum of all bounded
-stride remainders cannot carry into another padding block. The proof uses the
-static nested shape, not assumptions about a GPU's lanes or matrix fragments.
-Runtime strides and domains that may carry retain the original composition.
-This is a construction-time transformation; it performs no per-access checks.
+For `BlockPad ∘ Layout`, the modes are first split at padding block boundaries; an
+affine result exists when the sum of all bounded stride remainders then cannot carry
+into another padding block. The proof uses the static nested shape, not assumptions
+about a GPU's lanes or matrix fragments. Runtime strides and domains that may carry
+retain the original composition. This is a construction-time transformation; it
+performs no per-access checks.
 """
 simplify_layout(l)=l
-function simplify_layout(l::ComposedLayout{BlockPad{B,P},Layout{S,D}}) where {B,P,S,D}
+function simplify_layout(l::ComposedLayout{BlockPad{B,P},Layout{S0,D0}}) where {B,P,S0,D0}
     P==0 && return l.inner
-    static_stride(D) || return l
+    static_stride(D0) || return l
+    S,D=block_refinement(S0,D0,B)
     blockpad_remainder_span(S,D,B)<B || return l
     strides=blockpad_affine_stride(D,B,P)
     machine_stride(strides) || return l

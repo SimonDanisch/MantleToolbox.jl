@@ -69,7 +69,7 @@ Host proof that a mapped exact plan's epilogue may store its fragment bundles as
 vectors ([`Shaders.ProvenVectorBundle`](@ref)) into `output`, the array its launch
 writes (C or the split partials), with one-based offset `co`, row and column strides
 `cr`, `cc` and split plane stride `ps`. A bundle holds the `STM` fragments of rows
-`4c+f` (`ReferenceCMap`), so a unit row stride makes its destinations consecutive, and
+`4c+f` ([`bundled_output_rows`](@ref)), so a unit row stride makes its destinations consecutive, and
 its first row, a multiple of `STM`, starts a whole vector when the zero-based offset,
 the column stride, the plane stride and the base alignment are multiples of it. The
 destinations lie in `output`, so an output of at most 2^32 bytes keeps them within

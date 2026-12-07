@@ -1,11 +1,5 @@
 # BLAS-specific static plans. Memory coordinates are scalar elements; cooperative
 # fragments remain opaque unless an atom explicitly implements a mapped loader.
-struct MatrixPlan{Atom,Replication,Orientation,Interleave,Ownership} end
-MatrixPlan(atom; replication=(1,1,1), orientation=:normal, interleave=(1,1), ownership=(nothing,nothing,nothing)) =
-    MatrixPlan{atom,replication,orientation,interleave,ownership}()
-
-matrix_params(::MatrixPlan{A,R,O,I,M}) where {A,R,O,I,M} = (; atom=A, replication=R, orientation=O, interleave=I, ownership=M)
-
 struct PipelinePlan{Buffers,Phases,OperandSlots,Prefetch} end
 function PipelinePlan(; buffers=1, phases=1, operand_slots=phases, prefetch=false)
     buffers > 0 && phases > 0 && 0 < operand_slots <= phases ||
@@ -39,7 +33,6 @@ storage_extents(extents::Tuple) = extents
 storage_extents(::SharedArena{E,X}) where {E,X} = X
 shared_elements(extents::Tuple,buffers) = buffers*sum(extents)
 shared_elements(arena::SharedArena,buffers) = arena_elements(arena)
-operand_index(op) = op===:A ? 1 : op===:B ? 2 : throw(ArgumentError("operand must be :A or :B"))
 function check_shared_arena(::SharedArena{E,X,B}) where {E,X,B}
     X isa NTuple{2,Int} && all(>(0),X) && B isa Tuple && !isempty(B) &&
         all(b->b isa NTuple{2,Int},B) || throw(ArgumentError("arena needs positive A/B extents and an (A,B) base per buffer"))
@@ -91,7 +84,7 @@ plan_placement(::GemmPlan{C,A,B,M,P,T,S}) where {C,A,B,M,P,T,S} = S
 plan_storage(plan) = storage_extents(plan_placement(plan))
 plan_smem_len(plan,op) = plan_storage(plan)[op===:A ? 1 : 2]÷sharedwidth(plan_config(plan))
 function GemmPlan(cfg::Type{<:Config}, a::CopyPlan, b::CopyPlan;
-                  matrix=MatrixPlan(atomof(cfg);replication=(params(cfg).STM,params(cfg).STN,params(cfg).KA)),
+                  matrix=config_mma(cfg),
                   pipeline=PipelinePlan(buffers=params(cfg).ST,phases=params(cfg).KA,
                       prefetch=prefetch_staging(cfg)), traversal=TraversalPlan(group=params(cfg).G),
                   storage_elements=(smem_len(cfg,:A)*sharedwidth(cfg),smem_len(cfg,:B)*sharedwidth(cfg)))
@@ -99,22 +92,40 @@ function GemmPlan(cfg::Type{<:Config}, a::CopyPlan, b::CopyPlan;
         a,b,matrix,pipeline,traversal)
 end
 
-"Build a copy ownership map independently of its source and shared memory maps."
-function operand_copy_plan(cfg, op, Tg; order=vecdim(cfg,Val(op)))
+"The tiled MMA of a configuration: its atom tiled in order, physical operands as logical."
+config_mma(cfg) = (p = params(cfg);
+    TiledMMA(MatrixAtom(p.AT); subgroups=(p.WM,p.WN), atoms=(p.STM,p.STN,p.KA)))
+
+"""The tiled copy of a configuration's operand `op` tile (R x K): blocks of `V` elements
+along its shared vector dimension, the workgroup's threads walking the blocks along
+`order` first. A pass covers `WG` blocks of that dimension or, where it has fewer, all of
+them and `WG` blocks in all."""
+function config_tiled_copy(cfg, op, V; order=vecdim(cfg,Val(op)))
     order in (:r,:k) || throw(ArgumentError("copy order must be :r or :k"))
     R = op === :A ? bm(cfg) : bn(cfg); K = bk(cfg); WG=wgsize(cfg)
-    V = staginglegal(cfg,op,16÷sizeof(Tg)) ? 16÷sizeof(Tg) : sharedwidth(cfg)
-    vd=vecdim(cfg,Val(op)); nr,nk=vd===:r ? (R÷V,K) : (R,K÷V)
-    rs,ks=vd===:r ? (V,R) : (1,R*V)
-    fast,slow,fs,ss = order===:r ? (nr,nk,rs,ks) : (nk,nr,ks,rs)
-    if WG <= fast
-        fast % WG == 0 || throw(ArgumentError("copy thread factor does not divide the tile"))
-        ts,td=WG,fs; reps=(fast÷WG,slow); rd=(WG*fs,ss)
+    vd=vecdim(cfg,Val(op)); block=vd===:r ? (V,1) : (1,V)
+    grid=(R÷block[1],K÷block[2])                   # blocks along r and k
+    fast=order===:r ? 1 : 2
+    if WG <= grid[fast]
+        grid[fast] % WG == 0 || throw(ArgumentError("copy thread factor does not divide the tile"))
+        pass=Base.setindex((1,1),WG,fast)
     else
-        WG % fast == 0 && slow % (WG÷fast) == 0 || throw(ArgumentError("copy tile does not divide the workgroup"))
-        ts,td=(fast,WG÷fast),(fs,ss); reps=slow÷(WG÷fast); rd=(WG÷fast)*ss
+        WG % grid[fast] == 0 && grid[3-fast] % (WG÷grid[fast]) == 0 ||
+            throw(ArgumentError("copy tile does not divide the workgroup"))
+        pass=Base.setindex(Base.setindex((0,0),grid[fast],fast),WG÷grid[fast],3-fast)
     end
-    coverage=LogicalMap(Layout((ts,V,reps),(td,vd===:r ? 1 : R,rd)),(R,K))
+    tiler=map(*,pass,block)
+    values=Layout(V,vd===:r ? 1 : tiler[1])
+    threads=order===:r ? Layout(pass) : Layout(pass,(pass[2],1))
+    tiled_copy(tiler,threads,values)
+end
+
+"Build a copy ownership map independently of its source and shared memory maps."
+function operand_copy_plan(cfg, op, Tg; order=vecdim(cfg,Val(op)))
+    R = op === :A ? bm(cfg) : bn(cfg); K = bk(cfg)
+    V = staginglegal(cfg,op,16÷sizeof(Tg)) ? 16÷sizeof(Tg) : sharedwidth(cfg)
+    vd=vecdim(cfg,Val(op))
+    coverage=copy_ownership(config_tiled_copy(cfg,op,V;order),(R,K))
     source=Layout((R,K),(RuntimeStride{1}(),RuntimeStride{2}()))
     ld=smem_ld(cfg,op)*sharedwidth(cfg)
     destination=Layout((R,K),vd===:r ? (1,ld) : (ld,1))
@@ -148,12 +159,24 @@ function reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
     cfg=Config{Coop,4,4,2,2,depth÷16,(0,1),exact,group,Int32,Pipeline{buffers,true,true}}
     base=GemmPlan(cfg)
     width=depth÷4
-    # Every thread copies the two K values of a pair in consecutive repetitions, so
-    # it can store whole shared vectors of the paired A layout below (K32; K16 stores
-    # them separately, see `stores`).
-    amap=depth==16 ? LogicalMap(Layout(((32,4),4,4),((4,512),1,128)),(128,16)) :
-        LogicalMap(Layout((((16,2),4),8,(2,2)),(((8,256),1024),1,(128,512))),(128,32))
-    bmap=LogicalMap(Layout((((4,8),4),width,4),(((128*width,1),32),128,8)),(128,depth))
+    # The tiled MMA computes C^T = B^T A^T. A subgroup interleaves its four fragments'
+    # rows (tiled row c + 16f + 64w is row 4c + f + 64w) and pairs its columns (tiled
+    # column c + 16f + 64w is column 2c + f%2 + 64(f÷2) + 32w).
+    rows=Layout((16,4,2),(4,1,64)); columns=Layout((16,(2,2),2),(2,(1,64),32))
+    mma=TiledMMA(MatrixAtom(Coop;transposed=true);subgroups=(2,2),atoms=(4,4,depth÷16),permutation=(rows,columns))
+    # The copies: 128 threads in 32-lane subgroups, each copying `width` consecutive
+    # elements along the operand's contiguous dimension (rows of A, K of B).
+    subgroup=lanes(Coop)
+    # A: lanes and subgroups take K columns 4 apart (K16), or 2 and 8 apart (K32); the
+    # repetitions take the others: every thread copies the two K values of a pair in
+    # consecutive repetitions, so it can store whole shared vectors of the paired A
+    # layout below (K32; K16 stores them separately, see `stores`).
+    athreads=Layout(depth==16 ? (32,4) : (16,8))
+    acopy=tiled_copy((128,depth==16 ? Layout(4,4) : Layout((2,4),(2,8))),athreads,Layout(width,1),subgroup_shape(athreads,subgroup))
+    # B: a subgroup's lanes take a row's K vectors first, then 8 consecutive rows; the
+    # subgroups take rows 32 apart and the repetitions the rows between.
+    bthreads=Layout((32,4),(4,1))
+    bcopy=tiled_copy((Layout((8,4),(1,32)),depth),bthreads,Layout(width,32),subgroup_shape(bthreads,subgroup))
     # A matrix fragment register holds two consecutive K values of one row. Shared A
     # keeps them together, so one 32-bit shared read fills a register: rocBLAS keeps A
     # row-contiguous and fills the halves with two 16-bit reads that complete in order
@@ -164,7 +187,9 @@ function reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
     # are the nearest ones to merge: element (r, k) at 32·depth·f + 2c + 32w + k%2 +
     # 64(k÷2). With row-adjacent fragments LLVM merged the four fragments' registers
     # into one 128-bit read per lane and moved them apart, spilling the K32 loop.
-    shared_a=Layout(((4,16,2),(2,depth÷2)),((32depth,2,32),(1,64)))
+    # Rows in storage order (f, c, w) are the modes of the row permutation's inverse;
+    # the storage order is (K pair half, c, w, K pair, f).
+    shared_a=make_ordered_layout((layout_shape(right_inverse(rows)),(2,depth÷2)),((5,2,3),(1,4)))
     shared_b=compose_layout(BlockPad(64,8),Layout((128,depth),(depth,1)))
     # The K32 one-buffer recipe keeps per-repetition copy offsets: shared bases moved
     # eight address reloads into its loop on gfx1151 and ran within 0.3% of them at
@@ -178,14 +203,10 @@ function reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
     # FMAs per tile cost 2.5%). K32 keeps the register pairs: its 32 element stores per
     # tile ran 1.2% below 24 moves and 7 stores at 4096x4096x256.
     stores=depth==16 ? :separate : :gathered
-    a=CopyPlan(amap,base.copy_a.source,shared_a;width=width,alignment_bytes=2width,bases,stores)
-    b=CopyPlan(bmap,base.copy_b.source,shared_b;width=width,alignment_bytes=2width,bases)
-    atom_a=LogicalMap(Layout((((16,2),(2,2)),16,4),(((4,0),(64,0)),128,1)),(128,16))
-    atom_b=LogicalMap(Layout((((16,2),(2,2)),16,(2,2)),(((2,0),(0,32)),128,(1,64))),(128,16))
-    atom_c=LogicalMap(Layout((((16,2),(2,2)),8,(4,(2,2))),
-        (((4,256),(64,4096)),512,(1,(128,8192)))),(128,128))
+    a=CopyPlan(copy_ownership(acopy,(128,depth)),base.copy_a.source,shared_a;width=width,alignment_bytes=2width,bases,stores)
+    b=CopyPlan(copy_ownership(bcopy,(128,depth)),base.copy_b.source,shared_b;width=width,alignment_bytes=2width,bases)
     extents=(128*depth,128*depth+8*(128*depth÷64))
-    GemmPlan(cfg,a,b;matrix=MatrixPlan(Coop;replication=(4,4,depth÷16),orientation=:transpose_product,interleave=(4,2),ownership=(atom_a,atom_b,atom_c)),
+    GemmPlan(cfg,a,b;matrix=mma,
         pipeline=PipelinePlan(buffers=buffers,phases=depth÷16,operand_slots=1,prefetch=exact),
         traversal=TraversalPlan(group=group,stagger=stagger,stagger_stride=stagger==0 ? 0 : 256),
         storage_elements=buffers==1 ? extents : pointer_swap_arena(extents))
