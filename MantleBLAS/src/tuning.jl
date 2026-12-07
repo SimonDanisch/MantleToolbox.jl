@@ -16,13 +16,22 @@ it: the choice `gemm!` makes without tuning, which the default search always
 measures, or else the first supplied candidate. Each group of candidates is timed
 between two reference samples, about `target_seconds` per sample, and each sample
 follows an untimed one of the same candidate, since the clock right after a switch
-still reflects the previous kernel. A screen times every candidate once. If it took
-longer than `rest_seconds`, the device then idles that long, so that the `finalists`
-fastest run at the clocks of a short workload, as a rested benchmark times them, rather
-than at the sustained power limit a long screen reaches on some devices, where
-near-equal kernels can swap places; `rest_seconds=0` measures them in the state the
-screen left. They run `rounds` rounds, in orders where each follows every other one
-equally often, and each is estimated by its median ratio to the reference. The pick is
+still reflects the previous kernel. Some devices also run every kernel several times
+slower, by a factor that differs per kernel, for a while after idling or under
+sustained load, so a group counts only if its two reference samples agree with each
+other and with the reference's typical time; otherwise the reference is timed until it
+has settled there and the group is timed again. Measurement starts once the reference
+has settled. A screen times every candidate once; the `finalists` fastest are then
+timed again in fresh groups until each has two agreeing ratios (or three). From then on
+each sample follows a lead-in of about 0.1 s of its own kernel, since right after a switch
+some devices run a kernel up to 15% faster or slower than in a run of its own. Whenever
+the device has worked longer than `rest_seconds` since the last rest, it idles that
+long before the next final round, so that the finalists run at the clocks of a short
+workload, as a rested benchmark times them, rather than at the sustained power limit a
+long measurement reaches on some devices, where near-equal kernels can swap places;
+`rest_seconds=0` measures them in the state the screen left. They run `rounds` rounds,
+in orders where each follows every other one equally often, and each is estimated by
+its median ratio to the reference. The pick is
 the fastest finalist, except that the untuned choice is kept unless a finalist beats it
 by more than three standard errors of that median, estimated from the spread of its
 ratios.
@@ -116,63 +125,153 @@ end
 # started at it after earlier work, so every screen longer than the rest is followed
 # by one.
 #
+# A ratio is only as good as the clock state its kernels shared, and some devices change
+# that state for one kernel and not another. On an RTX 3070 Laptop GPU through Vulkan
+# (driver 621.47, 140 W limit) every dispatch ran 3-20x slower for up to a second after the
+# device idled, past the former fixed 0.25 s warm-up, and under sustained load the untuned
+# choice alone ran 20-50x slower for 1-3 s while the candidates timed between its samples
+# ran at their usual speed (at 1024^3 2.4, then 1.6 and 1.0 ms per run instead of 0.12 ms;
+# at 4096^3 238 down to 41 ms instead of 4.8 ms). Interpolating every bracket, the former
+# screen ranked 49, 24 and 25 candidates at 1024^3, 1024x1024x4096 and 4096^3 at 250-600 TF
+# (cuBLAS reaches 26-34 TF there), all from brackets around such reference samples; they
+# filled the finalists and the untuned choice was kept although faster ones existed. So a
+# bracket counts only if its two reference samples agree and lie within `slowdown` of the
+# reference's typical time, the median over counted brackets, which a minority of slow
+# brackets cannot set; brackets counted before it was known are checked against the
+# screen's final median. The slow reference samples there were 8-50x above it, the ends
+# of slow starts 2.4x, while the reference's drift stayed far inside (the 71 W to 60 W
+# step on gfx1151 is 13%). The two reference samples of a bracket differed by up to 4% on
+# gfx1151 and by a median of 2-6% and up to 22% on the RTX 3070 Laptop GPU, so the limit
+# for their agreement follows their measured spread. On that GPU the untuned choice also
+# ran 10% slower in a run of its own samples than right after other kernels (4.8 against
+# 4.2-4.5 ms at 4096^3): the reference sample a settle ends with does not compare with the
+# one closing a bracket, so the bracket after a settle only provides a sample that follows
+# candidates. Without it every settle failed the next bracket, which settled again. The
+# fastest screen ratios decide which candidates reach the final, so each finalist needs a
+# second ratio from fresh brackets that agrees with its first, or a third whose median
+# counts.
+#
+# Right after a switch, kernels on that GPU also ran up to 15% faster or slower than in a
+# run of their own, for 50-100 ms and depending on the pair. Alternating with a 32x32
+# tile at 1024x1024x4096, the untuned choice took 0.39-0.43 ms per run after a lead-in of
+# one 10 ms batch and 0.36-0.39 ms after 0.1 s, so a 32x32 tile 6-8% slower than it in
+# a run of its own measured 12-14% faster, ahead of a 64x64 tile 11% faster. A 0.1 s
+# lead-in reproduced the ratios of 0.1 s batches and of continuous runs, three 10 ms
+# batches or 0.03 s did not, 0.05 s halfway. The screen keeps one batch, its ratios only
+# choose whom to confirm; confirmations and the final take the long lead-in, and with it
+# ten times longer rounds, so the final rests whenever it has worked `rest_seconds`.
+#
 # With six finalists as fast as the reference and 0.5% Gaussian noise per sample,
 # accepting at two standard errors after 12 rounds picked another finalist in 29% of
 # simulated tunes; three standard errors after 24 rounds did in 3.5%, and still picked
 # one 1% faster in 98.5%.
 """
     rankmeasured(sample, count, reference; prefer_reference, rounds, finalists, target_seconds,
-                 rest_seconds, group=8, warm_seconds=0.25, z=3)
+                 rest_seconds, group=8, z=3, tolerance=0.05, slowdown=1.5, settle_seconds=2,
+                 window=3, attempts=3, lead_seconds=0.1)
 
 Rank candidates `1:count` from `sample(i, n)`, seconds per run of candidate `i` over a
 batch of `n` runs. Returns `(order, seconds)`: candidate indices, the pick first and the
 rest by estimate, and their estimated seconds per run on the scale of the reference's
-samples. After `warm_seconds` on the reference, every timed batch follows an untimed
-batch of the same candidate and size. Every sample of another candidate is taken
-between two reference samples and divided by the reference interpolated to its
-position, which cancels drift linear in time. The screen times each candidate once, in
-groups of `group`. If the device has measured more than `rest_seconds` of work by then,
-it idles `rest_seconds` and warms up again. The `finalists` fastest then run `rounds`
-rounds in the orders of [`balancedorders`](@ref), so that each follows every other one
-equally often (exactly, when `rounds` is a multiple of the cycle), each estimated by
-its median ratio. With `prefer_reference`, another finalist is picked only if its
-median log ratio is below zero by more than `z` standard errors,
+samples. Every timed batch follows an untimed lead-in of the same candidate: one batch
+of the same size in the screen, about `lead_seconds` from then on. Every sample of
+another candidate is taken in a bracket between two reference samples and divided by
+the reference interpolated to its position, which cancels drift linear in time.
+
+A bracket counts if its two reference samples agree, within `tolerance` (relative) or,
+after eight brackets, four robust standard deviations of the brackets' changes if that is
+more, and their mean is at most `slowdown` times the reference's typical time, the median
+over the brackets counted so far. A bracket whose reference samples only disagree is
+measured again right away, one whose reference ran slower once the reference has settled;
+the last of `attempts` counts regardless. The reference has settled when `window`
+consecutive samples agree and, once a typical time is known, their median lies within
+`slowdown` of it. It also settles before the screen and after every rest. A settle
+that has not succeeded after `settle_seconds` of measured time idles `rest_seconds` and
+starts again, `attempts` times at most (once before the screen, since idling cannot help
+a merely noisy device). The bracket after a settle does not count: it provides a reference
+sample that follows candidates, as the one closing the next bracket will.
+
+The screen times each candidate once, in groups of `group`. Brackets whose reference was
+slower than `slowdown` times the final typical time are measured again, at most
+`attempts` times. Each of the `finalists` fastest is then measured again in fresh
+brackets until two of its ratios agree as two reference samples must, or it has three,
+and its median ratio counts; a candidate falling out of the fastest is replaced by the
+next. The finalists run `rounds` rounds in the orders of [`balancedorders`](@ref), so
+that each follows every other one equally often (exactly, when `rounds` is a multiple
+of the cycle), each estimated by its median ratio. Before a round, a device that has
+measured more than `rest_seconds` of work since the start or its last rest idles
+`rest_seconds`. With `prefer_reference`, another finalist is picked only if its median
+log ratio is below zero by more than `z` standard errors,
 `1.2533 * 1.4826 * MAD / sqrt(rounds)`.
 """
 function rankmeasured(sample, count::Int, reference::Int; prefer_reference::Bool, rounds::Int,
-                      finalists::Int, target_seconds::Real, rest_seconds::Real, group::Int=8,
-                      warm_seconds::Real=0.25, z::Real=3)
+                      finalists::Int, target_seconds::Real, rest_seconds::Real, group::Int=8, z::Real=3,
+                      tolerance::Real=0.05, slowdown::Real=1.5, settle_seconds::Real=2, window::Int=3,
+                      attempts::Int=3, lead_seconds::Real=0.1)
     1 <= reference <= count || throw(ArgumentError("reference must be a candidate"))
-    # Measured device time so far.
-    worked = Ref(0.0)
-    timed = (i, n) -> (t = sample(i, n); worked[] += n * t; t)
-    warm(timed, reference, warm_seconds)
+    group > 0 && tolerance > 0 && slowdown > 1 + tolerance && settle_seconds >= 0 && window > 1 && attempts > 0 &&
+        lead_seconds >= 0 || throw(ArgumentError("invalid bracket limits"))
+    t = RatioTiming{typeof(sample)}(sample, reference, ones(Int, count), target_seconds, rest_seconds, tolerance,
+                                    slowdown, settle_seconds, window, attempts, 0.0, 1, 0.0, NaN, false,
+                                    Float64[], Float64[])
     # Batches of about target_seconds keep the synchronization in each sample a similar
     # small fraction for all candidates, and positions proportional to time.
-    runs = [clamp(ceil(Int, target_seconds / max(timed(i, 2), 1e-9)), 1, 1024) for i in 1:count]
-    references = [steadysample(timed, reference, runs[reference])]
-    relative = ones(count)
-    for members in Iterators.partition([i for i in 1:count if i != reference], group)
-        relative[members] .= bracketed(timed, runs, members, reference, references)
+    t.runs[reference] = runsfor(t, measure!(t, reference, 2))
+    settle!(t, nothing)
+    count == 1 && return (order=[reference], seconds=[t.before])
+    others = [i for i in 1:count if i != reference]
+    for i in others
+        t.runs[i] = runsfor(t, measure!(t, i, 2))
     end
-    final = sort!([i for i in 1:count if i != reference]; by=i -> relative[i])[1:min(finalists, count - 1)]
-    if rest_seconds > 0 && worked[] > rest_seconds
-        sleep(rest_seconds)
-        warm(timed, reference, warm_seconds)
-        push!(references, steadysample(timed, reference, runs[reference]))
+    t.before = steadysample!(t, reference)
+    t.chained = true
+    # Log ratios of each candidate, and the reference level of its screen bracket.
+    ratios = [Float64[] for _ in 1:count]
+    levels = zeros(count)
+    pending = others
+    for pass in 1:attempts
+        isempty(pending) && break
+        pass > 1 && settle!(t, typical(t))
+        for members in Iterators.partition(pending, group)
+            r, level = counted!(t, members)
+            for (i, x) in zip(members, r)
+                ratios[i] = [log(x)]
+                levels[i] = level
+            end
+        end
+        # Brackets counted before the typical time was known can lie in a slow phase.
+        pending = [i for i in others if levels[i] > t.slowdown * typical(t)]
     end
-    ratios = Matrix{Float64}(undef, rounds, length(final))
-    orders = balancedorders(length(final))
+    estimate(i) = i == reference ? 0.0 : medianof(ratios[i])
+    agreed(x) = length(x) > 2 || length(x) == 2 && abs(x[1] - x[2]) <= log1p(limit(t))
+    F = min(finalists, count - 1)
+    final = sort(others; by=estimate)[1:F]
+    # From here on samples follow long lead-ins; the next bracket primes with them.
+    t.lead = max(1, round(Int, lead_seconds / target_seconds))
+    t.chained = false
+    while !all(i -> agreed(ratios[i]), final)
+        # Fresh brackets, other neighbours and places.
+        for members in Iterators.partition(reverse(filter(i -> !agreed(ratios[i]), final)), group)
+            r, _ = counted!(t, members)
+            for (i, x) in zip(members, r)
+                push!(ratios[i], log(x))
+            end
+        end
+        final = sort(others; by=estimate)[1:F]
+    end
+    finals = Matrix{Float64}(undef, rounds, F)
+    orders = balancedorders(F)
     for r in 1:rounds
+        rested!(t)
         order = orders[mod1(r, length(orders))]
-        ratios[r, order] .= log.(bracketed(timed, runs, final[order], reference, references))
+        finals[r, order] .= log.(first(counted!(t, final[order])))
     end
-    shifts = [medianof(ratios[:, j]) for j in eachindex(final)]
-    errors = [1.2533 * 1.4826 * medianof(abs.(ratios[:, j] .- shifts[j])) / sqrt(rounds) for j in eachindex(final)]
-    scale = medianof(references)
-    seconds = relative .* scale
+    shifts = [medianof(finals[:, j]) for j in 1:F]
+    errors = [1.2533 * 1.4826 * medianof(abs.(finals[:, j] .- shifts[j])) / sqrt(rounds) for j in 1:F]
+    scale = typical(t)
+    seconds = [exp(estimate(i)) * scale for i in 1:count]
     seconds[final] .= exp.(shifts) .* scale
-    better = [final[j] for j in eachindex(final) if !prefer_reference || shifts[j] < -z * errors[j]]
+    better = [final[j] for j in 1:F if !prefer_reference || shifts[j] < -z * errors[j]]
     pick = isempty(better) ? reference : argmin(i -> seconds[i], better)
     # The reference wins ties when no finalist has to beat it.
     seconds[pick] < seconds[reference] || (pick = reference)
@@ -190,26 +289,126 @@ function balancedorders(n)
     return isempty(orders) ? [Int[]] : orders
 end
 
-"Run `reference` for `seconds`, so that an idle device raises its clocks."
-function warm(sample, reference, seconds)
-    started = time_ns()
-    while (time_ns() - started) * 1e-9 < seconds
-        sample(reference, 4)
-    end
+# The state of one `rankmeasured`, with its limits.
+mutable struct RatioTiming{S}
+    sample::S
+    reference::Int
+    runs::Vector{Int}
+    target_seconds::Float64
+    rest_seconds::Float64
+    tolerance::Float64
+    slowdown::Float64
+    settle_seconds::Float64
+    window::Int
+    attempts::Int
+    # Measured device seconds so far.
+    worked::Float64
+    # Untimed lead-in before each timed batch, in timed batches.
+    lead::Int
+    # Measured device seconds at the last rest.
+    rested::Float64
+    # The latest reference sample, the first of the next bracket, and whether it followed
+    # other candidates as the bracket's second will (not the reference's own samples).
+    before::Float64
+    chained::Bool
+    # The reference level of every counted bracket, and the relative change between the two
+    # reference samples of every bracket.
+    levels::Vector{Float64}
+    drifts::Vector{Float64}
 end
 
-"A timed batch of `n` runs of candidate `i` after an untimed one, in steady state."
-steadysample(sample, i, n) = (sample(i, n); sample(i, n))
+measure!(t::RatioTiming, i, n) = (s = t.sample(i, n); t.worked += n * s; s)
 
-"Time `members` after the last reference sample, then the reference again (appended to
-`references`); each member's time relative to the reference interpolated to its place."
-function bracketed(sample, runs, members, reference, references)
-    times = [steadysample(sample, i, runs[i]) for i in members]
-    before = last(references)
-    after = steadysample(sample, reference, runs[reference])
-    push!(references, after)
+"A timed batch of candidate `i` after an untimed lead-in, in steady state."
+steadysample!(t::RatioTiming, i) = (measure!(t, i, t.lead * t.runs[i]); measure!(t, i, t.runs[i]))
+
+"""Idle `rest_seconds` and let the reference settle again if the device has measured more
+than that since the last rest and settle."""
+function rested!(t::RatioTiming)
+    t.rest_seconds > 0 && t.worked - t.rested > t.rest_seconds || return t
+    sleep(t.rest_seconds)
+    settle!(t, typical(t))
+    t.rested = t.worked
+    return t
+end
+
+runsfor(t::RatioTiming, seconds) = clamp(ceil(Int, t.target_seconds / max(seconds, 1e-9)), 1, 1024)
+
+"""Batches of candidate `i` resized to about `target_seconds` when they are off by more than
+2x (as after a run count probe in a slow phase), else kept, so that consecutive samples
+compare."""
+function adjustruns!(t::RatioTiming, i, seconds)
+    n = runsfor(t, seconds)
+    (n > 2 * t.runs[i] || 2 * n < t.runs[i]) && (t.runs[i] = n)
+    return t
+end
+
+"The reference's typical time: the median level of the counted brackets, else its latest sample."
+typical(t::RatioTiming) = isempty(t.levels) ? t.before : medianof(t.levels)
+
+"""The relative difference two reference samples may have: `tolerance`, or after eight
+brackets four robust standard deviations of the brackets' changes if that is more."""
+limit(t::RatioTiming) =
+    length(t.drifts) < 8 ? t.tolerance : max(t.tolerance, expm1(4 * 1.4826 * medianof(t.drifts)))
+
+agree(t::RatioTiming, a, b) = abs(log(a / b)) <= log1p(limit(t))
+
+"Whether reference samples `w` agree with each other and, given a `level`, lie near it."
+settled(t::RatioTiming, w, level) =
+    agree(t, minimum(w), maximum(w)) && (level === nothing || medianof(w) <= t.slowdown * level)
+
+"Time the reference until it has settled (see [`rankmeasured`](@ref)) near `level`, if any."
+function settle!(t::RatioTiming, level)
+    t.chained = false
+    for attempt in 1:(level === nothing ? 1 : t.attempts)
+        attempt > 1 && sleep(t.rest_seconds)
+        recent = Float64[]
+        spent = 0.0
+        n = t.runs[t.reference]
+        while length(recent) < t.window || !settled(t, recent[end-t.window+1:end], level) && spent < t.settle_seconds
+            push!(recent, measure!(t, t.reference, n))
+            spent += n * last(recent)
+        end
+        t.before = last(recent)
+        adjustruns!(t, t.reference, t.before)
+        settled(t, recent[end-t.window+1:end], level) && return t
+    end
+    return t
+end
+
+"""Time `members` after the latest reference sample, then the reference again. Returns each
+member's time relative to the reference interpolated to its place, the bracket's reference
+level and whether the bracket counts (then its level is recorded). A bracket after a
+settle never counts: it only provides a reference sample that follows candidates."""
+function bracket!(t::RatioTiming, members)
+    chained = t.chained
+    times = [steadysample!(t, i) for i in members]
+    before = t.before
+    after = t.before = steadysample!(t, t.reference)
+    t.chained = true
     places = length(members) + 1
-    return [t / (before + (after - before) * p / places) for (p, t) in enumerate(times)]
+    ratios = [s / (before + (after - before) * p / places) for (p, s) in enumerate(times)]
+    level = (before + after) / 2
+    chained || return ratios, level, false
+    counts = agree(t, before, after) && level <= t.slowdown * typical(t)
+    push!(t.drifts, abs(log(after / before)))
+    if counts
+        push!(t.levels, level)
+        foreach((i, s) -> adjustruns!(t, i, s), members, times)
+    end
+    return ratios, level, counts
+end
+
+"""Measure `members` in brackets until one counts, the last of `t.attempts` regardless; that
+bracket's ratios and reference level. A bracket whose reference ran slow is measured again
+once the reference has settled, one whose reference samples only disagree right away."""
+function counted!(t::RatioTiming, members)
+    for attempt in 1:t.attempts
+        t.chained || bracket!(t, members)
+        ratios, level, counts = bracket!(t, members)
+        (counts || attempt == t.attempts) && return ratios, level
+        level > t.slowdown * typical(t) && settle!(t, typical(t))
+    end
 end
 
 medianof(x) = (s = sort(x); n = length(s); isodd(n) ? s[cld(n, 2)] : (s[n ÷ 2] + s[n ÷ 2 + 1]) / 2)

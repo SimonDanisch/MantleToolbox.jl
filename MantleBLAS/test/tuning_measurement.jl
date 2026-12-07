@@ -16,6 +16,13 @@ end
 Clock(; step=0.5, drop=0.08, wander=0.03, period=0.7, phase=0.0) = Clock(step, drop, wander, period, phase)
 (c::Clock)(t) = t < c.step ? 1.0 : 1 - c.drop + c.wander * sin(2π * t / c.period + c.phase)
 
+# Simulated seconds [start, stop) in which candidate i runs factors[i] times slower.
+struct SlowPhase
+    start::Float64
+    stop::Float64
+    factors::Vector{Float64}
+end
+
 # `seconds[i]` is candidate i's time per run at full clock; every sample has
 # deterministic uniform noise of relative amplitude `noise`.
 # Right after a switch from candidate j to i, a batch of i changes by `carry[j] +
@@ -27,6 +34,13 @@ Clock(; step=0.5, drop=0.08, wander=0.03, period=0.7, phase=0.0) = Clock(step, d
 # runs 8% slower and candidate i changes by a further `limited[i]`, as the K16 plan
 # was 1% ahead of the untuned plan at 3072^3 there and not at rested clocks. A real
 # pause of 0.1 s or more between samples (tune's rest) lifts the limit.
+# For its first `wake` simulated seconds of work after such a pause, and at the start,
+# candidate i runs `waking[i]` times slower, and in each of `phases` by that phase's
+# factor: kernel-dependent slow phases, as on an RTX 3070 Laptop GPU through Vulkan.
+# From its third consecutive batch on, candidate i runs `sustained[i]` times slower, as
+# the untuned choice ran 10% slower after itself than after other kernels on that GPU.
+# For `transient_seconds` simulated seconds after a switch, candidate i runs `transient[i]`
+# times its usual time, as kernels ran up to 15% faster or slower for 50-100 ms there.
 mutable struct DriftingDevice
     seconds::Vector{Float64}
     noise::Float64
@@ -35,6 +49,14 @@ mutable struct DriftingDevice
     switch::Vector{Float64}
     budget::Float64
     limited::Vector{Float64}
+    wake::Float64
+    waking::Vector{Float64}
+    phases::Vector{SlowPhase}
+    sustained::Vector{Float64}
+    streak::Int
+    transient::Vector{Float64}
+    transient_seconds::Float64
+    since::Float64
     elapsed::Float64
     load::Float64
     calls::Int
@@ -42,13 +64,25 @@ mutable struct DriftingDevice
     last::Float64
 end
 DriftingDevice(seconds; noise=0.006, phase=0, clock=Clock(), carry=zeros(length(seconds)),
-               switch=zeros(length(seconds)), budget=Inf, limited=zeros(length(seconds))) =
-    DriftingDevice(seconds, noise, clock, carry, switch, budget, limited, 0.0, 0.0, phase, 0, time())
+               switch=zeros(length(seconds)), budget=Inf, limited=zeros(length(seconds)), wake=0.0,
+               waking=ones(length(seconds)), phases=SlowPhase[], sustained=ones(length(seconds)),
+               transient=ones(length(seconds)), transient_seconds=0.0) =
+    DriftingDevice(seconds, noise, clock, carry, switch, budget, limited, wake, waking, phases, sustained, 0,
+                   transient, transient_seconds, 0.0, 0.0, 0.0, phase, 0, time())
 function (d::DriftingDevice)(i, n)
     time() - d.last >= 0.1 && (d.load = 0.0)
     switched = d.previous != 0 && d.previous != i
     t = d.seconds[i] / d.clock(d.elapsed) * (switched ? 1 + d.carry[d.previous] + d.switch[i] : 1)
     d.load > d.budget && (t *= (1 + d.limited[i]) / 0.92)
+    d.load < d.wake && (t *= d.waking[i])
+    for p in d.phases
+        p.start <= d.elapsed < p.stop && (t *= p.factors[i])
+    end
+    d.streak = d.previous == i ? d.streak + 1 : 1
+    d.streak > 2 && (t *= d.sustained[i])
+    d.since = switched ? 0.0 : d.since
+    d.since < d.transient_seconds && (t *= d.transient[i])
+    d.since += n * t
     d.elapsed += n * t
     d.load += n * t
     d.calls += 1
@@ -65,9 +99,31 @@ function jitter(k)
     return 2 * (x >> 11) / 2.0^53 - 1
 end
 
-rank(d, reference; prefer_reference=true, rounds=24, finalists=6, rest_seconds=0) =
+# A lead-in of one batch keeps the final as short as the screen's samples unless a test
+# needs the long one.
+rank(d, reference; prefer_reference=true, rounds=24, finalists=6, rest_seconds=0, lead_seconds=0.01, kw...) =
     MB.rankmeasured(d, length(d.seconds), reference; prefer_reference, rounds, finalists,
-                    target_seconds=0.01, rest_seconds, warm_seconds=0)
+                    target_seconds=0.01, rest_seconds, lead_seconds, kw...)
+
+# Candidate i's estimate relative to the reference's, and the truth.
+estimated(m, i, reference) = m.seconds[findfirst(==(i), m.order)] / m.seconds[findfirst(==(reference), m.order)]
+truth(d, i, reference) = d.seconds[i] / d.seconds[reference]
+
+# 200 candidates as tune's pool at 1024^3 on gfx1151 (see below), the untuned plan 190, a
+# plan 1.5% faster next to it (188), the others 10-60% slower, at a steady clock.
+function slowpool(; kw...)
+    seconds = [1.1e-4 + 1e-6 * (i % 50) for i in 1:200]
+    seconds[190] = 1e-4
+    seconds[188] = 0.985e-4
+    return DriftingDevice(seconds; clock=Clock(step=Inf), kw...)
+end
+
+# Every estimate within 5% of the truth, the faster plan picked.
+function measuredtruly(d, m; reference=190)
+    @test first(m.order) == 188
+    @test sort(m.order) == 1:length(d.seconds)
+    @test all(i -> isapprox(estimated(m, i, reference), truth(d, i, reference); rtol=0.05), 1:length(d.seconds))
+end
 
 function cpu()
     @testset "a drifting clock does not decide the ranking" begin
@@ -161,9 +217,91 @@ function cpu()
         rested = @elapsed m = rank(device(), 1; rest_seconds=0.2)
         @test first(m.order) == 1
         @test rested >= 0.2
-        # A screen shorter than the rest (here 0.2 simulated seconds) is not followed by one.
+        # A measurement shorter than the rest (here about 0.7 simulated seconds) has none.
         short = DriftingDevice(seconds[1:7]; clock=Clock(step=Inf))
-        @test (@elapsed rank(short, 1; rest_seconds=0.5)) < 0.5
+        @test (@elapsed rank(short, 1; rest_seconds=1.0, rounds=3)) < 1.0
+    end
+    @testset "a reference sample from a slow phase does not rank its brackets" begin
+        # The reference alone runs 8x slower for a quarter of a simulated second during the
+        # screen, a sample or two. Interpolated, the brackets that sample ends and starts
+        # ranked their candidates up to 7x faster than they are, as the finalists.
+        factors = ones(200); factors[190] = 8
+        for start in (0.6, 1.5, 3.5)
+            d = slowpool(phases=[SlowPhase(start, start + 0.25, factors)])
+            measuredtruly(d, rank(d, 190))
+        end
+    end
+    @testset "measurement waits for a slow start to end" begin
+        # For its first simulated second of work after idling, at the start and after the
+        # rest, the device runs the reference 8x and the others 3-8x slower, longer than a
+        # fixed warm-up of a quarter second: the screen's first brackets and the first final
+        # rounds lie in that phase, and the reference times there agree with each other.
+        waking = [3 + 5 * (i % 7) / 6 for i in 1:200]; waking[190] = 8
+        for wake in (0.6, 1.0)
+            d = slowpool(; wake, waking)
+            measuredtruly(d, rank(d, 190; rest_seconds=0.2))
+        end
+    end
+    @testset "a slow phase under load is waited out" begin
+        # 2.6-30x slower kernels (the reference 16x) from 2 to 4 simulated seconds into the
+        # screen, as the 140 W limit throttles Vulkan dispatches on an RTX 3070 Laptop GPU.
+        factors = [2.6 + 27.4 * (i % 11) / 10 for i in 1:200]; factors[190] = 16
+        d = slowpool(phases=[SlowPhase(2.0, 4.0, factors)])
+        measuredtruly(d, rank(d, 190))
+        # A throttle that lasts as long as the load (there were none at half duty): the
+        # reference does not settle within `settle_seconds`, so the device idles
+        # `rest_seconds`, which ends it, and the reference settles again.
+        d = slowpool(budget=2.0, limited=factors .- 1)
+        rested = @elapsed m = rank(d, 190; rest_seconds=0.2, settle_seconds=0.5)
+        @test rested >= 0.2
+        measuredtruly(d, m)
+    end
+    @testset "a screen ratio needs a second one before the final" begin
+        # The reference alone runs 1.3x slower for half a simulated second, within the slow
+        # limit, so the brackets inside count and rank their 16-24 candidates ahead of plan
+        # 188: the six fastest of them would have been the finalists.
+        factors = ones(200); factors[190] = 1.3
+        for start in (1.0, 2.0)
+            d = slowpool(phases=[SlowPhase(start, start + 0.5, factors)])
+            m = rank(d, 190)
+            @test first(m.order) == 188
+            @test estimated(m, 188, 190) ≈ 0.985 rtol=0.005
+        end
+    end
+    @testset "a settle's reference samples are not compared with a bracket's" begin
+        # The reference runs 10% slower from its third consecutive sample on, so a settle
+        # ends at that time while a bracket's closing sample follows candidates. Compared
+        # with each other, every bracket after a settle disagreed and settled again.
+        sustained = ones(200); sustained[190] = 1.1
+        factors = ones(200); factors[190] = 8
+        d = slowpool(; sustained, phases=[SlowPhase(1.5, 1.75, factors)])
+        measuredtruly(d, rank(d, 190))
+        quiet = slowpool(; sustained)
+        measuredtruly(quiet, rank(quiet, 190))
+        @test d.calls < 1.2 * quiet.calls
+    end
+    @testset "the final does not rank kernels by their state right after a switch" begin
+        # For 50 simulated ms after a switch the reference runs 15% slower and candidates
+        # 1-50 10% faster, as at 1024x1024x4096 on an RTX 3070 Laptop GPU. Candidate 7 is 3%
+        # slower than the reference and right after switches measured 19% faster.
+        transient = ones(200); transient[1:50] .= 0.9; transient[190] = 1.15
+        d = slowpool(; transient, transient_seconds=0.05)
+        d.seconds[7] = 1.03e-4
+        m = rank(d, 190; lead_seconds=0.1)
+        @test first(m.order) == 188
+        @test estimated(m, 188, 190) ≈ 0.985 rtol=0.01
+        @test estimated(m, 7, 190) ≈ 1.03 rtol=0.02
+        # With a lead-in of one batch it is picked.
+        d = slowpool(; transient, transient_seconds=0.05)
+        d.seconds[7] = 1.03e-4
+        @test first(rank(d, 190; lead_seconds=0.01).order) == 7
+    end
+    @testset "bracket limits" begin
+        d = slowpool()
+        @test_throws ArgumentError rank(d, 190; slowdown=1.02)
+        @test_throws ArgumentError rank(d, 190; window=1)
+        @test_throws ArgumentError rank(d, 190; attempts=0)
+        @test_throws ArgumentError rank(d, 190; lead_seconds=-1)
     end
     @testset "few rounds" begin
         seconds = fill(1e-4, 3)
