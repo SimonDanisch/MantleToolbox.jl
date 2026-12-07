@@ -82,7 +82,7 @@ end
 function reference_operand_layout(memory,op)
     shape=layout_shape(memory)
     length(shape)==2 || throw(UnsupportedPlan("reference operand memory must have a 128×K logical domain"))
-    rows,depth=map(_layout_size,shape)
+    rows,depth=map(shape_size,shape)
     rows==128 && depth%16==0 ||
         throw(UnsupportedPlan("reference operand memory must have a 128×K logical domain"))
     domain=((2,8),16,2,(2,2),depth÷16)

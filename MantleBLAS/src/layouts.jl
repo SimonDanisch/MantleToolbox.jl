@@ -6,61 +6,78 @@ struct RuntimeStride{Slot} end
 RuntimeStride(slot::Integer) = slot > 0 ? RuntimeStride{Int(slot)}() :
     throw(ArgumentError("runtime stride slots are one-based"))
 
-_layout_size(s::Integer) = s
-_layout_size(s::Tuple) = prod(map(_layout_size, s))
-_layout_shape_valid(s::Integer) = s > 0
-_layout_shape_valid(s::Tuple) = !isempty(s) && all(_layout_shape_valid, s)
-_layout_congruent(s::Integer, d::Union{Integer,RuntimeStride}) = true
-_layout_congruent(s::Tuple, d::Tuple) = length(s) == length(d) && all(map(_layout_congruent, s, d))
-_layout_congruent(s, d) = false
-_stride_valid(d::Integer) = d >= 0
-_stride_valid(::RuntimeStride{S}) where S = S isa Integer && S > 0
-_stride_valid(d::Tuple) = all(_stride_valid, d)
+shape_size(s::Integer) = s
+shape_size(s::Tuple) = prod(map(shape_size, s))
+shape_valid(s::Integer) = s > 0
+shape_valid(s::Tuple) = !isempty(s) && all(shape_valid, s)
+congruent(s::Integer, d::Union{Integer,RuntimeStride}) = true
+congruent(s::Tuple, d::Tuple) = length(s) == length(d) && all(map(congruent, s, d))
+congruent(s, d) = false
+stride_valid(d::Integer) = d >= 0
+stride_valid(::RuntimeStride{S}) where S = S isa Integer && S > 0
+stride_valid(d::Tuple) = all(stride_valid, d)
 
-"""Static nested shape/stride map. Runtime strides are explicit `RuntimeStride{slot}()` leaves."""
+"""Static nested shape/stride map. Runtime strides are explicit `RuntimeStride{slot}()` leaves.
+`Layout(shape)` is the compact column-major layout of `shape` (CuTe `make_layout(shape)`)."""
 struct Layout{Shape,Stride} end
 function Layout(shape, stride)
-    _layout_shape_valid(shape) || throw(ArgumentError("layout dimensions must be positive"))
-    _layout_congruent(shape, stride) || throw(ArgumentError("shape and stride must have identical structure"))
-    _stride_valid(stride) || throw(ArgumentError("strides must be nonnegative or runtime stride slots"))
+    shape_valid(shape) || throw(ArgumentError("layout dimensions must be positive"))
+    congruent(shape, stride) || throw(ArgumentError("shape and stride must have identical structure"))
+    stride_valid(stride) || throw(ArgumentError("strides must be nonnegative or runtime stride slots"))
     Layout{shape,stride}()
 end
+Layout(shape) = Layout(shape, first(compact_strides(shape, 1)))
 layout_shape(::Layout{S}) where S = S
-layout_size(l::Layout) = _layout_size(layout_shape(l))
+layout_stride(::Layout{S,D}) where {S,D} = D
+layout_size(l::Layout) = shape_size(layout_shape(l))
+layout_rank(l::Layout) = (s = layout_shape(l); s isa Tuple ? length(s) : 1)
 
-@inline _resolve_stride(d::Integer, runtime::Tuple) = d
-@inline _resolve_stride(::RuntimeStride{S}, runtime::Tuple) where S = runtime[S]
-@inline _layout_offset(c::Integer, s::Integer, d::Integer, runtime) = c * oftype(c,d)
-@inline _layout_offset(c::Integer, s::Integer, d::RuntimeStride, runtime) = c * _resolve_stride(d,runtime)
-@inline _layout_offset(c::Tuple, s::Tuple, d::Tuple, runtime) = reduce(+,map((x,y,z)->_layout_offset(x,y,z,runtime), c,s,d))
-@inline function _layout_offset(c::Integer, s::Tuple, d::Tuple, runtime)
-    headsize = oftype(c,_layout_size(first(s)))
-    x = _layout_offset(rem(c, headsize), first(s), first(d), runtime)
+# Column-major strides of `s` from `start`, and the stride past its last element.
+compact_strides(s::Integer, start) = (start, start * s)
+function compact_strides(s::Tuple, start)
+    strides = ()
+    for x in s
+        d, start = compact_strides(x, start)
+        strides = (strides..., d)
+    end
+    strides, start
+end
+
+@inline resolve_stride(d::Integer, runtime::Tuple) = d
+@inline resolve_stride(::RuntimeStride{S}, runtime::Tuple) where S = runtime[S]
+@inline layout_offset(c::Integer, s::Integer, d::Integer, runtime) = c * oftype(c,d)
+@inline layout_offset(c::Integer, s::Integer, d::RuntimeStride, runtime) = c * resolve_stride(d,runtime)
+@inline layout_offset(c::Tuple, s::Tuple, d::Tuple, runtime) = reduce(+,map((x,y,z)->layout_offset(x,y,z,runtime), c,s,d))
+@inline function layout_offset(c::Integer, s::Tuple, d::Tuple, runtime)
+    headsize = oftype(c,shape_size(first(s)))
+    x = layout_offset(rem(c, headsize), first(s), first(d), runtime)
     length(s) == 1 && return x
-    x + _layout_offset(div(c, headsize), Base.tail(s), Base.tail(d), runtime)
+    x + layout_offset(div(c, headsize), Base.tail(s), Base.tail(d), runtime)
 end
-@inline (l::Layout{S,D})(coord, runtime::Tuple=()) where {S,D} = _layout_offset(coord,S,D,runtime)
+@inline (l::Layout{S,D})(coord, runtime::Tuple=()) where {S,D} = layout_offset(coord,S,D,runtime)
 
-@inline _layout_coords(s::Integer, i::Integer) = i
-@inline function _layout_coords(s::Tuple, i::Integer)
-    n = oftype(i,_layout_size(first(s)))
-    h = _layout_coords(first(s), rem(i,n))
+@inline shape_coords(s::Integer, i::Integer) = i
+@inline function shape_coords(s::Tuple, i::Integer)
+    n = oftype(i,shape_size(first(s)))
+    h = shape_coords(first(s), rem(i,n))
     length(s) == 1 && return (h,)
-    (h, _layout_coords(Base.tail(s),div(i,n))...)
+    (h, shape_coords(Base.tail(s),div(i,n))...)
 end
-layout_coords(l::Layout, i::Integer) = _layout_coords(layout_shape(l),i)
-_coord_inbounds(s::Integer,c::Integer) = 0 <= c < s
-_coord_inbounds(s::Tuple,c::Tuple) = length(s) == length(c) && all(map(_coord_inbounds,s,c))
-_coord_inbounds(s::Tuple,c::Integer) = 0 <= c < _layout_size(s)
-layout_inbounds(l::Layout,c) = _coord_inbounds(layout_shape(l),c)
+layout_coords(l::Layout, i::Integer) = shape_coords(layout_shape(l),i)
+coord_inbounds(s::Integer,c::Integer) = 0 <= c < s
+coord_inbounds(s::Tuple,c::Tuple) = length(s) == length(c) && all(map(coord_inbounds,s,c))
+coord_inbounds(s::Tuple,c::Integer) = 0 <= c < shape_size(s)
+layout_inbounds(l::Layout,c) = coord_inbounds(layout_shape(l),c)
 
-function _layout_span(s::Integer,d,runtime)
-    stride = _resolve_stride(d,runtime)
+function shape_span(s::Integer,d,runtime)
+    stride = resolve_stride(d,runtime)
     stride >= 0 || throw(ArgumentError("negative runtime strides are not supported by this layout plan"))
     (s-1)*stride
 end
-_layout_span(s::Tuple,d::Tuple,runtime) = sum(map((x,y)->_layout_span(x,y,runtime),s,d))
-layout_span(::Layout{S,D}, runtime::Tuple=()) where {S,D} = 1+_layout_span(S,D,runtime)
+shape_span(s::Tuple,d::Tuple,runtime) = sum(map((x,y)->shape_span(x,y,runtime),s,d))
+layout_span(::Layout{S,D}, runtime::Tuple=()) where {S,D} = 1+shape_span(S,D,runtime)
+"CuTe `cosize`: one past the largest offset of a static layout."
+layout_cosize(l::Layout) = layout_span(l)
 
 """Insert `pad` ELEMENTS after every `block` ELEMENTS of a flat offset."""
 struct BlockPad{Block,Pad} end
@@ -70,6 +87,20 @@ function BlockPad(block::Integer,pad::Integer)
 end
 @inline (::BlockPad{B,P})(offset::Integer, runtime::Tuple=()) where {B,P} = offset + div(offset,oftype(offset,B))*oftype(offset,P)
 
+"""CuTe `Swizzle{B,M,S}`: XOR the `B` bits of an offset that start at bit `M+S` into
+the `B` bits that start at bit `M` (`S < 0` the other way). A bijection on the integers;
+`M` least significant bits, the units it permutes, stay in place."""
+struct Swizzle{B,M,S} end
+function Swizzle(b::Integer, m::Integer, s::Integer)
+    b >= 0 && m >= 0 && abs(s) >= b || throw(ArgumentError("a swizzle needs B, M >= 0 and |S| >= B"))
+    Swizzle{Int(b),Int(m),Int(s)}()
+end
+swizzle_masks(::Swizzle{B,M,S}) where {B,M,S} = (((1<<B)-1) << (M+max(0,S)), ((1<<B)-1) << (M-min(0,S)))
+@inline function (sw::Swizzle{B,M,S})(offset::Integer, runtime::Tuple=()) where {B,M,S}
+    y = oftype(offset, first(swizzle_masks(sw)))
+    S >= 0 ? xor(offset, (offset & y) >> S) : xor(offset, (offset & y) << -S)
+end
+
 struct ComposedLayout{Outer,Inner}
     outer::Outer
     inner::Inner
@@ -78,6 +109,7 @@ compose_layout(outer,inner) = ComposedLayout(outer,inner)
 @inline (l::ComposedLayout)(coord,runtime::Tuple=()) = l.outer(l.inner(coord,runtime),runtime)
 layout_shape(l::ComposedLayout) = layout_shape(l.inner)
 layout_size(l::ComposedLayout) = layout_size(l.inner)
+layout_rank(l::ComposedLayout) = layout_rank(l.inner)
 layout_coords(l::ComposedLayout,i::Integer) = layout_coords(l.inner,i)
 layout_inbounds(l::ComposedLayout,c) = layout_inbounds(l.inner,c)
 function layout_span(l::ComposedLayout,runtime::Tuple=())
@@ -85,18 +117,19 @@ function layout_span(l::ComposedLayout,runtime::Tuple=())
     maximum(l(i,runtime) for i in 0:layout_size(l)-1)+1
 end
 layout_span(l::ComposedLayout{<:BlockPad},runtime::Tuple=()) = l.outer(layout_span(l.inner,runtime)-1)+1
+layout_cosize(l::ComposedLayout) = layout_span(l)
 
-_layout_static_stride(::Integer)=true
-_layout_static_stride(::RuntimeStride)=false
-_layout_static_stride(d::Tuple)=all(_layout_static_stride,d)
-_blockpad_remainder_span(s::Integer,d::Integer,b)=big(s-1)*rem(d,b)
-_blockpad_remainder_span(s::Tuple,d::Tuple,b)=sum(map((x,y)->_blockpad_remainder_span(x,y,b),s,d))
-_blockpad_affine_stride(d::Integer,b,p)=big(d)+big(p)*div(d,b)
-_blockpad_affine_stride(d::Tuple,b,p)=map(x->_blockpad_affine_stride(x,b,p),d)
-_layout_machine_stride(d::Integer)=d<=typemax(Int)
-_layout_machine_stride(d::Tuple)=all(_layout_machine_stride,d)
-_layout_int_stride(d::Integer)=Int(d)
-_layout_int_stride(d::Tuple)=map(_layout_int_stride,d)
+static_stride(::Integer)=true
+static_stride(::RuntimeStride)=false
+static_stride(d::Tuple)=all(static_stride,d)
+blockpad_remainder_span(s::Integer,d::Integer,b)=big(s-1)*rem(d,b)
+blockpad_remainder_span(s::Tuple,d::Tuple,b)=sum(map((x,y)->blockpad_remainder_span(x,y,b),s,d))
+blockpad_affine_stride(d::Integer,b,p)=big(d)+big(p)*div(d,b)
+blockpad_affine_stride(d::Tuple,b,p)=map(x->blockpad_affine_stride(x,b,p),d)
+machine_stride(d::Integer)=d<=typemax(Int)
+machine_stride(d::Tuple)=all(machine_stride,d)
+int_stride(d::Integer)=Int(d)
+int_stride(d::Tuple)=map(int_stride,d)
 
 """Simplify a layout while preserving offsets within its declared coordinate domain.
 
@@ -109,11 +142,11 @@ This is a construction-time transformation; it performs no per-access checks.
 simplify_layout(l)=l
 function simplify_layout(l::ComposedLayout{BlockPad{B,P},Layout{S,D}}) where {B,P,S,D}
     P==0 && return l.inner
-    _layout_static_stride(D) || return l
-    _blockpad_remainder_span(S,D,B)<B || return l
-    strides=_blockpad_affine_stride(D,B,P)
-    _layout_machine_stride(strides) || return l
-    Layout(S,_layout_int_stride(strides))
+    static_stride(D) || return l
+    blockpad_remainder_span(S,D,B)<B || return l
+    strides=blockpad_affine_stride(D,B,P)
+    machine_stride(strides) || return l
+    Layout(S,int_stride(strides))
 end
 
 "Composition of independent logical coordinate maps with a physical memory map."
@@ -124,18 +157,17 @@ end
 @inline (l::CoordinateLayout)(coord,runtime::Tuple=()) =
     l.memory(map(m->m(coord,runtime),l.maps),runtime)
 layout_shape(l::CoordinateLayout)=layout_shape(first(l.maps))
-layout_size(l::CoordinateLayout)=_layout_size(layout_shape(l))
-layout_coords(l::CoordinateLayout,i::Integer)=_layout_coords(layout_shape(l),i)
-layout_inbounds(l::CoordinateLayout,c)=_coord_inbounds(layout_shape(l),c)
+layout_size(l::CoordinateLayout)=shape_size(layout_shape(l))
+layout_coords(l::CoordinateLayout,i::Integer)=shape_coords(layout_shape(l),i)
+layout_inbounds(l::CoordinateLayout,c)=coord_inbounds(layout_shape(l),c)
 function layout_span(l::CoordinateLayout,runtime::Tuple=())
     all(s->s>=0,runtime) || throw(ArgumentError("negative runtime strides are not supported by this layout plan"))
     maximum(l(i,runtime) for i in 0:layout_size(l)-1)+1
 end
 
-_layout_strides(::Layout{S,D}) where {S,D}=D
-function _weighted_layout_strides(strides::Tuple,weights::Tuple)
+function weighted_strides(strides::Tuple,weights::Tuple)
     first(strides) isa Integer && return sum(map((d,w)->big(d)*w,strides,weights))
-    ntuple(i->_weighted_layout_strides(map(d->d[i],strides),weights),length(first(strides)))
+    ntuple(i->weighted_strides(map(d->d[i],strides),weights),length(first(strides)))
 end
 
 """Compose scalar coordinate maps into a physical layout over their common domain.
@@ -154,17 +186,17 @@ function compose_coordinate_layout(memory,maps::Tuple)
     memoryshape=layout_shape(memory)
     memoryshape isa Tuple && length(memoryshape)==length(maps) ||
         throw(ArgumentError("coordinate map count must match physical layout modes"))
-    _compose_coordinate_layout(memory,maps)
+    compose_coordinates(memory,maps)
 end
-_compose_coordinate_layout(memory,maps)=CoordinateLayout(memory,maps)
-function _compose_coordinate_layout(memory::Layout{S,D},maps) where {S,D}
-    all(x->x isa Integer,D) && all(m->m isa Layout && _layout_static_stride(_layout_strides(m)),maps) ||
+compose_coordinates(memory,maps)=CoordinateLayout(memory,maps)
+function compose_coordinates(memory::Layout{S,D},maps) where {S,D}
+    all(x->x isa Integer,D) && all(m->m isa Layout && static_stride(layout_stride(m)),maps) ||
         return CoordinateLayout(memory,maps)
-    strides=_weighted_layout_strides(map(_layout_strides,maps),D)
-    _layout_machine_stride(strides) || return CoordinateLayout(memory,maps)
-    Layout(layout_shape(first(maps)),_layout_int_stride(strides))
+    strides=weighted_strides(map(layout_stride,maps),D)
+    machine_stride(strides) || return CoordinateLayout(memory,maps)
+    Layout(layout_shape(first(maps)),int_stride(strides))
 end
-function _compose_coordinate_layout(memory::ComposedLayout,maps)
+function compose_coordinates(memory::ComposedLayout,maps)
     simplify_layout(compose_layout(memory.outer,compose_coordinate_layout(memory.inner,maps)))
 end
 
@@ -178,23 +210,346 @@ end
 function split_layout(::Layout{S,D},mode::Integer,factors::Tuple) where {S,D}
     S isa Tuple && 1 <= mode <= length(S) || throw(ArgumentError("invalid split mode"))
     S[mode] isa Integer && D[mode] isa Integer || throw(ArgumentError("split requires a static scalar mode"))
-    _layout_shape_valid(factors) && all(x->x isa Integer,factors) && prod(factors)==S[mode] ||
+    shape_valid(factors) && all(x->x isa Integer,factors) && prod(factors)==S[mode] ||
         throw(ArgumentError("split factors must multiply to the original dimension"))
     strides = ntuple(i->D[mode]*prod(factors[1:i-1]),length(factors))
     Layout(Base.setindex(S,factors,mode),Base.setindex(D,strides,mode))
 end
+
+# ── layout algebra ───────────────────────────────────────────────────────────
+# CuTe's algebra on static layouts, following include/cute/layout.hpp and swizzle.hpp
+# of the pinned CUTLASS checkout (dev/cutlass-reference, fec108a5). Every function
+# runs at generation time on type-level shapes and strides; runtime stride leaves
+# have no algebra and are rejected. A layout with an integer shape is CuTe's
+# "integral" rank-1 layout, a 1-tuple shape a rank-1 tuple.
+
+flatten_tuple(x) = (x,)
+flatten_tuple(t::Tuple) = isempty(t) ? () : (flatten_tuple(first(t))..., flatten_tuple(Base.tail(t))...)
+wrap_tuple(x) = (x,)
+wrap_tuple(t::Tuple) = t
+unwrap_tuple(t::Tuple) = length(t) == 1 ? unwrap_tuple(only(t)) : t
+unwrap_tuple(x) = x
+"Rebuild `flat`, a flat tuple, with the nesting of `profile`."
+unflatten_tuple(flat, profile) = first(unflatten_rest(flat, profile))
+unflatten_rest(flat, profile) = (first(flat), Base.tail(flat))
+function unflatten_rest(flat, profile::Tuple)
+    out = ()
+    for p in profile
+        x, flat = unflatten_rest(flat, p)
+        out = (out..., x)
+    end
+    out, flat
+end
+
+function algebra_strides(l::Layout)
+    d = flatten_tuple(layout_stride(l))
+    all(x -> x isa Integer, d) || throw(ArgumentError("layout algebra needs static strides"))
+    d
+end
+
+"Mode `i` of `l` (CuTe `layout<i>`); an integral layout is its own only mode."
+function layout_mode(l::Layout, i::Integer)
+    s, d = layout_shape(l), layout_stride(l)
+    s isa Tuple && return Layout(s[i], d[i])
+    i == 1 ? l : throw(BoundsError(l, i))
+end
+layout_mode(l::Layout, i::Integer, j::Integer...) = layout_mode(layout_mode(l, i), j...)
+layout_modes(l::Layout) = ntuple(i -> layout_mode(l, i), layout_rank(l))
+"Concatenate layouts as the modes of one (CuTe `make_layout(layouts...)`)."
+make_layout(ls::Layout...) = Layout(map(layout_shape, ls), map(layout_stride, ls))
+flatten(l::Layout) = Layout(flatten_tuple(layout_shape(l)), flatten_tuple(layout_stride(l)))
+
+# The first `length(guide)` modes of `l` through `f(mode, guide[i])`, the rest unchanged
+# (CuTe `transform_layout(layout, guide, f)`).
+function transform_modes(f, l::Layout, guide::Tuple)
+    r = layout_rank(l)
+    length(guide) <= r || throw(ArgumentError("a tiler has more modes than the layout"))
+    make_layout(ntuple(i -> f(layout_mode(l, i), guide[i]), length(guide))...,
+                ntuple(i -> layout_mode(l, length(guide) + i), r - length(guide))...)
+end
+
+# CuTe detail::bw_coalesce over flat shape `s` and stride `d`, from the back, starting
+# with the front mode (shape0, stride0).
+function back_coalesce(s::Tuple, d::Tuple, shape0, stride0)
+    shapes = [shape0]; strides = [stride0]
+    for i in length(s)-1:-1:1
+        if s[i] == 1
+        elseif length(shapes) == 1 && shapes[1] == 1
+            shapes[1], strides[1] = s[i], d[i]
+        elseif s[i] * d[i] == strides[1]
+            shapes[1] *= s[i]; strides[1] = d[i]
+        else
+            pushfirst!(shapes, s[i]); pushfirst!(strides, d[i])
+        end
+    end
+    length(shapes) == 1 || return Layout(Tuple(shapes), Tuple(strides))
+    shapes[1] == 1 ? Layout(1, 0) : Layout(shapes[1], strides[1])
+end
+
+"""CuTe `coalesce`: the same function of a one-dimensional coordinate with the fewest
+modes, depth at most one. With a `profile` tuple, coalesce each corresponding mode."""
+function coalesce(l::Layout)
+    s = flatten_tuple(layout_shape(l)); d = algebra_strides(l)
+    back_coalesce(s, d, s[end], d[end])
+end
+coalesce(l::Layout, profile::Tuple) = transform_modes(coalesce, l, profile)
+coalesce(l::Layout, profile) = coalesce(l)
+# CuTe detail::coalesce_x: also keeps the function past the domain (a final size-1
+# mode carries the stride an extension continues with).
+function coalesce_x(l::Layout)
+    s = flatten_tuple(layout_shape(l)); d = algebra_strides(l)
+    back_coalesce(s, d, s[end] == 1 ? 2 : s[end], d[end])
+end
+
+filter_zeros(s::Integer, d) = d == 0 ? 1 : s
+filter_zeros(s::Tuple, d::Tuple) = map(filter_zeros, s, d)
+"CuTe `filter_zeros`: size one for every stride-zero mode."
+filter_zeros(l::Layout) = Layout(filter_zeros(layout_shape(l), layout_stride(l)), layout_stride(l))
+"CuTe `filter`: coalesce without stride-zero and size-one modes."
+filter_layout(l::Layout) = coalesce(filter_zeros(l))
+
+"""CuTe `composition(a, b)`: the layout `r` congruent with `b` with `r(c) == a(b(c))` for
+every coordinate `c` of `b`. `b` may also be an integer `n` (the layout `n:1`), `:`, or
+a tiler: a tuple of those applied to the corresponding modes of `a`, whose other modes
+are dropped. Throws where CuTe's divisibility conditions fail. A swizzled or padded
+`a` keeps its offset function outside and composes its inner layout."""
+function composition(a::Layout, b::Layout)
+    algebra_strides(b)
+    flat = coalesce_x(a)
+    composition_impl(layout_shape(flat), layout_stride(flat), layout_shape(b), layout_stride(b))
+end
+composition(a::Layout, b::Integer) =
+    (flat = coalesce_x(a); composition_impl(layout_shape(flat), layout_stride(flat), b, 1))
+composition(a::Layout, ::Colon) = a
+function composition(a::Layout, tiler::Tuple)
+    length(tiler) <= layout_rank(a) || throw(ArgumentError("a tiler has more modes than the layout"))
+    make_layout(ntuple(i -> composition(layout_mode(a, i), tiler[i]), length(tiler))...)
+end
+composition(a::ComposedLayout, b) = ComposedLayout(a.outer, composition(a.inner, b))
+composition(sw::Swizzle, b::Union{Layout,ComposedLayout}) = ComposedLayout(sw, b)
+composition(pad::BlockPad, b::Union{Layout,ComposedLayout}) = ComposedLayout(pad, b)
+
+function composition_impl(ls, ld, rs::Tuple, rd::Tuple)
+    make_layout(map((s, d) -> composition_impl(ls, ld, s, d), rs, rd)...)
+end
+function composition_impl(ls, ld, rs::Integer, rd::Integer)
+    rd == 0 && return Layout(rs, 0)
+    ls isa Integer && return Layout(rs, rd * ld)
+    result_shape = Int[]; result_stride = Int[]
+    rest_shape, rest_stride = rs, rd
+    for i in 1:length(ls)-1
+        curr_shape, curr_stride = ls[i], ld[i]
+        rest_stride % curr_shape == 0 || rest_stride < curr_shape ||
+            throw(ArgumentError("composition: stride divisibility condition"))
+        next_shape = cld(curr_shape, abs(rest_stride))
+        next_stride = cld(abs(rest_stride), curr_shape) * sign(rest_stride)
+        if next_shape == 1 || rest_shape == 1
+            rest_stride = next_stride
+        else
+            new_shape = min(next_shape, rest_shape)
+            rest_shape % new_shape == 0 || throw(ArgumentError("composition: shape divisibility condition"))
+            push!(result_shape, new_shape); push!(result_stride, rest_stride * curr_stride)
+            rest_shape ÷= new_shape; rest_stride = next_stride
+        end
+    end
+    isempty(result_shape) && return Layout(rest_shape, rest_stride * ld[end])
+    rest_shape == 1 && return Layout(unwrap_tuple(Tuple(result_shape)), unwrap_tuple(Tuple(result_stride)))
+    Layout((result_shape..., rest_shape), (result_stride..., rest_stride * ld[end]))
+end
+
+# CuTe detail::complement_prefix of a filtered flat layout.
+function complement_prefix(s::Tuple, d::Tuple)
+    shape = collect(s); stride = collect(d)
+    result_shape = Int[]; result_stride = Int[1]
+    for _ in 1:length(s)-1
+        m = argmin(stride)
+        new_shape = stride[m] ÷ result_stride[end]
+        new_shape == 0 && throw(ArgumentError("complement of a non-injective layout"))
+        push!(result_shape, new_shape); push!(result_stride, stride[m] * shape[m])
+        deleteat!(shape, m); deleteat!(stride, m)
+    end
+    new_shape = only(stride) ÷ result_stride[end]
+    new_shape == 0 && throw(ArgumentError("complement of a non-injective layout"))
+    push!(result_shape, new_shape)
+    Tuple(result_shape), Tuple(result_stride), only(stride) * only(shape)
+end
+
+"""CuTe `complement(a, cotarget)`: the ordered layout of the repetitions of `a` that,
+concatenated with `a`, covers `cotarget` elements with disjoint offsets. Without a
+cotarget the result ends in a size-one mode whose stride extends it past `a`'s cosize."""
+function complement(a::Layout, cotarget::Integer)
+    f = filter_layout(a)
+    layout_stride(f) == 0 && return Layout(cotarget)
+    rs, rd, nd = complement_prefix(wrap_tuple(layout_shape(f)), wrap_tuple(layout_stride(f)))
+    coalesce(Layout((rs..., cld(cotarget, nd)), (rd..., nd)))
+end
+function complement(a::Layout)
+    f = filter_layout(a)
+    layout_stride(f) == 0 && return Layout(1, 1)
+    rs, rd, nd = complement_prefix(wrap_tuple(layout_shape(f)), wrap_tuple(layout_stride(f)))
+    r = coalesce(Layout(rs, rd))
+    layout_size(r) == 1 && return Layout(1, nd)
+    Layout((wrap_tuple(layout_shape(r))..., 1), (wrap_tuple(layout_stride(r))..., nd))
+end
+
+prefix_products(s::Tuple) = (p = 1; ntuple(i -> (q = p; p *= s[i]; q), length(s)))
+
+"""CuTe `right_inverse(a)`: the largest compact `r` with `a(r(i)) == i`, so that
+`composition(a, r)` is the identity layout of `r`'s shape."""
+function right_inverse(a::Layout)
+    c = coalesce(a); s = wrap_tuple(layout_shape(c)); d = wrap_tuple(layout_stride(c))
+    pre = prefix_products(s)
+    shapes = [1]; strides = [0]; current = 1
+    for i in sortperm(collect(d))
+        d[i] == current || continue
+        push!(shapes, s[i]); push!(strides, pre[i]); current = s[i] * d[i]
+    end
+    coalesce(Layout(Tuple(shapes), Tuple(strides)))
+end
+
+"""CuTe `left_inverse(a)` (a quasi-inverse): `a(r(a(i))) == a(i)`, so `r(a(i)) == i`
+for an injective `a`."""
+function left_inverse(a::Layout)
+    c = coalesce(a); s = wrap_tuple(layout_shape(c)); d = wrap_tuple(layout_stride(c))
+    pre = prefix_products(s)
+    order = sortperm(collect(d))
+    shapes = Int[]; strides = [0]
+    for i in order
+        d[i] == 0 && continue
+        d[i] % prod(shapes; init=1) == 0 || throw(ArgumentError("left inverse divisibility condition"))
+        push!(shapes, d[i] ÷ prod(shapes; init=1)); push!(strides, pre[i])
+    end
+    coalesce(Layout((shapes..., s[last(order)]), Tuple(strides)))
+end
+
+"""CuTe `logical_divide(a, tiler)`: `a ∘ (tiler, complement(tiler))`, so mode 1 of the
+result holds the elements `tiler` selects and mode 2 their repetitions. A tuple tiler
+divides by mode; an integer `n` is the tiler `n:1`."""
+logical_divide(a::Layout, tiler::Layout) =
+    composition(a, make_layout(tiler, complement(tiler, layout_size(a))))
+logical_divide(a::Layout, tiler::Integer) = logical_divide(a, Layout(tiler, 1))
+logical_divide(a::Layout, ::Colon) = a
+logical_divide(a::Layout, tiler::Tuple) = transform_modes(logical_divide, a, tiler)
+
+# CuTe zip2_by: ((A,a),((B,b),(C,c)),d) guided by (X,(X,X)) is ((A,(B,C)),(a,(b,c),d)).
+zip2_by(t::Tuple, guide) = (length(t) == 2 || throw(ArgumentError("a divided mode must have rank two")); t)
+function zip2_by(t::Tuple, guide::Tuple)
+    split = ntuple(i -> zip2_by(t[i], guide[i]), length(guide))
+    (map(first, split), (map(last, split)..., t[length(guide)+1:end]...))
+end
+tile_unzip(l::Layout, tiler) =
+    Layout(zip2_by(layout_shape(l), tiler), zip2_by(layout_stride(l), tiler))
+
+"CuTe `zipped_divide`: `((tile modes...), (rest modes...))`."
+zipped_divide(a::Layout, tiler) = tile_unzip(logical_divide(a, tiler), tiler)
+"CuTe `tiled_divide`: `((tile modes...), rest modes...)`."
+tiled_divide(a::Layout, tiler) = (z = zipped_divide(a, tiler);
+    make_layout(layout_mode(z, 1), layout_modes(layout_mode(z, 2))...))
+"CuTe `flat_divide`: `(tile modes..., rest modes...)`."
+flat_divide(a::Layout, tiler) = (z = zipped_divide(a, tiler);
+    make_layout(layout_modes(layout_mode(z, 1))..., layout_modes(layout_mode(z, 2))...))
+
+"""CuTe `logical_product(a, tiler)`: `(a, complement(a) ∘ tiler)`, `a` repeated in the
+pattern of `tiler`. A tuple tiler multiplies by mode."""
+logical_product(a::Layout, tiler::Layout) = make_layout(a, composition(complement(a), tiler))
+logical_product(a::Layout, tiler::Integer) = logical_product(a, Layout(tiler, 1))
+logical_product(a::Layout, ::Colon) = a
+logical_product(a::Layout, tiler::Tuple) = transform_modes(logical_product, a, tiler)
+zipped_product(a::Layout, tiler) = tile_unzip(logical_product(a, tiler), tiler)
+tiled_product(a::Layout, tiler) = (z = zipped_product(a, tiler);
+    make_layout(layout_mode(z, 1), layout_modes(layout_mode(z, 2))...))
+flat_product(a::Layout, tiler) = (z = zipped_product(a, tiler);
+    make_layout(layout_modes(layout_mode(z, 1))..., layout_modes(layout_mode(z, 2))...))
+
+# CuTe append<R>: pad a layout to rank R with 1:0 modes.
+function append_rank(l::Layout, r::Integer)
+    s, d = layout_shape(l), layout_stride(l)
+    n = s isa Tuple ? length(s) : 1
+    n == r && return l
+    n < r || throw(ArgumentError("layout rank exceeds the target rank"))
+    Layout((wrap_tuple(s)..., ntuple(_ -> 1, r - n)...), (wrap_tuple(d)..., ntuple(_ -> 0, r - n)...))
+end
+# CuTe zip(a, b): mode i of the result is (mode i of a, mode i of b).
+function zip_layouts(a::Layout, b::Layout)
+    layout_shape(a) isa Tuple || return make_layout(make_layout(a, b))
+    layout_rank(a) == layout_rank(b) || throw(ArgumentError("zipped layouts must have equal ranks"))
+    make_layout(ntuple(i -> make_layout(layout_mode(a, i), layout_mode(b, i)), layout_rank(a))...)
+end
+"""CuTe `blocked_product(block, tiler)`: `block` repeated over `tiler`, mode by mode, each
+mode the block's then the tiler's (blocks stay contiguous)."""
+function blocked_product(block::Layout, tiler::Layout)
+    r = max(layout_rank(block), layout_rank(tiler))
+    p = logical_product(append_rank(block, r), append_rank(tiler, r))
+    zip_layouts(layout_mode(p, 1), layout_mode(p, 2))
+end
+"""CuTe `raked_product(block, tiler)`: like `blocked_product`, each mode the tiler's then
+the block's, so the repetitions interleave (a cyclic distribution)."""
+function raked_product(block::Layout, tiler::Layout)
+    r = max(layout_rank(block), layout_rank(tiler))
+    p = logical_product(append_rank(block, r), append_rank(tiler, r))
+    zip_layouts(layout_mode(p, 2), layout_mode(p, 1))
+end
+
+"""CuTe `make_ordered_layout(shape, order)`: the compact layout of `shape` whose modes
+take strides in increasing `order` (congruent with `shape`, or covering whole modes)."""
+function make_ordered_layout(shape, order)
+    leaves = flatten_tuple(map_leaves(shape_size, shape, order))
+    orders = flatten_tuple(order)
+    Layout(shape, ordered_strides(shape, order, leaves, orders))
+end
+map_leaves(f, s, o) = f(s)
+map_leaves(f, s::Tuple, o::Tuple) = map((x, y) -> map_leaves(f, x, y), s, o)
+ordered_strides(s, o::Integer, leaves, orders) =
+    first(compact_strides(s, prod((leaves[i] for i in eachindex(orders) if orders[i] < o); init=1)))
+ordered_strides(s::Tuple, o::Tuple, leaves, orders) =
+    map((x, y) -> ordered_strides(x, y, leaves, orders), s, o)
+
+"""CuTe `max_common_vector(a, b)`: how many consecutive elements `a` and `b` map to
+consecutive offsets alike."""
+function max_common_vector(a::Layout, b::Layout)
+    common = coalesce(composition(a, right_inverse(b)))
+    first(wrap_tuple(layout_stride(common))) == 1 ? first(wrap_tuple(layout_shape(common))) : 1
+end
+
+upcast_mode(s::Integer, d::Integer, n) = d == 0 ? (s, 0) :
+    (d % n == 0 || n % d == 0 || throw(ArgumentError("upcast divisibility condition"));
+     (cld(s, cld(n, d)), cld(d, n)))
+upcast_mode(s::Tuple, d::Tuple, n) = (m = map((x, y) -> upcast_mode(x, y, n), s, d); (map(first, m), map(last, m)))
+"CuTe `upcast`: the layout in units of `n` elements (stride-one modes shrink, others divide)."
+upcast(l::Layout, n::Integer) = Layout(upcast_mode(layout_shape(l), algebra_stride_tree(l), n)...)
+downcast_mode(s::Integer, d::Integer, n) = d == 1 ? (s * n, 1) : (s, d * n)
+downcast_mode(s::Tuple, d::Tuple, n) = (m = map((x, y) -> downcast_mode(x, y, n), s, d); (map(first, m), map(last, m)))
+"CuTe `downcast`: the layout in units of `1/n` elements (stride-one modes grow, others scale)."
+downcast(l::Layout, n::Integer) = Layout(downcast_mode(layout_shape(l), algebra_stride_tree(l), n)...)
+algebra_stride_tree(l::Layout) = (algebra_strides(l); layout_stride(l))
+
+# CuTe make_swizzle<Y,Z>: the swizzle XORing the bits of mask y into those of mask z.
+function make_swizzle(y::Integer, z::Integer)
+    count_ones(y) == count_ones(z) || throw(ArgumentError("swizzle masks need equal bit counts"))
+    b = count_ones(y); m = min(trailing_zeros(y), trailing_zeros(z)) % 32
+    sw = Swizzle(b, m, trailing_zeros(y) - trailing_zeros(z))
+    y | z == reduce(|, swizzle_masks(sw)) || throw(ArgumentError("masks are not one contiguous swizzle"))
+    sw
+end
+"CuTe `composition` of two swizzles of the same shift: one swizzle."
+function composition(a::Swizzle{B0,M0,S}, b::Swizzle{B1,M1,S}) where {B0,M0,B1,M1,S}
+    (ya, za), (yb, zb) = swizzle_masks(a), swizzle_masks(b)
+    make_swizzle(xor(ya, yb), xor(za, zb))
+end
+
+# ── copies ───────────────────────────────────────────────────────────────────
 
 """Map (thread,value,repetition) to a coordinate in a logical tensor tile."""
 struct LogicalMap{L,Shape}
     layout::L
 end
 function LogicalMap(layout,shape::Tuple)
-    _layout_shape_valid(shape) || throw(ArgumentError("logical dimensions must be positive"))
+    shape_valid(shape) || throw(ArgumentError("logical dimensions must be positive"))
     length(layout_shape(layout)) == 3 || throw(ArgumentError("ownership map needs thread/value/repetition modes"))
     LogicalMap{typeof(layout),shape}(layout)
 end
 logical_shape(::LogicalMap{L,S}) where {L,S} = S
-@inline (m::LogicalMap{L,S})(thread,value,repeat) where {L,S} = _layout_coords(S,m.layout((thread,value,repeat)))
+@inline (m::LogicalMap{L,S})(thread,value,repeat) where {L,S} = shape_coords(S,m.layout((thread,value,repeat)))
 
 """One logical coverage map with independent physical source/destination maps.
 
@@ -236,7 +591,7 @@ copy_stores(::CopyPlan{M,S,D,W,A,B,T}) where {M,S,D,W,A,B,T} = T
 @inline destination_offset(p::CopyPlan,t,v,r,runtime::Tuple=()) = p.destination(p.map(t,v,r),runtime)
 
 function copy_vector_legal(p::CopyPlan,t,v,r; source_base_bytes, runtime_strides=(),element_bytes=1)
-    threads,values,repeats = map(_layout_size,layout_shape(p.map.layout))
+    threads,values,repeats = map(shape_size,layout_shape(p.map.layout))
     w = copy_width(p)
     element_bytes > 0 && 0 <= t < threads && 0 <= r < repeats && v >= 0 && v+w <= values || return false
     base = source_offset(p,t,v,r,runtime_strides)
@@ -249,8 +604,8 @@ end
 function validate_copy(p::CopyPlan; runtime_strides=(),source_elements=layout_span(p.source,runtime_strides),
                        destination_elements=layout_span(p.destination,runtime_strides))
     all(s->s>=0,runtime_strides) || throw(ArgumentError("negative runtime strides are not supported by this copy plan"))
-    domain = map(_layout_size,layout_shape(p.map.layout))
-    logical_count = _layout_size(logical_shape(p.map))
+    domain = map(shape_size,layout_shape(p.map.layout))
+    logical_count = shape_size(logical_shape(p.map))
     seen_logical = Set{Int}(); seen_destination = Set{Int}()
     for r in 0:domain[3]-1, v in 0:domain[2]-1, t in 0:domain[1]-1
         flat = p.map.layout((t,v,r))

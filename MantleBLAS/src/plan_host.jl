@@ -1,6 +1,6 @@
 # Host validation and launch metadata for immutable compiler plans.
 function copy_access_metadata(copy)
-    domain=map(_layout_size,layout_shape(copy.map.layout))
+    domain=map(shape_size,layout_shape(copy.map.layout))
     # Include every tile origin as well as the per-lane offsets. This proves
     # alignment across output tiles and K steps without Config's fixed16 rule.
     gr,gk=logical_shape(copy.map); direction=nothing; contiguous=true

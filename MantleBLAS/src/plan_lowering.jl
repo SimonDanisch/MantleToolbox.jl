@@ -61,7 +61,7 @@ function validate_plan(plan::GemmPlan)
     for (op,copy) in ((:A,plan.copy_a),(:B,plan.copy_b))
         R=op===:A ? bm(cfg) : bn(cfg); K=bk(cfg); sw=sharedwidth(cfg)
         logical_shape(copy.map)==(R,K) || throw(ArgumentError("copy logical shape differs from matrix tile"))
-        domain=map(_layout_size,layout_shape(copy.map.layout))
+        domain=map(shape_size,layout_shape(copy.map.layout))
         domain[1]==wgsize(cfg) && domain[2]==copy_width(copy) && copy_width(copy)%4==0 &&
             (copy_width(copy)%sw==0 || sw%copy_width(copy)==0) ||
             throw(UnsupportedPlan("copy domain must use one workgroup and whole shared vectors"))
@@ -105,7 +105,7 @@ repetitions where the destination interleaves them, as the two K values of a reg
 in a paired layout. A store's destination is its first source's.
 """
 function shared_stores(copy,sw)
-    threads,values,repeats=map(_layout_size,layout_shape(copy.map.layout))
+    threads,values,repeats=map(shape_size,layout_shape(copy.map.layout))
     chunk=min(copy_width(copy),sw)
     form=Val(copy_stores(copy))
     function pattern(t,unit)
@@ -141,7 +141,7 @@ destination delta, in elements, from the `reference` store, the one whose first
 source is fetched first. Every thread must agree."""
 function shared_repetition_offsets(copy,sw)
     linear_source(copy.source) || throw(UnsupportedPlan("shared copy bases require a linear source layout"))
-    threads,values,repeats=map(_layout_size,layout_shape(copy.map.layout))
+    threads,values,repeats=map(shape_size,layout_shape(copy.map.layout))
     stores,unit=shared_stores(copy,sw)
     coordinate=map(rep->uniform_delta(t->copy.map(t,0,rep).-copy.map(t,0,0),threads),Tuple(0:repeats-1))
     reference=argmin(n->first(stores[n].sources),eachindex(stores))
@@ -161,7 +161,7 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
     cfg=plan_config(plan); I=params(cfg).I; sw=sharedwidth(cfg)
     copy=op===:A ? plan.copy_a : plan.copy_b
     cp=QuoteNode(copy); V=copy_width(copy); chunk=min(V,sw); W=V÷chunk
-    domain=map(_layout_size,layout_shape(copy.map.layout))
+    domain=map(shape_size,layout_shape(copy.map.layout))
     s,X=op===:A ? (:sA,:A) : (:sB,:B)
     xo,xr,xk,r0,RT=op===:A ? (:ao,:ar,:ac,:tm,:M) : (:bo,:bc,:br,:tn,:N)
     setup=quote end; fetches=Expr[]; stores=[quote end for _ in 1:domain[3]]
