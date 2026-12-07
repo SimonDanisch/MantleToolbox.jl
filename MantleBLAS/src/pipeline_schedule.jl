@@ -5,6 +5,9 @@
 # Shared buffer parameters are rotation-relative: in tile t, buffer B is the
 # physical buffer mod(t+B, shared_buffers), so tile t's data lives in physical
 # buffer mod(t, shared_buffers). With one shared buffer every index is 0.
+# Tile parameters are relative too: a copy or publication in tile t for tile T
+# concerns tile t+T, at most the pipeline distance ahead. Where t+T lies past
+# the last tile the lowering skips it (`pipeline_body`).
 abstract type PipelineOperation end
 struct ReadGlobal{Operand,Copy,Tile} <: PipelineOperation end
 struct WriteShared{Operand,Copy,Buffer,Tile} <: PipelineOperation end
@@ -99,18 +102,24 @@ the phase's updates. The final phase releases shared storage after its reads hav
 completed across the entire workgroup, then overlaps its last register-only updates
 with the next tile's shared writes and publication.
 
-Two rotating shared buffers follow ScheduleIterAlg 1 (solution 71): the first
-phase issues `loads_before_copies` operand loads, every next tile global copy and
-its remaining loads; each phase then issues its share of the next tile's shared
-writes and its matrix updates. One rendezvous per tile publishes the next buffer
-and releases the current one.
+A ring of `buffers` >= 2 rotating shared buffers follows ScheduleIterAlg 1
+(solution 71, two buffers) for the tile `buffers-1` ahead, the tile CUTLASS's
+multistage mainloop copies while it multiplies tile t (MainloopSm80CpAsync,
+sm80_mma_multistage.hpp 280-343). The prologue fills every buffer but one, tiles
+0 to buffers-2. In each tile the first phase issues `loads_before_copies` operand
+loads, every global copy of tile t+buffers-1 and its remaining loads; each phase
+then issues its share of that tile's shared writes and its matrix updates. One
+rendezvous per tile publishes that tile's buffer and releases the current one,
+which the next tile's copies fill. Without an asynchronous copy the copies stage
+through registers, so a tile's shared writes follow its global reads within the
+tile; the buffers between hold tiles t+1 to t+buffers-2, already published.
 """
 function reference_pipeline_schedule(;phases=2,buffers=1,rows=4,columns=4,copies_a=4,copies_b=4,compiler_order=true,kwargs...)
     phases>0 && rows>0 && columns>0 || throw(ArgumentError("phases and fragment counts must be positive"))
-    buffers in (1,2) || throw(UnsupportedPlan("reference schedule requires one or two shared buffers"))
+    buffers>0 || throw(ArgumentError("shared buffers must be positive"))
     copies_a>0 && copies_b>0 || throw(ArgumentError("global copies must be positive"))
     o=ReferenceOperations(phases,rows,columns,copies_a,copies_b)
-    prologue=(global_reads(o,0)...,shared_writes(o,0,0)...,PublishShared{0,0}())
+    prologue=reference_prologue(o,buffers)
     drain=PipelineOperation[]
     for phase in 0:phases-1
         append!(drain,operand_loads(o,phase))
@@ -121,6 +130,21 @@ function reference_pipeline_schedule(;phases=2,buffers=1,rows=4,columns=4,copies
         phases,rows,columns,1,buffers,copies_a,copies_b)
     validate_pipeline_schedule(schedule)
     compiler_order ? constrain_pipeline_cadence(schedule) : schedule
+end
+
+# Every buffer but the one the first steady tile writes, as CUTLASS starts the copies
+# of all pipes but the last: tile s into relative buffer s, each tile's shared writes
+# before the next tile's copies reuse their registers, then one publication.
+function reference_prologue(o::ReferenceOperations,buffers)
+    filled=max(buffers-1,1)
+    ops=PipelineOperation[]
+    for tile in 0:filled-1
+        append!(ops,global_reads(o,tile))
+        append!(ops,shared_writes(o,tile,tile))
+    end
+    published=Tuple(PublishShared{tile,tile}() for tile in 0:filled-1)
+    push!(ops,filled==1 ? only(published) : SharedRendezvous(published...))
+    Tuple(ops)
 end
 
 function reference_steady(::Val{1},o::ReferenceOperations)
@@ -153,17 +177,21 @@ end
 # An operand load here is a whole fragment, so the read split is the number of
 # fragments issued before the copies: solution 71 issues 36 of its 72 LDS reads,
 # two whole A fragments and four scalar reads of a third (kernel-512.asm 359–398).
-function reference_steady(::Val{2},o::ReferenceOperations;loads_before_copies=2)
+# A ring of N buffers copies tile t+N-1 where solution 71's two copy tile t+1.
+function reference_steady(::Val{N},o::ReferenceOperations;loads_before_copies=2) where N
+    # A keyword call reaches this method for one buffer too: Val{1}'s takes no keywords.
+    N>=2 || throw(ArgumentError("a single shared buffer has no operand loads before copies"))
     0<=loads_before_copies<=o.rows+o.columns ||
         throw(ArgumentError("operand loads before copies must lie within one phase's loads"))
-    nextwrites=shared_writes(o,1,1)
+    ahead=N-1
+    nextwrites=shared_writes(o,ahead,ahead)
     writes=length(nextwrites); first_write_phase=max(0,o.phases-writes); written=0
     ops=PipelineOperation[]
     for phase in 0:o.phases-1
         loads=operand_loads(o,phase)
         if phase==0
             append!(ops,loads[1:loads_before_copies])
-            append!(ops,global_reads(o,1))
+            append!(ops,global_reads(o,ahead))
             append!(ops,loads[loads_before_copies+1:end])
         else
             append!(ops,loads)
@@ -174,7 +202,7 @@ function reference_steady(::Val{2},o::ReferenceOperations;loads_before_copies=2)
         append!(ops,matrix_updates(o,phase))
         push!(ops,FinishOperandPhase{phase,0}())
     end
-    push!(ops,SharedRendezvous(PublishShared{1,1}(),ReleaseShared{0}()))
+    push!(ops,SharedRendezvous(PublishShared{ahead,ahead}(),ReleaseShared{0}()))
     Tuple(ops)
 end
 
@@ -229,18 +257,28 @@ check_copy(s,op,i)=0<=i<copy_count(s,op) || schedule_error("copy index outside o
 check_buffer(s,b)=0<=b<s.shared_buffers || schedule_error("shared buffer index outside budget")
 check_slot(s,slot)=0<=slot<s.operand_slots || schedule_error("operand slot outside budget")
 
-prove_operation!(p,s,::CompilerBoundary,tile,next)=nothing
+prove_operation!(p,s,::CompilerBoundary,tile,at)=nothing
 
-function prove_operation!(p,s,::ReadGlobal{O,C,T},tile,next) where {O,C,T}
+# `at.later` tiles follow tile `tile`. A copy or publication for a tile past the last
+# is skipped where the lowering guards it (prologue and steady state); the drain is
+# not guarded, so it names only its own tile.
+function skipped(T,at,message)
+    T isa Int && T>=0 || schedule_error("tile offsets must be non-negative integers")
+    T<=at.later && return false
+    at.guarded || schedule_error(message)
+    true
+end
+
+function prove_operation!(p,s,::ReadGlobal{O,C,T},tile,at) where {O,C,T}
     check_copy(s,O,C)
-    T in (0,1) && (T==0 || next) || schedule_error("phantom next-tile fetch in drain")
+    skipped(T,at,"phantom next-tile fetch in drain") && return
     key=(O,C)
     haskey(p.global_live,key) && schedule_error("global register slot overwritten before shared store consumed it")
     p.global_live[key]=tile+T
 end
-function prove_operation!(p,s,::WriteShared{O,C,B,T},tile,next) where {O,C,B,T}
+function prove_operation!(p,s,::WriteShared{O,C,B,T},tile,at) where {O,C,B,T}
     check_copy(s,O,C); check_buffer(s,B)
-    T in (0,1) && (T==0 || next) || schedule_error("next-tile store in drain")
+    skipped(T,at,"next-tile store in drain") && return
     target=tile+T; buffer=physical_buffer(s.shared_buffers,tile,B)
     get(p.global_live,(O,C),-1)==target || schedule_error("shared store has no matching global value")
     if haskey(p.published,buffer)
@@ -253,16 +291,16 @@ function prove_operation!(p,s,::WriteShared{O,C,B,T},tile,next) where {O,C,B,T}
     (O,C) in done && schedule_error("duplicate shared store")
     push!(done,(O,C));delete!(p.global_live,(O,C))
 end
-function prove_operation!(p,s,::PublishShared{B,T},tile,next) where {B,T}
+function prove_operation!(p,s,::PublishShared{B,T},tile,at) where {B,T}
     check_buffer(s,B)
-    T in (0,1) && (T==0 || next) || schedule_error("next-tile publish in drain")
+    skipped(T,at,"next-tile publish in drain") && return
     buffer=physical_buffer(s.shared_buffers,tile,B)
     haskey(p.pending,buffer) || schedule_error("publish without shared writes")
     target,done=p.pending[buffer]
     target==tile+T && length(done)==s.copies_a+s.copies_b || schedule_error("incomplete shared publication")
     p.published[buffer]=target;delete!(p.pending,buffer)
 end
-function prove_operation!(p,s,::LoadOperand{O,P,F,S,B},tile,next) where {O,P,F,S,B}
+function prove_operation!(p,s,::LoadOperand{O,P,F,S,B},tile,at) where {O,P,F,S,B}
     check_slot(s,S);check_buffer(s,B)
     0<=P<s.phases && 0<=F<fragment_count(s,O) || schedule_error("fragment coordinate outside tile")
     buffer=physical_buffer(s.shared_buffers,tile,B)
@@ -274,7 +312,7 @@ function prove_operation!(p,s,::LoadOperand{O,P,F,S,B},tile,next) where {O,P,F,S
     read in p.reads && schedule_error("duplicate operand read")
     p.fragments[key]=(tile,P);push!(p.reads,read)
 end
-function prove_operation!(p,s,::MatrixUpdate{P,I,J,S},tile,next) where {P,I,J,S}
+function prove_operation!(p,s,::MatrixUpdate{P,I,J,S},tile,at) where {P,I,J,S}
     check_slot(s,S)
     0<=P<s.phases && 0<=I<s.rows && 0<=J<s.columns || schedule_error("matrix product outside tile")
     get(p.fragments,(:A,S,I),(-1,-1))==(tile,P) &&
@@ -283,7 +321,7 @@ function prove_operation!(p,s,::MatrixUpdate{P,I,J,S},tile,next) where {P,I,J,S}
     product in p.products && schedule_error("duplicate matrix product")
     push!(p.products,product)
 end
-function prove_operation!(p,s,::FinishOperandPhase{P,S},tile,next) where {P,S}
+function prove_operation!(p,s,::FinishOperandPhase{P,S},tile,at) where {P,S}
     check_slot(s,S)
     all((tile,P,i,j) in p.products for j in 0:s.columns-1 for i in 0:s.rows-1) ||
         schedule_error("operand slot released before all matrix products consumed it")
@@ -293,7 +331,7 @@ function prove_operation!(p,s,::FinishOperandPhase{P,S},tile,next) where {P,S}
         delete!(p.fragments,key)
     end
 end
-function prove_operation!(p,s,::ReleaseShared{B},tile,next) where B
+function prove_operation!(p,s,::ReleaseShared{B},tile,at) where B
     check_buffer(s,B)
     buffer=physical_buffer(s.shared_buffers,tile,B)
     get(p.published,buffer,-1)==tile || schedule_error("release has no matching shared tile")
@@ -302,9 +340,9 @@ function prove_operation!(p,s,::ReleaseShared{B},tile,next) where B
     (buffer,tile) in p.released && schedule_error("duplicate shared release")
     push!(p.released,(buffer,tile))
 end
-function prove_operation!(p,s,::SharedRendezvous{E},tile,next) where E
+function prove_operation!(p,s,::SharedRendezvous{E},tile,at) where E
     check_rendezvous(E)
-    foreach(effect->prove_operation!(p,s,effect,tile,next),E)
+    foreach(effect->prove_operation!(p,s,effect,tile,at),E)
 end
 function prove_tile_complete(p,s,tile)
     all((tile,phase,i,j) in p.products for phase in 0:s.phases-1 for j in 0:s.columns-1 for i in 0:s.rows-1) ||
@@ -317,16 +355,19 @@ end
 """Validate one-tile drain and repeated steady-state execution, including slot reuse.
 
 Tile counts cover two full rotations of the shared buffers, so the drain runs
-from every physical buffer after every steady predecessor."""
+from every physical buffer after every steady predecessor, and every count of
+tiles from one up, so prologue and steady copies past the last tile are skipped
+as the lowering skips them."""
 function validate_pipeline_schedule(s::PipelineSchedule)
     all(>(0),(s.phases,s.rows,s.columns,s.operand_slots,s.shared_buffers,s.copies_a,s.copies_b)) ||
         schedule_error("budgets and dimensions must be positive")
     for tiles in 1:2*s.shared_buffers+1
         p=PipelineProof()
-        foreach(op->prove_operation!(p,s,op,0,false),s.prologue)
+        foreach(op->prove_operation!(p,s,op,0,(;later=tiles-1,guarded=true)),s.prologue)
         for tile in 0:tiles-1
-            ops=tile==tiles-1 ? s.drain : s.steady
-            foreach(op->prove_operation!(p,s,op,tile,tile<tiles-1),ops)
+            drain=tile==tiles-1
+            at=(;later=tiles-1-tile,guarded=!drain)
+            foreach(op->prove_operation!(p,s,op,tile,at),drain ? s.drain : s.steady)
             prove_tile_complete(p,s,tile)
         end
     end
@@ -346,6 +387,36 @@ emit_pipeline_operation(::FinishOperandPhase{P,S},e,buffer) where {P,S}=e.phase_
 emit_pipeline_operation(::Union{PublishShared,ReleaseShared,SharedRendezvous},e,buffer)=:(KI.barrier(KI.LOCAL_MEM_FENCE))
 emit_pipeline_operations(ops,e,buffer)=Expr(:block,(emit_pipeline_operation(op,e,buffer) for op in ops)...)
 
+# How far ahead an operation's tile lies; only copies and publications name one.
+tile_offset(::PipelineOperation)=0
+tile_offset(::ReadGlobal{O,C,T}) where {O,C,T}=T
+tile_offset(::WriteShared{O,C,B,T}) where {O,C,B,T}=T
+tile_offset(::PublishShared{B,T}) where {B,T}=T
+tile_offset(::SharedRendezvous{E}) where E=maximum(tile_offset,E)
+"The farthest tile ahead the steady state copies, at least the next one."
+pipeline_distance(s::PipelineSchedule)=max(1,maximum(tile_offset,s.steady))
+# Copies for a later tile, which a guarded lowering skips past the last tile.
+# Publications are not guarded: their rendezvous is a workgroup barrier.
+copy_offset(::PipelineOperation)=0
+copy_offset(op::Union{ReadGlobal,WriteShared})=tile_offset(op)
+
+"""Lower `ops` with each run of copies for one later tile T inside a uniform
+`if guard(T)`, so the copies of a tile past the last one are skipped."""
+function emit_guarded_operations(ops,e,buffer,guard)
+    lowered=Any[]
+    i=firstindex(ops)
+    while i<=lastindex(ops)
+        T=copy_offset(ops[i]); j=i
+        while T>0 && j<lastindex(ops) && copy_offset(ops[j+1])==T
+            j+=1
+        end
+        block=emit_pipeline_operations(ops[i:j],e,buffer)
+        push!(lowered,T==0 ? block : :(if $(guard(T)); $block; end))
+        i=j+1
+    end
+    Expr(:block,lowered...)
+end
+
 """Lower an exact-tile pipeline into the existing kernel's `kstart`, `K`, `k0` scope.
 
 With several shared buffers the loop carries the current tile's physical buffer
@@ -356,6 +427,12 @@ runtime expression of `pipeline_buffer`. Solution 71's ExpandPointerSwap=1 form
 gfx1151 it kept every buffer's loop-invariant LDS addresses live and spilled
 384 VGPRs, accumulators included, inside the loop.
 
+A schedule copying D > 1 tiles ahead (a ring of D+1 buffers) runs its steady state
+unguarded while tile t+D exists, then guarded for the last D-1 tiles. There and in
+the prologue each run of copies for tile t+T sits in one uniform branch on
+`k0 + T*BK < K`, as CUTLASS clears the copy predicates of the tiles past the end
+while it drains its pipes. Publications stay unconditional workgroup barriers.
+
 The caller must select a qualified compiler phase-boundary implementation before
 claiming a bounded operand-slot plan. This generator does not inspect disassembly
 or convert scheduling hints into synchronization.
@@ -364,32 +441,37 @@ function pipeline_body(schedule::PipelineSchedule,BK::Integer,I::Type{<:Integer}
     0<BK<=typemax(I) || throw(ArgumentError("pipeline K tile must fit the index type"))
     validate_pipeline_schedule(schedule)
     n=schedule.shared_buffers
+    D=pipeline_distance(schedule)
+    D*BK<=typemax(I) || throw(ArgumentError("pipeline distance must fit the index type"))
     current=n==1 ? 0 : :pipeline_buffer
-    lower(ops,tile)=emit_pipeline_operations(ops,emitters,b->physical_buffer(n,tile,b,I))
-    prologue=lower(schedule.prologue,0)
+    buffer(tile)=b->physical_buffer(n,tile,b,I)
+    exists(T)=:(k0+$I($(T*BK))<K)
+    lower(ops,tile)=emit_pipeline_operations(ops,emitters,buffer(tile))
+    guarded(ops,tile)=emit_guarded_operations(ops,emitters,buffer(tile),exists)
+    prologue=guarded(schedule.prologue,0)
     steady=lower(schedule.steady,current)
     drain=lower(schedule.drain,current)
-    n==1 && return quote
-        k0=kstart
-        if k0<K
-            $prologue
-            while k0+$I($BK)<K
-                $steady
-                k0+=$I($BK)
-            end
-            $drain
+    advance=n==1 ? :(k0+=$I($BK)) : quote
+        k0+=$I($BK)
+        pipeline_buffer=$(physical_buffer(n,:pipeline_buffer,1,I))
+    end
+    # The last D-1 steady tiles copy for tiles that may lie past K.
+    tail=D==1 ? nothing : quote
+        while k0+$I($BK)<K
+            $(guarded(schedule.steady,current))
+            $advance
         end
     end
     quote
         k0=kstart
         if k0<K
             $prologue
-            pipeline_buffer=$I(0)
-            while k0+$I($BK)<K
+            $(n==1 ? nothing : :(pipeline_buffer=$I(0)))
+            while k0+$I($(D*BK))<K
                 $steady
-                k0+=$I($BK)
-                pipeline_buffer=$(physical_buffer(n,:pipeline_buffer,1,I))
+                $advance
             end
+            $tail
             $drain
         end
     end

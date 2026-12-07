@@ -1,8 +1,10 @@
 # ── configuration ────────────────────────────────────────────────────────────
 
 """Explicit staging policy: shared-buffer count, packed 16-byte matrix vectors,
-and register prefetch for a single-buffered exact loop. Integer buffer counts
-in `Config` retain the default policy for that instruction and tile."""
+and register prefetch for an exact loop, lowered from the pipeline schedule: through
+one buffer, or a ring of `Buffers` that copies the tile `Buffers-1` ahead. Without
+prefetch, two buffers run the loop that stores each block a step after fetching it.
+Integer buffer counts in `Config` retain the default policy for that instruction and tile."""
 struct Pipeline{Buffers,Packed,Prefetch} end
 "A staging policy with explicit contiguous dimensions for shared A and B tiles."
 struct OperandLayouts{Policy,A,B} end
@@ -20,7 +22,8 @@ guarded_pipeline(::Type{OperandLayouts{P,A,B}}) where {P,A,B} = OperandLayouts{g
 atoms deep per K block, `PAD = (a, b)` shared vectors of padding per row of A and B,
 `EXACT` whether the problem tiles exactly (no guards), `G` column blocks per group of
 workgroups (tile order), `I` the index type, `ST` a `Pipeline` policy or shared buffers (1, or 2: the next
-block is fetched into registers while this one is multiplied, one barrier per block).
+block is fetched into registers while this one is multiplied, one barrier per block; a
+prefetching `Pipeline` also takes a ring of three or more).
 `OperandLayouts{policy,LA,LB}` additionally specifies each shared tile's contiguous
 dimension, `:r` (output rows/columns) or `:k`, independently of the matrix instruction.
 """
@@ -46,7 +49,7 @@ packed_staging(::Type{Pipeline{B,P,F}}, cfg) where {B,P,F} = P
 packed_staging(::Type{OperandLayouts{P,A,B}}, cfg) where {P,A,B} = packed_staging(P, cfg)
 prefetch_staging(cfg) = prefetch_staging(params(cfg).PIPE, cfg)
 prefetch_staging(::Integer, cfg) = packed_staging(cfg) && bk(cfg) >= 32
-prefetch_staging(::Type{Pipeline{B,P,F}}, cfg) where {B,P,F} = F && B == 1 && params(cfg).EXACT
+prefetch_staging(::Type{Pipeline{B,P,F}}, cfg) where {B,P,F} = F && params(cfg).EXACT
 prefetch_staging(::Type{OperandLayouts{P,A,B}}, cfg) where {P,A,B} = prefetch_staging(P, cfg)
 smemtype(cfg::Type{<:Config}) = packed_staging(cfg) ? U4 : smemtype(atomof(cfg))
 stagingtype(cfg) = atomof(cfg) <: Cooperative ? Float16 : Float32

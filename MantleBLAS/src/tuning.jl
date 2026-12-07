@@ -245,6 +245,7 @@ function tuningcandidates(caps, M, N, K, Ta, Tb, Tc; layouts=(:r,:k))
     base = tuningcandidates(caps, Ta, Tb)
     pushfirst!(base, choose(caps, M, N, K, Ta, Tb; Tc, layouts))
     append!(base, flexiblecandidates(caps, M, N, K, Ta, Tb))
+    append!(base, ringcandidates(caps, M, N, K, Ta, Tb))
     # Reference plans need mapped matrix memory and a compiler phase boundary;
     # operation_tuningchoices keeps only those the device and operation prove.
     Ta === Tb === Float16 && supported(Coop, caps, Ta, Tb) || return base
@@ -284,6 +285,39 @@ function flexiblecandidates(caps, M, N, K, ::Type{Ta}, ::Type{Tb};
             c = Config{AT,1,1,WM,WN,BK ÷ atom_k(AT),(1,1),true,8,Int32,policy}
             M % BM == N % BN == K % BK == 0 || (c = guardedconfig(c))
             fitsdevice(c, caps, Ta) && legal(c, Tb) && !(c in found) && push!(found, c)
+        end
+    end
+    return found
+end
+
+# Rings of shared buffers lowered from the pipeline schedule (`reference_pipeline_schedule`:
+# tile t copies tile t+N-1) for the block tiles cuBLAS runs with three stages on an RTX
+# 3070 Laptop GPU, 256x128x32 and 128x128x32, and the 64x64 tile the tuner picks at
+# 1024^3, with the subgroup tiles of `flexiblecandidates`. cuBLAS's 72 KB rings do not
+# fit a 48 KB workgroup: 256x128 fits three stages at K 16, 128x128x32 three only without
+# row padding (3 x 16 KB), 64x64 four at K 32. Two buffers are the solution-71 cadence,
+# not the two-buffer loop of `Pipeline{2,true,false}`. At most length(tiles) *
+# length(depths) * length(stages) configurations, exact ones only: the guarded edge
+# staging has one buffer.
+# Tuned with two stages only: three and four measured slower than two at every shape on
+# the RTX 3070 Laptop GPU through Vulkan, where without asynchronous copies more buffers
+# hide no latency and the shared-memory-to-matrix path is the limit. Deeper rings stay
+# available through `stages`.
+function ringcandidates(caps, M, N, K, ::Type{Ta}, ::Type{Tb};
+        tiles=((256,128,4,2), (128,128,2,2), (64,64,2,2)), depths=(16,32,64), stages=(2,)) where {Ta,Tb}
+    found = []
+    for (BM, BN, WM, WN) in tiles
+        AT = flexibleatom(caps, BM ÷ WM, BN ÷ WN, Ta)
+        AT === nothing && continue
+        for BK in depths, n in stages
+            BK % atom_k(AT) == 0 && M % BM == N % BN == K % BK == 0 || continue
+            # Padded shared rows where they fit, else unpadded ones.
+            for pad in ((1,1), (0,0))
+                c = Config{AT,1,1,WM,WN,BK ÷ atom_k(AT),pad,true,8,Int32,Pipeline{n,true,true}}
+                fitsdevice(c, caps, Ta) && legal(c, Tb) || continue
+                c in found || push!(found, c)
+                break
+            end
         end
     end
     return found

@@ -23,6 +23,7 @@ function cpu()
     caps = flexiblecaps(1024)
     fixed = Mantle.DeviceCaps(caps; shape_ranges=Mantle.Shaders.MatrixShapeRange[])
     bound = 6 * 3 * 2   # tiles * depths * policies
+    ringbound = 3 * 3 * 1   # tiles * depths * stages tuned
     @testset "flexible dimensions give a bounded candidate set" begin
         for (m,n,k) in SHAPES
             flexible = MB.flexiblecandidates(caps, m, n, k, Float16, Float16)
@@ -45,7 +46,7 @@ function cpu()
             @test issubset(table, available)
             @test MB.choose(caps, m, n, k, Float16, Float16; Tc=Float32) in available
             @test issubset(MB.reference_candidates(), available)
-            @test length(available) <= length(table) + 1 + bound + length(MB.reference_candidates())
+            @test length(available) <= length(table) + 1 + bound + ringbound + length(MB.reference_candidates())
         end
         # The table candidates come from the fp16 table entries only: the int8 entries'
         # 16x16x32 extents, legal for fp16 through the range, added 417 more.
@@ -71,6 +72,29 @@ function cpu()
         small = Mantle.DeviceCaps(caps; sharedbudget=16384, workgrouplimit=128)
         reduced = MB.flexiblecandidates(small, 1024, 1024, 1024, Float16, Float16)
         @test !isempty(reduced) && all(c -> MB.smem_bytes(c) <= 16384 && MB.wgsize(c) <= 128, reduced)
+    end
+    @testset "shared rings for the block tiles vendor libraries use" begin
+        ringbound = 3 * 3 * 1
+        for (m,n,k) in SHAPES
+            rings = MB.ringcandidates(caps, m, n, k, Float16, Float16)
+            @test length(rings) <= ringbound
+            # Exact tiles of a ring lowered from the pipeline schedule, within the device.
+            @test all(c -> MB.isexact(c) && m % MB.bm(c) == n % MB.bn(c) == k % MB.bk(c) == 0, rings)
+            # The tuner tries two stages; deeper rings are only reachable explicitly.
+            @test all(c -> MB.params(c).ST == 2 && MB.prefetch_staging(c), rings)
+            @test all(c -> MB.fitsdevice(c, caps, Float16) && MB.legal(c, Float16), rings)
+            @test issubset(rings, MB.tuningcandidates(caps, m, n, k, Float16, Float16, Float32))
+            @test isempty(MB.ringcandidates(fixed, m, n, k, Float16, Float16))
+        end
+        rings = MB.ringcandidates(caps, 1024, 1024, 1024, Float16, Float16; stages=(2,3,4))
+        @test length(rings) <= 3 * 3 * 3
+        ring(WM, WN, KA, pad, n) = MB.Config{MB.Cooperative{64,64,16},1,1,WM,WN,KA,pad,true,8,Int32,MB.Pipeline{n,true,true}}
+        # cuBLAS's tiles in 48 KB: 128x128x32 in three stages only without row padding,
+        # 256x128 in three stages at K 16; 256x128x32 fits no third stage.
+        @test ring(2, 2, 2, (0,0), 3) in rings && !(ring(2, 2, 2, (1,1), 3) in rings)
+        @test ring(4, 2, 1, (1,1), 3) in rings
+        @test !any(c -> MB.bm(c) == 256 && MB.bk(c) == 32 && MB.params(c).ST >= 3, rings)
+        @test all(c -> MB.smem_bytes(c) <= 49152, rings)
     end
 end
 

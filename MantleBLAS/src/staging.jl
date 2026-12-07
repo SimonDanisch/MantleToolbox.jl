@@ -202,7 +202,7 @@ with element loads and with 16-byte ones: what `staging` asserts, asked up front
 # these checks inline so each call does not re-evaluate the tile layout.
 @inline function legal(cfg, Tg; wide=true)
     p = params(cfg)
-    (p.ST == 1 || (p.ST == 2 && p.EXACT)) || return false
+    (p.ST == 1 || (p.EXACT && (p.ST == 2 || prefetch_staging(cfg)))) || return false
     packed_staging(cfg) && !(p.AT <: Cooperative) && return false
     # Register tiles have a fixed fragment layout; only matrix loads can select
     # either row- or column-major shared operands.

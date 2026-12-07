@@ -196,9 +196,9 @@ function cpu()
         @test_throws ArgumentError MB.SharedRendezvous(MB.PublishShared{0,1}(),MB.ReleaseShared{0}())
         @test_throws ArgumentError invalid([steady[1:end-1];MB.SharedRendezvous{(MB.PublishShared{1,1}(),)}();MB.ReleaseShared{0}()])
         @test_throws ArgumentError invalid([steady[1:end-1];MB.SharedRendezvous(MB.PublishShared{1,1}(),MB.ReleaseShared{1}())])
-        @test_throws MB.UnsupportedPlan MB.reference_pipeline_schedule(buffers=3)
+        @test_throws ArgumentError MB.reference_pipeline_schedule(buffers=0)
         @test_throws ArgumentError MB.reference_pipeline_schedule(buffers=2,loads_before_copies=9)
-        @test_throws MethodError MB.reference_pipeline_schedule(buffers=1,loads_before_copies=2)
+        @test_throws ArgumentError MB.reference_pipeline_schedule(buffers=1,loads_before_copies=2)
         @test last_op==length(raw.steady)
     end
     @testset "two-buffer independent numerical dataflow" begin

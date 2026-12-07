@@ -46,13 +46,13 @@ end
 """
     prefetch_loop(cfg, schedule, copies, body, shared_offset)
 
-The single-buffered prefetch main loop: the pipeline `schedule` lowered with the A and B
-copy programs `copies` and the [`MultiplyBody`](@ref) `body`. `shared_offset(op, buffer)`
-is the operand's shared buffer offset in storage vectors.
+The register-prefetch main loop through one shared buffer or a ring of them: the pipeline
+`schedule` lowered with the A and B copy programs `copies` and the [`MultiplyBody`](@ref)
+`body`. `shared_offset(op, buffer)` is the expression of the operand's offset in storage
+vectors in physical `buffer`, an integer or a uniform runtime expression.
 """
 function prefetch_loop(cfg, schedule, (copiesA, copiesB), body::MultiplyBody, shared_offset)
     I = params(cfg).I
-    schedule.shared_buffers == 1 || throw(ArgumentError("the prefetch loop stages through one shared buffer"))
     program(op) = op === :A ? copiesA : copiesB
     emitters = (
         read_global = (op, copy, tile) -> quote
@@ -60,11 +60,11 @@ function prefetch_loop(cfg, schedule, (copiesA, copiesB), body::MultiplyBody, sh
             $(program(op).fetches[copy + 1])
         end,
         write_shared = (op, copy, buffer, tile) -> quote
-            off = $I($(shared_offset(op, buffer)))
+            off = $(shared_offset(op, buffer))
             $(program(op).stores[copy + 1])
         end,
         load_operand = (op, phase, fragment, slot, buffer) -> quote
-            $(op === :A ? :oA : :oB) = $I($(shared_offset(op, buffer)))
+            $(op === :A ? :oA : :oB) = $(shared_offset(op, buffer))
             $(operand_read(body, op, fragment + 1, phase + 1))
         end,
         matrix_update = (phase, row, column, slot) -> matrix_update(body, row + 1, column + 1, phase + 1),
@@ -72,6 +72,11 @@ function prefetch_loop(cfg, schedule, (copiesA, copiesB), body::MultiplyBody, sh
         phase_boundary = (phase, slot) -> phase + 1 < schedule.phases ? :(Shaders.compiler_phase_boundary()) : nothing)
     pipeline_body(schedule, bk(cfg), I, emitters)
 end
+
+"Offset of physical shared `buffer` among buffers `stride` apart from `base`: a constant,
+or one uniform multiply of a runtime buffer."
+ring_offset(base, stride, buffer::Integer, I) = :($I($(base + buffer * stride)))
+ring_offset(base, stride, buffer, I) = :($I($base) + $buffer * $I($stride))
 
 function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, multiply_body=MultiplyBody(cfg), store_body=nothing, shared_lengths=nothing, scratch_size=scratch_bytes(cfg), kloop_body=nothing, epilogue_body=nothing, allocation_body=nothing)
     p = params(cfg); AT = p.AT; I = p.I
@@ -106,16 +111,17 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, mult
     kloop = if kloop_body!==nothing
         kloop_body
     elseif prefetch_staging(cfg)
-        # Fetch the next block while the current shared tile is multiplied, in the one-buffer
+        # Fetch ahead while the current shared tile is multiplied. One buffer takes the
         # reference cadence the bounded plans use: one global copy before each of the first
         # matrix updates, the shared writes overlapping the last one. Left to the backend
         # scheduler, the copies went wherever the register pressure of the rest of the kernel
         # put them (before every update, or after 8, 10 or 14 of 16 on gfx1151), and the speed
         # followed: a burst ahead of the first update stalls it, late copies stall the writes.
-        schedule = reference_pipeline_schedule(; phases=KA, buffers=1, rows=STM, columns=STN,
+        # A ring of ST buffers copies tile t+ST-1 (`reference_pipeline_schedule`).
+        schedule = reference_pipeline_schedule(; phases=KA, buffers=p.ST, rows=STM, columns=STN,
             copies_a=length(copiesA.fetches), copies_b=length(copiesB.fetches))
         prefetch_loop(cfg, schedule, (copiesA, copiesB), multiply_body,
-            (op, buffer) -> op === :A ? buffer * LA_ : BBASE + buffer * LB_)
+            (op, buffer) -> op === :A ? ring_offset(0, LA_, buffer, I) : ring_offset(BBASE, LB_, buffer, I))
     elseif p.ST == 1 && p.EXACT
         quote
             k0 = kstart
