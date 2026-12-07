@@ -187,6 +187,10 @@ end
     nothing
 end
 
+"""Bytes of local memory `attention_flash!` takes for `G` KV heads of `R` query heads
+each on `SG`-lane subgroups: its `wacc` and `wstat`."""
+flash_decode_shared(R,G,SG)=sizeof(Float32)*(256R*G+2*(256÷SG)*R)
+
 # A workgroup serves G KV heads over its span, NW/G waves each. With G=nk it
 # reads every position's whole cache row (all heads, side by side in memory)
 # at once; one head per workgroup read half of each row, and the other half
