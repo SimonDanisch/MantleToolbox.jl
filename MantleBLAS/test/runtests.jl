@@ -115,7 +115,7 @@ function tuningtests(d)
     @testset "tuning preserves output" begin
         for output in (C, transpose(C))
             original = Array(C)
-            result = tune(output, A, B; configs=pool, rounds=1, target_seconds=0.001)
+            result = tune(output, A, B; configs=pool, rounds=1, target_seconds=0.001, verbose=false)
             expected = MantleBLAS.tuningchoices(pool,caps,128,128,128,T,T;
                 guarded_output=MantleBLAS.guardedoutput(Mantle.gemmstrides(output)),
                 workgroup_bound_supported=MantleBLAS.supports_workgroup_bound(d))
@@ -234,7 +234,7 @@ function operandlayouttests(d)
         A = transpose(Mantle.devicearray(d,rand(Float16,128,128)))
         B = transpose(Mantle.devicearray(d,rand(Float16,128,128)))
         C = Mantle.devicearray(d,fill(7f0,128,128))
-        tuned = tune(C,A,B;configs=(base,),rounds=1,target_seconds=0.001)
+        tuned = tune(C,A,B;configs=(base,),rounds=1,target_seconds=0.001,verbose=false)
         @test all(==(7f0),Array(C))
         @test (MantleBLAS.vecdim(first(tuned.ranking).config,Val(:A)),MantleBLAS.vecdim(first(tuned.ranking).config,Val(:B))) == (:k,:r)
         gemm!(C,A,B;ranking=tuned.ranking);KI.synchronize(d)

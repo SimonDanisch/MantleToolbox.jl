@@ -179,6 +179,18 @@ function cpu()
         @test matrix.branches <= 400
         @test matrix.seconds < 60
     end
+    @testset "tuning leaves out guarded twins of exactly tiled problems" begin
+        caps = Mantle.DeviceCaps(true,16,32,32,65536,1024,20,32)
+        divides(c, m, n, k) = m % MB.bm(c) == n % MB.bn(c) == k % MB.bk(c) == 0
+        for T in (Float32, Float16), (m, n, k) in ((512, 512, 512), (1024, 1024, 1024), (509, 251, 191))
+            available = MB.tuningcandidates(caps, m, n, k, T, T, T)
+            configs = filter(c -> c isa Type, available)
+            @test !any(c -> !MB.isexact(c) && divides(c, m, n, k), configs)
+            @test MB.choose(caps, m, n, k, T, T; Tc=T) in available
+            # A guarded tile stays where its blocks do not divide the problem.
+            m == 509 && @test any(c -> !MB.isexact(c), configs)
+        end
+    end
 end
 
 function gpu(d, checkcase)
@@ -190,6 +202,27 @@ function gpu(d, checkcase)
                 checkcase(d, cfg, shape; input=Float32, α=0.75f0, β=0.25f0, bias=true, offset=true)
             end
             checkcase(d, cfg, (m + 7, n - 1, 3k + 2); input=Float32, ta=true, tb=true, splits=3)
+        end
+    end
+    @testset "tune prints one line per compiled candidate $(typeof(d))" begin
+        cfg = first(GUARDED)
+        if MB.fitsdevice(cfg, Mantle.caps(d), Float32)
+            A = KI.allocate(d, Float32, (67, 35)); copyto!(A, rand(Float32, 67, 35))
+            B = KI.allocate(d, Float32, (35, 71)); copyto!(B, rand(Float32, 35, 71))
+            C = KI.allocate(d, Float32, (67, 71))
+            lines(verbose) = mktemp() do path, io
+                result = redirect_stdout(() -> MB.tune(C, A, B; configs=(cfg,), rounds=1, target_seconds=0.001, verbose), io)
+                close(io)
+                result, readlines(path)
+            end
+            result, printed = lines(true)
+            n = length(result.ranking)
+            @test length(printed) == n
+            @test all(i -> startswith(printed[i], "tune: compiled candidate $i/$n in "), 1:n)
+            @test all(l -> endswith(l, " s elapsed"), printed)
+            @test isempty(last(lines(false)))
+        else
+            @test_skip MB.fitsdevice(cfg, Mantle.caps(d), Float32)
         end
     end
     nothing

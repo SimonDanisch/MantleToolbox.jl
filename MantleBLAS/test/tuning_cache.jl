@@ -80,7 +80,7 @@ function gpu(d)
     @testset "explicit tune installation and public reuse" begin
         clear_tuning!(d)
         prior=MB.selectexecution(d,C,A,B,128,128,128)
-        result=tune(C,A,B;configs=(exact,),rounds=1,target_seconds=.001,cache=true)
+        result=tune(C,A,B;configs=(exact,),rounds=1,target_seconds=.001,cache=true,verbose=false)
         @test only(result.ranking) == exact
         @test all(==(7f0),Array(C)) && Array(A)==ah && Array(B)==bh
         @test MB.selectexecution(d,C,A,B,128,128,128) == exact
@@ -90,7 +90,7 @@ function gpu(d)
         @test Array(A)==ah && Array(B)==bh
         clear_tuning!(d)
         @test MB.selectexecution(d,C,A,B,128,128,128) == prior
-        tune(C,A,B;configs=(exact,),rounds=1,target_seconds=.001)
+        tune(C,A,B;configs=(exact,),rounds=1,target_seconds=.001,verbose=false)
         @test MB.measuredchoice(d,C,A,B,128,128,128) === nothing
     end
 end

@@ -226,10 +226,10 @@ function gpu(d)
         end
         fill!(c,7f0);clear_tuning!(d)
         legacy=ExecutionChoice(B.plan_config(p),1;workgroup_bound=bound)
-        mixed=tune(c,a,b;configs=(legacy,choice),rounds=1,target_seconds=.001)
+        mixed=tune(c,a,b;configs=(legacy,choice),rounds=1,target_seconds=.001,verbose=false)
         @test Set(mixed.ranking)==Set((legacy,choice))
         @test all(==(7f0),Array(c)) && Array(a)==ah && Array(b)==bh
-        result=tune(c,a,b;configs=(choice,split),rounds=1,target_seconds=.001,cache=true)
+        result=tune(c,a,b;configs=(choice,split),rounds=1,target_seconds=.001,cache=true,verbose=false)
         @test Set(result.ranking)==Set((choice,split))
         @test all(x->x.config===p,result.ranking)
         @test all(==(7f0),Array(c)) && Array(a)==ah && Array(b)==bh

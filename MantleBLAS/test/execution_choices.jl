@@ -85,7 +85,7 @@ function gpu(d)
         A = KI.allocate(d,T,size(ah));copyto!(A,ah)
         B = KI.allocate(d,T,size(bh));copyto!(B,bh)
         C = KI.allocate(d,Float32,(512,512));fill!(C,7f0)
-        result = tune(C,A,B;configs=(cfg,ExecutionChoice(cfg,2)),rounds=1,target_seconds=.001)
+        result = tune(C,A,B;configs=(cfg,ExecutionChoice(cfg,2)),rounds=1,target_seconds=.001,verbose=false)
         @test all(==(7f0),Array(C))
         @test Array(A) == ah && Array(B) == bh
         @test Set(c.splits for c in result.ranking) == Set((1,2,MB.splitsfor(cfg,caps,512,512,512)))
@@ -122,7 +122,7 @@ function gpu(d)
         C = reshape(view(parentC,2:128*128+1),128,128)
         @test MB.guardedoutput(Mantle.gemmstrides(C))
         pool = (cfg,MB.guardedconfig(cfg))
-        result = tune(C,A,B;configs=pool,rounds=1,target_seconds=.001)
+        result = tune(C,A,B;configs=pool,rounds=1,target_seconds=.001,verbose=false)
         @test all(==(7f0),Array(parentC))
         @test all(c -> MB.executionlegal(c,caps,128,128,128,T,T,true;
             workgroup_bound_supported=MB.supports_workgroup_bound(d)),result.ranking)
@@ -134,7 +134,7 @@ function gpu(d)
         # Explicit lists must measure both guarded and exact choices when legal.
         dense = KI.allocate(d,Float32,(128,128));fill!(dense,7f0)
         mixed = tune(dense,A,B;configs=(ExecutionChoice(cfg,1),ExecutionChoice(MB.guardedconfig(cfg),1)),
-            rounds=1,target_seconds=.001)
+            rounds=1,target_seconds=.001,verbose=false)
         @test Set(c.config for c in mixed.ranking) == Set(pool)
         @test all(==(7f0),Array(dense))
     end

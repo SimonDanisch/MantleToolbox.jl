@@ -1,6 +1,6 @@
 """
     tune(C, A, B; configs=nothing, rounds=24, finalists=6, target_seconds=0.01, rest_seconds=5,
-         cache=false)
+         cache=false, verbose=true)
 
 Measure legal configurations for this device, shape, input types and output type,
 each unsplit and with its heuristic split count. Where supported, compare compiler
@@ -39,12 +39,14 @@ ratios.
 Tuning writes to a separate output with the same strides as `C`; it preserves `C`,
 `A`, and `B`. It measures the complete default operation (α=1, β=0, no epilogue),
 including any split-K reduction. Matrix-vector tuning is not supported. It can
-compile many kernels, so call it explicitly when a shape will be reused. The default
-search includes the reference plans for half-precision inputs. `configs` restricts the
+compile many kernels, so call it explicitly when a shape will be reused; with `verbose`,
+it prints a line per candidate compiled. The default search includes the reference plans
+for half-precision inputs, and leaves out guarded tiles whose blocks divide the problem:
+their exact twins compute the same without the edge code. `configs` restricts the
 search to a supplied collection of configurations, GemmPlans or explicit execution
 choices. Plans are preserved unchanged and tested against the actual operation and
 backend capabilities; like configurations, a bare plan is measured with and without a
-compiler bound and split. Legal guarded and exact candidates are both measured.
+compiler bound and split. Legal guarded and exact supplied candidates are both measured.
 
 With `cache=true`, install the pick for ordinary `gemm!` calls on the same
 device, shape, types, strides, offsets and alignment class. It applies only to
@@ -52,7 +54,7 @@ the measured default operation; explicit rankings take precedence. No ordinary
 call benchmarks implicitly. Use [`clear_tuning!`](@ref) to discard installed choices.
 """
 function tune(C, A, B; configs=nothing, rounds::Int=24, finalists::Int=6, target_seconds::Real=0.01,
-              rest_seconds::Real=5, cache::Bool=false)
+              rest_seconds::Real=5, cache::Bool=false, verbose::Bool=true)
     M, N, K = checkdims(C, A, B)
     M > 0 && N > 1 && K > 0 || throw(ArgumentError("tuning requires M,K > 0 and N > 1"))
     rounds > 0 && finalists > 0 && target_seconds > 0 && rest_seconds >= 0 ||
@@ -60,21 +62,16 @@ function tune(C, A, B; configs=nothing, rounds::Int=24, finalists::Int=6, target
     output = gemmstrides(C)
     c = output[1]
     dev = Mantle.Device(Mantle.KernelAbstractions.get_backend(c))
-    caps = Mantle.caps(dev)
     # Keep C's layout (including transpose/views) without touching its parent.
     # The kernel accepts the storage and strides directly, so replace only storage.
     storage = KI.allocate(dev, eltype(C), size(c))
-    layouts = inputlayouts(A, B)
-    available = configs === nothing ?
-        tuningcandidates(caps, M, N, K, eltype(A), eltype(B), eltype(C); layouts) : collect(configs)
-    pool = operation_tuningchoices(available,dev,C,A,B,M,N,K)
-    untuned = defaultexecution(dev,C,A,B,M,N,K)
-    configs === nothing && !(untuned in pool) && pushfirst!(pool, untuned)
-    isempty(pool) && throw(ArgumentError("no supplied GEMM configurations fit this operation"))
+    pool, untuned = tuningpool(dev, C, A, B, M, N, K; configs)
     # Compile the whole search first. Interleaving compilation with measurement
     # repeatedly lets GPU clocks fall, which can select a slower configuration.
     trials = []
-    for choice in pool
+    start = time()
+    for (n, choice) in enumerate(pool)
+        compiling = time()
         cfg, splits = execution_recipe(choice), choice.splits
         launches = if splits > 1
             P = partials(dev, M, N, splits)
@@ -91,6 +88,8 @@ function tune(C, A, B; configs=nothing, rounds::Int=24, finalists::Int=6, target
         # otherwise land in the candidate's first sample.
         timedlaunches(dev, launches, 1)
         push!(trials, launches)
+        verbose && println("tune: compiled candidate ", n, "/", length(pool), " in ", round(time() - compiling; digits=1),
+                           " s, ", round(time() - start; digits=1), " s elapsed")
     end
     reference = something(findfirst(==(untuned), pool), 1)
     measured = rankmeasured((i, n) -> timedlaunches(dev, trials[i], n), length(trials), reference;
@@ -98,6 +97,23 @@ function tune(C, A, B; configs=nothing, rounds::Int=24, finalists::Int=6, target
                             rest_seconds)
     cache && installchoice!(dev,C,A,B,M,N,K,pool[first(measured.order)])
     return (ranking=Tuple(pool[measured.order]), seconds=measured.seconds)
+end
+
+"""
+    tuningpool(dev, C, A, B, M, N, K; configs=nothing) -> (pool, untuned)
+
+The executions [`tune`](@ref) measures and the untuned choice: the legal ones of `configs`,
+or the default search's candidates for this operation, the untuned choice among them.
+"""
+function tuningpool(dev, C, A, B, M, N, K; configs=nothing)
+    available = configs === nothing ?
+        tuningcandidates(Mantle.caps(dev), M, N, K, eltype(A), eltype(B), eltype(C); layouts=inputlayouts(A, B)) :
+        collect(configs)
+    pool = operation_tuningchoices(available,dev,C,A,B,M,N,K)
+    untuned = defaultexecution(dev,C,A,B,M,N,K)
+    configs === nothing && !(untuned in pool) && pushfirst!(pool, untuned)
+    isempty(pool) && throw(ArgumentError("no supplied GEMM configurations fit this operation"))
+    return pool, untuned
 end
 
 # Absolute times of a long sequential search are not comparable. On a gfx1151 APU the
@@ -445,6 +461,10 @@ function tuningcandidates(caps, M, N, K, Ta, Tb, Tc; layouts=(:r,:k))
     pushfirst!(base, choose(caps, M, N, K, Ta, Tb; Tc, layouts))
     append!(base, flexiblecandidates(caps, M, N, K, Ta, Tb))
     append!(base, ringcandidates(caps, M, N, K, Ta, Tb))
+    # A guarded tile whose blocks divide the problem computes what its exact twin computes,
+    # which the search measures, plus the edge code. Where an exact tile cannot store the
+    # output (an unaligned C), tuningchoices runs its guarded twin instead.
+    filter!(c -> isexact(c) || !(M % bm(c) == N % bn(c) == K % bk(c) == 0), base)
     # Reference plans need mapped matrix memory and a compiler phase boundary;
     # operation_tuningchoices keeps only those the device and operation prove.
     Ta === Tb === Float16 && supported(Coop, caps, Ta, Tb) || return base

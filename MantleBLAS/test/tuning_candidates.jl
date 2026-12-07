@@ -40,10 +40,13 @@ function cpu()
             @test all(c -> 2(cld(n, MB.bn(c)) * MB.bn(c) - n) < MB.bn(c), flexible)
             @test isempty(MB.flexiblecandidates(fixed, m, n, k, Float16, Float16))
             @test isempty(MB.flexiblecandidates(caps, m, n, k, Float32, Float32))
-            # The table shapes, the default and the reference plans keep their candidates.
+            # The table shapes, the default and the reference plans keep their candidates,
+            # but for guarded tiles whose blocks divide the problem (their exact twins stay).
             available = MB.tuningcandidates(caps, m, n, k, Float16, Float16, Float32)
             table = MB.tuningcandidates(fixed, Float16, Float16)
-            @test issubset(table, available)
+            divides(c) = m % MB.bm(c) == n % MB.bn(c) == k % MB.bk(c) == 0
+            @test issubset(filter(c -> MB.isexact(c) || !divides(c), table), available)
+            @test !any(c -> c isa Type && !MB.isexact(c) && divides(c), available)
             @test MB.choose(caps, m, n, k, Float16, Float16; Tc=Float32) in available
             @test issubset(MB.reference_candidates(), available)
             @test length(available) <= length(table) + 1 + bound + ringbound + length(MB.reference_candidates())

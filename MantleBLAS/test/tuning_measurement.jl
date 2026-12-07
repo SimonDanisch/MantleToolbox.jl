@@ -329,7 +329,7 @@ function gpu(d)
         clear_tuning!(d)
         untuned = MB.defaultexecution(d, C, A, B, 256, 256, 256)
         @test untuned == MB.selectexecution(d, C, A, B, 256, 256, 256)
-        result = tune(C, A, B; configs=(ExecutionChoice(cfg, 1), untuned), rounds=3, target_seconds=0.001)
+        result = tune(C, A, B; configs=(ExecutionChoice(cfg, 1), untuned), rounds=3, target_seconds=0.001, verbose=false)
         @test untuned in result.ranking
         @test all(==(7f0), Array(C)) && Array(A) == ah && Array(B) == bh
         # The pick is the untuned choice or estimated faster than it.
