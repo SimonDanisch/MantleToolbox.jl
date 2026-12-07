@@ -66,7 +66,10 @@ function cpu()
     @testset "register tiles: swizzled rows replace padding" begin
         caps = Mantle.DeviceCaps(false, 0, 64, 64, 65536, 1024, 20, 32)
         tiles = filter(c -> !(MB.atomof(c) <: MB.Cooperative), MB.tuningcandidates(caps, Float32, Float32))
-        swizzled = filter(c -> MB.params(c).PAD isa NTuple{2,MB.Swizzle}, tiles)
+        # Tuning measures the padded tiles; their swizzled twins are built explicitly.
+        @test !any(c -> MB.params(c).PAD isa NTuple{2,MB.Swizzle}, tiles)
+        swizzled = filter(c -> c !== nothing && MB.fitsdevice(c, caps, Float32) && MB.legal(c, Float32),
+                          [MB.swizzled_rows(c) for c in tiles if any(>(0), MB.params(c).PAD)])
         @test !isempty(swizzled)
         for c in swizzled
             p = MB.params(c)
@@ -100,6 +103,8 @@ function cpu()
         end
     end
     @testset "reference recipes: swizzled shared B replaces padding" begin
+        # Tuning measures padded shared B only.
+        @test !any(p -> p.copy_b.destination isa MB.ComposedLayout{<:MB.Swizzle}, MB.reference_candidates())
         for (depth, buffers) in ((16, 1), (32, 1), (32, 2))
             q = MB.reference_plan(; depth, buffers, stagger=0, swizzled_b=true)
             p = MB.reference_plan(; depth, buffers, stagger=0)

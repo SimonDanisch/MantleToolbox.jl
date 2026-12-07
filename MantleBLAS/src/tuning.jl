@@ -452,12 +452,15 @@ function tuningcandidates(caps, M, N, K, Ta, Tb, Tc; layouts=(:r,:k))
 end
 
 # Tile order and K stagger change the reference recipes by 3-7% on gfx1151 at
-# 2048-4096 (group 1 or 2 ahead of the recipes' 8), so all of them are measured. Each
-# also with shared B swizzled instead of padded: as free of bank conflicts, 1 KB (one
-# buffer) or 17 KB (Tensile's two-buffer arena) less shared memory.
-reference_candidates() = [reference_plan(; depth, buffers, group, stagger, swizzled_b)
+# 2048-4096 (group 1 or 2 ahead of the recipes' 8), so all of them are measured.
+# Tuned with padded shared B only: on gfx1151 (HP; out/mantleblas/validation-54bfcf93) at
+# 1024^3, 1024x1024x4096 and 4096^3, swizzled B ran at 0.98-1.02x padded in the K16
+# recipe and 0.83-1.01x in the K32 one-buffer recipe (256 VGPRs, scratch), and lifted
+# the two-buffer recipe to at most 25.1 TFLOPS, below the best padded recipe (26.8-30.3).
+# Swizzled B stays available through `reference_plan(; swizzled_b=true)`.
+reference_candidates() = [reference_plan(; depth, buffers, group, stagger)
     for (depth, buffers, staggers) in ((16, 1, (0,)), (32, 1, (0, 32)), (32, 2, (0,)))
-    for group in (1, 2, 4, 8) for stagger in staggers for swizzled_b in (false, true)]
+    for group in (1, 2, 4, 8) for stagger in staggers]
 
 # Flexible matrix dimensions (VK_NV_cooperative_matrix2) make every multiple of the
 # granularity up to its maximum legal; tiling each of 27 such shapes like a table shape
@@ -533,6 +536,10 @@ function flexibleatom(caps, m, n, ::Type{T}) where {T}
     return nothing
 end
 
+# Register tiles are tuned with padded shared rows only: on gfx1151 (HP;
+# out/mantleblas/validation-54bfcf93) the best swizzled Float32 tile ran 1-4% below the
+# best padded one from 512^3 to 4096^3, its XORs costing 30-75 more VGPRs in the
+# outer-product tiles. Swizzled rows stay available through `swizzled_rows`.
 function tuningcandidates(caps, Ta, Tb)
     base = candidates(caps, Ta, Tb)
     buffered = [Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,p.PAD,true,p.G,p.I,2}
@@ -554,10 +561,6 @@ function tuningcandidates(caps, Ta, Tb)
         prefetched = Config{Coop,4,4,2,2,1,(0,1),true,G,Int32,Pipeline{1,true,true}}
         fitsdevice(prefetched, caps, Ta) && legal(prefetched, Tb) && push!(base, prefetched)
     end
-    # Register tiles with swizzled instead of padded shared rows: as free of bank
-    # conflicts (`row_swizzle`), without the padding's shared memory.
-    swizzled = [swizzled_rows(c) for c in base if !(atomof(c) <: Cooperative) && any(>(0), params(c).PAD)]
-    append!(base, filter(c -> c !== nothing && fitsdevice(c, caps, Ta) && legal(c, Tb), swizzled))
     return base
 end
 
