@@ -222,13 +222,19 @@ function cpu(;artifact_dir=nothing)
     # four-fragment bundle with one 64-bit store and no run-time contiguity or alignment
     # test. Those tests, their 64-bit address compares and the scalar fallback cost the
     # K32 plan 6% at 4096x4096x256 on gfx1151 (25.7 vs 27.2 TFLOPS).
+    #
+    # The 64-bit compares are counted with either predicate: which of `eq` and `ne` a test
+    # ends up with is the canonical form Julia's LLVM picks, and that differs between
+    # Julia 1.12 (LLVM 18: 38 ne + 69 eq in the checked epilogue) and Julia 1.13 (LLVM 20:
+    # 64 ne + 43 eq) for the same gfx1151 code. The two compares of the proven kernel are the
+    # exception signal's 64-bit compare-and-swap, which the checked kernel has as well.
     @testset "Native reference epilogue stores proven bundles as vectors" begin
         plan=MB.reference_plan(depth=32,stagger=0)
         for vector in (false,true)
             asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,vector,Int64}(),"reference-k32-output-$(vector ? "proven" : "checked")")
             @test count(r"(?m)^\s*global_store_b64 ",asm)==32
             @test count(r"(?m)^\s*global_store_b16 ",asm)==(vector ? 0 : 64)
-            @test count(r"(?m)^\s*v_cmp_ne_u64",asm)==(vector ? 0 : 64)
+            @test count(r"(?m)^\s*v_cmp_(?:eq|ne)_u64",asm)==(vector ? 2 : 107)
         end
         # α = 1 launches pass UnitScale: the epilogue multiplies by nothing.
         unit=Tuple{gemm_tt.parameters[1:end-2]...,MB.UnitScale,Float32}
