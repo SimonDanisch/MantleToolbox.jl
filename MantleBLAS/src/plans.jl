@@ -124,12 +124,13 @@ end
 function operand_copy_plan(cfg, op, Tg; order=vecdim(cfg,Val(op)))
     R = op === :A ? bm(cfg) : bn(cfg); K = bk(cfg)
     V = staginglegal(cfg,op,16÷sizeof(Tg)) ? 16÷sizeof(Tg) : sharedwidth(cfg)
-    vd=vecdim(cfg,Val(op))
     coverage=copy_ownership(config_tiled_copy(cfg,op,V;order),(R,K))
     source=Layout((R,K),(RuntimeStride{1}(),RuntimeStride{2}()))
-    ld=smem_ld(cfg,op)*sharedwidth(cfg)
-    destination=Layout((R,K),vd===:r ? (1,ld) : (ld,1))
-    CopyPlan(coverage,source,destination;width=V,alignment_bytes=16)
+    # The configuration's shared tile in elements; its vectors are the only stride-one mode.
+    vectors=shared_layout(cfg,Val(op))
+    count(==(1),layout_stride(vectors))==1 || throw(UnsupportedPlan("shared rows one vector apart are no element layout"))
+    destination=downcast(vectors,sharedwidth(cfg))
+    CopyPlan(coverage,source,destination,GlobalLoad(V;alignment_bytes=16))
 end
 
 """A runnable plan for the existing matrix atom, with independently chosen copy ownership.
@@ -170,7 +171,7 @@ function reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
     # A: lanes and subgroups take K columns 4 apart (K16), or 2 and 8 apart (K32); the
     # repetitions take the others: every thread copies the two K values of a pair in
     # consecutive repetitions, so it can store whole shared vectors of the paired A
-    # layout below (K32; K16 stores them separately, see `stores`).
+    # layout below (K32; K16 stores them one element at a time, see its store atom).
     athreads=Layout(depth==16 ? (32,4) : (16,8))
     acopy=tiled_copy((128,depth==16 ? Layout(4,4) : Layout((2,4),(2,8))),athreads,Layout(width,1),subgroup_shape(athreads,subgroup))
     # B: a subgroup's lanes take a row's K vectors first, then 8 consecutive rows; the
@@ -196,15 +197,15 @@ function reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
     # 4096x4096x256. The K16 recipe shares one lane offset per operand among its four
     # copies, with each copy's delta in its own uniform base, as Tensile does: 2 instead
     # of 8 vector address operations per tile, +0.7% at 1024x1024x4096 on gfx1151.
-    bases=buffers==2 || depth==16 ? :shared : :per_repetition
+    repetitions=buffers==2 || depth==16 ? UniformRepetitions() : LaneRepetitions()
+    load=GlobalLoad(width;alignment_bytes=2width,repetitions)
     # Shared memory, not registers, interleaves the K16 tile's A pairs: 16 single-element
     # stores replaced 12 v_mov_b16 and 5 stores per tile, +1.6% at 1024x1024x4096 and +1.9%
     # at 1024^3 on gfx1151, where the loop runs at the speed of its VALU work (16 extra
     # FMAs per tile cost 2.5%). K32 keeps the register pairs: its 32 element stores per
     # tile ran 1.2% below 24 moves and 7 stores at 4096x4096x256.
-    stores=depth==16 ? :separate : :gathered
-    a=CopyPlan(copy_ownership(acopy,(128,depth)),base.copy_a.source,shared_a;width=width,alignment_bytes=2width,bases,stores)
-    b=CopyPlan(copy_ownership(bcopy,(128,depth)),base.copy_b.source,shared_b;width=width,alignment_bytes=2width,bases)
+    a=CopyPlan(copy_ownership(acopy,(128,depth)),base.copy_a.source,shared_a,load,SharedStore(depth==16 ? 1 : nothing))
+    b=CopyPlan(copy_ownership(bcopy,(128,depth)),base.copy_b.source,shared_b,load)
     extents=(128*depth,128*depth+8*(128*depth÷64))
     GemmPlan(cfg,a,b;matrix=mma,
         pipeline=PipelinePlan(buffers=buffers,phases=depth÷16,operand_slots=1,prefetch=exact),

@@ -156,7 +156,7 @@ function cpu()
         # 128 lanes each copy eight consecutive half elements, four iterations.
         ownership = MB.LogicalMap(MB.Layout((128,8,4),(8,1,1024)),(128,32))
         src = MB.Layout((128,32),(1,MB.RuntimeStride{1}()))
-        plan = MB.CopyPlan(ownership,src,blocked;width=8,alignment_bytes=16)
+        plan = MB.CopyPlan(ownership,src,blocked,MB.GlobalLoad(8;alignment_bytes=16))
         @test isbitstype(typeof(Val(plan)))
         @test MB.validate_copy(plan;runtime_strides=(136,))
         @test MB.copy_vector_legal(plan,0,0,0;runtime_strides=(136,),element_bytes=2,source_base_bytes=0)
@@ -166,15 +166,15 @@ function cpu()
         @test !MB.copy_vector_legal(plan,0,0,-1;runtime_strides=(136,),element_bytes=2,source_base_bytes=0)
         @test MB.source_offset(plan,17,3,1,(136,))==11+9*136
         @test MB.destination_offset(plan,17,3,1)==pad(17*8+3+1024)
-        scattered = MB.CopyPlan(ownership,src,MB.Layout((128,32),(32,1));width=8,alignment_bytes=16)
+        scattered = MB.CopyPlan(ownership,src,MB.Layout((128,32),(32,1)),MB.GlobalLoad(8;alignment_bytes=16))
         @test MB.validate_copy(scattered;runtime_strides=(136,))
         @test MB.copy_vector_legal(scattered,0,0,0;runtime_strides=(136,),element_bytes=2,source_base_bytes=0)
         duplicate = MB.LogicalMap(MB.Layout((128,8,4),(0,1,1024)),(128,32))
-        @test_throws ArgumentError MB.validate_copy(MB.CopyPlan(duplicate,flat,flat))
+        @test_throws ArgumentError MB.validate_copy(MB.CopyPlan(duplicate,flat,flat,MB.GlobalLoad(1)))
         @test_throws ArgumentError MB.validate_copy(plan;runtime_strides=(136,),destination_elements=4096)
         @test_throws ArgumentError MB.validate_copy(plan;runtime_strides=(-136,))
         @test_throws UndefKeywordError MB.copy_vector_legal(plan,0,0,0;runtime_strides=(136,))
-        @test_throws ArgumentError MB.validate_copy(MB.CopyPlan(ownership,flat,MB.Layout((128,32),(0,1))))
+        @test_throws ArgumentError MB.validate_copy(MB.CopyPlan(ownership,flat,MB.Layout((128,32),(0,1)),MB.GlobalLoad(1)))
     end
     @testset "tiled copies and MMAs derive the recipes' maps" begin
         # Each derivation reproduces the map 90cc4b1a spelled out by hand. The generated

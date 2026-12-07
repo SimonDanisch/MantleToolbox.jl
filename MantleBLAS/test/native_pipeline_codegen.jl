@@ -203,7 +203,7 @@ function cpu(;artifact_dir=nothing)
     # The K16 recipe's A pairs are interleaved by single-element shared stores, one
     # compiler region per repetition: no register moves in the loop. Unfenced, LLVM merged
     # the element stores of neighbouring repetitions back into pairs (10 v_mov_b16). K32
-    # keeps its register pairs (`stores=:gathered`).
+    # keeps its register pairs (its store atom is the default, as wide as they fill).
     @testset "Native K16 reference interleaves A pairs in shared memory" begin
         for depth in (16,32)
             asm=gemm_asm(MB.PlannedGemmKernel{MB.reference_plan(;depth),true,true,true,Int64}(),"reference-k$depth-stores")
@@ -213,7 +213,7 @@ function cpu(;artifact_dir=nothing)
             @test depth==16 ? (elements,moves)==(16,0) : elements==0 && moves>0
         end
         # Its four copies of each operand share one lane offset; the copies' deltas are
-        # uniform bases (`bases=:shared`): one vector address operation per operand.
+        # uniform bases (`UniformRepetitions`): one vector address operation per operand.
         loop=main_loop_lines(gemm_asm(MB.PlannedGemmKernel{MB.reference_plan(depth=16),true,true,true,Int64}(),"reference-k16-stores"))
         @test count(l->startswith(l,"v_") && !startswith(l,"v_wmma"),loop)==2
         @test count(startswith("global_load_b64 "),loop)==8

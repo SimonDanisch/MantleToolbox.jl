@@ -563,42 +563,69 @@ end
 logical_shape(::LogicalMap{L,S}) where {L,S} = S
 @inline (m::LogicalMap{L,S})(thread,value,repeat) where {L,S} = shape_coords(S,m.layout((thread,value,repeat)))
 
-"""One logical coverage map with independent physical source/destination maps.
+"""How a lowered copy addresses its repetitions, the rest mode of its partition.
+[`UniformRepetitions`](@ref): CuTe's partition, repetition 0's lane offsets plus each
+repetition's workgroup-uniform offset (Tensile's SGPR global read offsets; plan
+validation proves every thread agrees). [`LaneRepetitions`](@ref): each repetition's
+lane offsets on their own (Tensile's VGPR offsets)."""
+abstract type RepetitionAddress end
+struct UniformRepetitions <: RepetitionAddress end
+struct LaneRepetitions <: RepetitionAddress end
 
-`width` is a source vector's element count; `alignment_bytes` is its required
-byte alignment. Destination values may scatter. Construction records a plan;
-`validate_copy` proves tile coverage and `copy_vector_legal` checks a concrete
-transfer's alignment/contiguity using its mandatory `source_base_bytes` address.
-Neither treats metadata as pointer proof. Zero is useful only for relative CPU
-proofs where the caller already knows that the actual base is suitably aligned.
-
-`bases=:shared` lowers every repetition from repetition 0's per-lane source and
-destination offsets plus a workgroup-uniform offset (Tensile's one address
-register per operand with constant offsets); plan validation must prove that
-every thread agrees. `:per_repetition` computes each repetition's lane offsets.
-
-`stores=:gathered` writes shared memory in the widest units a thread's values fill,
-gathering values of several repetitions in registers where the destination interleaves
-them. `:separate` writes each repetition's consecutive values on their own, down to
-single elements, so shared memory does the interleaving instead of register moves.
 """
-struct CopyPlan{Map,Source,Destination,Width,Alignment,Bases,Stores}
+    GlobalLoad(width; alignment_bytes = 1, repetitions = LaneRepetitions())
+
+The global-to-register copy atom: `width` consecutive source elements per load,
+`alignment_bytes` their required byte alignment, the repetitions addressed per
+[`RepetitionAddress`](@ref) `repetitions`.
+"""
+struct GlobalLoad{Width,Alignment,Repetitions} end
+function GlobalLoad(width::Integer; alignment_bytes::Integer=1, repetitions::RepetitionAddress=LaneRepetitions())
+    width > 0 && alignment_bytes > 0 && ispow2(alignment_bytes) ||
+        throw(ArgumentError("copy width must be positive and alignment a power of two"))
+    GlobalLoad{Int(width),Int(alignment_bytes),repetitions}()
+end
+
+"""
+    SharedStore(width = nothing)
+
+The register-to-shared copy atom: `width` consecutive shared elements per store, whose
+values may come from several repetitions of a thread. `nothing`: the widest unit, of
+at least two elements, that every thread's values fill.
+"""
+struct SharedStore{Width} end
+SharedStore(width::Nothing=nothing) = SharedStore{nothing}()
+SharedStore(width::Integer) = width > 0 && ispow2(width) ? SharedStore{Int(width)}() :
+    throw(ArgumentError("a shared store atom holds a positive power of two of elements"))
+
+"""
+    CopyPlan(map, source, destination, load::GlobalLoad, store::SharedStore = SharedStore())
+
+One logical coverage map with independent physical source/destination maps, copied
+through registers by the atoms `load` and `store`. Destination values may scatter.
+Construction records a plan; `validate_copy` proves tile coverage and
+`copy_vector_legal` checks a concrete transfer's alignment/contiguity using its
+mandatory `source_base_bytes` address. Neither treats metadata as pointer proof. Zero is
+useful only for relative CPU proofs where the caller already knows that the actual base
+is suitably aligned.
+"""
+struct CopyPlan{Map,Source,Destination,Load,Store}
     map::Map
     source::Source
     destination::Destination
 end
-function CopyPlan(map,source,destination; width::Integer=1,alignment_bytes::Integer=1,bases::Symbol=:per_repetition,
-                  stores::Symbol=:gathered)
-    width > 0 && alignment_bytes > 0 && ispow2(alignment_bytes) ||
-        throw(ArgumentError("copy width must be positive and alignment a power of two"))
-    bases in (:per_repetition,:shared) || throw(ArgumentError("copy bases must be :per_repetition or :shared"))
-    stores in (:gathered,:separate) || throw(ArgumentError("copy stores must be :gathered or :separate"))
-    CopyPlan{typeof(map),typeof(source),typeof(destination),Int(width),Int(alignment_bytes),bases,stores}(map,source,destination)
-end
-copy_width(::CopyPlan{M,S,D,W}) where {M,S,D,W} = W
-copy_alignment(::CopyPlan{M,S,D,W,A}) where {M,S,D,W,A} = A
-copy_bases(::CopyPlan{M,S,D,W,A,B}) where {M,S,D,W,A,B} = B
-copy_stores(::CopyPlan{M,S,D,W,A,B,T}) where {M,S,D,W,A,B,T} = T
+CopyPlan(map,source,destination,load::GlobalLoad,store::SharedStore=SharedStore()) =
+    CopyPlan{typeof(map),typeof(source),typeof(destination),load,store}(map,source,destination)
+copy_load(::CopyPlan{M,S,D,L}) where {M,S,D,L} = L
+copy_store(::CopyPlan{M,S,D,L,T}) where {M,S,D,L,T} = T
+atom_width(::GlobalLoad{W}) where W = W
+atom_width(::SharedStore{W}) where W = W
+atom_alignment(::GlobalLoad{W,A}) where {W,A} = A
+atom_repetitions(::GlobalLoad{W,A,R}) where {W,A,R} = R
+copy_width(p::CopyPlan) = atom_width(copy_load(p))
+copy_alignment(p::CopyPlan) = atom_alignment(copy_load(p))
+copy_repetitions(p::CopyPlan) = atom_repetitions(copy_load(p))
+copy_store_width(p::CopyPlan) = atom_width(copy_store(p))
 @inline source_offset(p::CopyPlan,t,v,r,runtime::Tuple=()) = p.source(p.map(t,v,r),runtime)
 @inline destination_offset(p::CopyPlan,t,v,r,runtime::Tuple=()) = p.destination(p.map(t,v,r),runtime)
 

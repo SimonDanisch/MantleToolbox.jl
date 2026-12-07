@@ -68,41 +68,45 @@ plan_scratch_bytes(plan)=mapped_matrix(plan) ? 0 : scratch_bytes(plan_config(pla
 function mapped_multiply_body(plan)
     cfg=plan_config(plan); p=params(cfg); I=p.I
     ma=QuoteNode(operand_memory_layout(plan,:A)); mb=QuoteNode(operand_memory_layout(plan,:B))
+    wm,wn=subgroup_coordinates(plan.matrix,:s,I)
     b=quote
-        map_b=MatrixMemoryMap($mb,(s÷$I(2),$I(j-1),$I(kt-1)),oB*$I($(sharedwidth(cfg))))
-        physical_a_j=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixA},
+        map_b=MatrixMemoryMap($mb,($wn,$I(j-1),$I(kt-1)),oB*$I($(sharedwidth(cfg))))
+        physical_a_j=Shaders.coopmat_load_mapped($(fragment_type(plan.matrix,:B,Float16)),
             Mantle.retype_pointer(Float16,pointer(sB)),map_b)
     end
     a=quote
-        map_a=MatrixMemoryMap($ma,(s%$I(2),$I(i-1),$I(kt-1)),oA*$I($(sharedwidth(cfg))))
-        physical_b_i=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixB},
+        map_a=MatrixMemoryMap($ma,($wm,$I(i-1),$I(kt-1)),oA*$I($(sharedwidth(cfg))))
+        physical_b_i=Shaders.coopmat_load_mapped($(fragment_type(plan.matrix,:A,Float16)),
             Mantle.retype_pointer(Float16,pointer(sA)),map_a)
     end
-    MultiplyBody(a,b,:(c_i_j=muladd(physical_a_j,physical_b_i,c_i_j)),:A)
+    # Logical A fragment i is the physical B operand of a transposed atom.
+    MultiplyBody(a,b,:(c_i_j=$(fragment_product(plan.matrix,:physical_b_i,:physical_a_j,:c_i_j))),:A)
 end
 
 function mapped_epilogue_value_body(plan,AI)
     mask=params(plan_config(plan)).EXACT ? :(Shaders.unmasked_matrix_element) : :(OutputBounds(output_map,$AI(M),$AI(N)))
+    wm,wn=subgroup_coordinates(plan.matrix,:s,Int32)
+    accumulator=fragment_type(plan.matrix,:C,Float32); output=fragment_type(plan.matrix,:C,:(eltype(C)))
     quote
-        output_map=$(output_map_type(plan.matrix,AI))($AI(tm),$AI(tn),$AI(s%Int32(2)),$AI(s÷Int32(2)),
+        output_map=$(output_map_type(plan.matrix,AI))($AI(tm),$AI(tn),$AI($wm),$AI($wn),
             $AI(i-1),$AI(j-1),$AI(co)-$AI(1),$AI(cr),$AI(cc))
         output_mask=$mask
         acc=scale(c_i_j,α)
         if !iszero(β)
-            prior=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float32,16,16,Accumulator},
+            prior=Shaders.coopmat_load_mapped($accumulator,
                 pointer(C),output_map,output_mask)
             acc=Shaders.coopmat_add(acc,scale(prior,β))
         end
         if bias!==nothing
-            b=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float32,16,16,Accumulator},
+            b=Shaders.coopmat_load_mapped($accumulator,
                 pointer(bias),OutputBiasMap(output_map),output_mask)
             acc=Shaders.coopmat_add(acc,b)
         end
         # Convert before the user's elementwise operation, matching gemm!'s
         # existing logical-half rounding contract.
-        result=convert(AcceleratedMatrix{eltype(C),16,16,Accumulator},acc)
+        result=convert($output,acc)
         if epi!==identity
-            components=coopmat_length(AcceleratedMatrix{eltype(C),16,16,Accumulator})
+            components=coopmat_length($output)
             for component in Int32(0):components-Int32(1)
                 result=coopmat_setcomp(result,component,epi(coopmat_getcomp(result,component)))
             end

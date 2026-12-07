@@ -288,8 +288,8 @@ function cpu()
         # Shared copy bases: one lane offset per operand. B keeps Tensile's write offsets
         # 0/576/1152/1728 bytes; paired A stores 8-byte register pairs of two rows, one
         # block per fragment (offsets in elements from the first store).
-        @test MB.copy_bases(plan.copy_a)===MB.copy_bases(plan.copy_b)===:shared
-        @test MB.copy_bases(MB.reference_plan(depth=32).copy_a)===:per_repetition
+        @test MB.copy_repetitions(plan.copy_a)===MB.copy_repetitions(plan.copy_b)===MB.UniformRepetitions()
+        @test MB.copy_repetitions(MB.reference_plan(depth=32).copy_a)===MB.LaneRepetitions()
         a=MB.shared_repetition_offsets(plan.copy_a,8);b=MB.shared_repetition_offsets(plan.copy_b,8)
         @test a.coordinate==((0,0),(0,1),(0,4),(0,5))
         @test a.destination==(0,128,1024,1152,2048,2176,3072,3200)
@@ -298,9 +298,9 @@ function cpu()
         @test a.reference==b.reference==1
         # Padding every 12 elements scatters a lane's vectors over the padding.
         scattered=MB.CopyPlan(plan.copy_b.map,plan.copy_b.source,
-            MB.compose_layout(MB.BlockPad(12,4),MB.Layout((128,32),(1,128)));width=8,alignment_bytes=16,bases=:shared)
+            MB.compose_layout(MB.BlockPad(12,4),MB.Layout((128,32),(1,128))),
+            MB.GlobalLoad(8;alignment_bytes=16,repetitions=MB.UniformRepetitions()))
         @test_throws MB.UnsupportedPlan MB.shared_repetition_offsets(scattered,8)
-        @test_throws ArgumentError MB.CopyPlan(plan.copy_a.map,plan.copy_a.source,plan.copy_a.destination;bases=:other)
         program=MB.planned_copy_program(plan,:A,:r,:vec,Float16,MB.UniformBase{Int64}())
         setup=string(program.setup)
         @test occursin("Avecplansi3 = Avecplansi1 + (Int32)(1024)",setup)

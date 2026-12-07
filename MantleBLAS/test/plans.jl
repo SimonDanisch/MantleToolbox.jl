@@ -85,9 +85,13 @@ function cpu()
             # repetitions, two rows (16 bytes) at a time. K16 stores each repetition's
             # values on their own, one element at a time: shared memory pairs them.
             stores,unit=B.shared_stores(ref.copy_a,B.sharedwidth(B.plan_config(ref)))
-            @test B.copy_stores(ref.copy_a)===(depth==16 ? :separate : :gathered)
-            @test B.copy_stores(ref.copy_b)===:gathered
-            @test B.copy_bases(ref.copy_a)===B.copy_bases(ref.copy_b)===(depth==16 ? :shared : :per_repetition)
+            @test B.copy_store_width(ref.copy_a)===(depth==16 ? 1 : nothing)
+            @test B.copy_store_width(ref.copy_b)===nothing
+            @test B.copy_repetitions(ref.copy_a)===B.copy_repetitions(ref.copy_b)===
+                (depth==16 ? B.UniformRepetitions() : B.LaneRepetitions())
+            # The one-element store atom is narrower than the pairs its threads fill:
+            # its stores are fenced apart; the widest stores need no fence.
+            @test B.fenced_stores(ref.copy_a,8)==(depth==16) && !B.fenced_stores(ref.copy_b,8)
             @test all(!s.direct for s in stores)
             if depth==32
                 @test unit==4
@@ -101,18 +105,23 @@ function cpu()
                 @test sort([only(s.sources) for s in stores])==[(q,v) for q in 0:3 for v in 0:3]
             end
             @test all(s->s.direct,first(B.shared_stores(ref.copy_b,8)))
-            separate=B.CopyPlan(ref.copy_b.map,ref.copy_b.source,ref.copy_b.destination;
-                width=B.copy_width(ref.copy_b),alignment_bytes=B.copy_alignment(ref.copy_b),stores=:separate)
-            # B's values are consecutive in shared memory: separate stores are its whole chunks.
-            @test first(B.shared_stores(separate,8))==first(B.shared_stores(ref.copy_b,8))
-            @test_throws ArgumentError B.CopyPlan(ref.copy_a.map,ref.copy_a.source,ref.copy_a.destination;stores=:other)
+            load=B.GlobalLoad(B.copy_width(ref.copy_b);alignment_bytes=B.copy_alignment(ref.copy_b))
+            # B's values are consecutive in shared memory: a store atom as wide as the load
+            # stores its whole chunks, as the default does.
+            vector=B.CopyPlan(ref.copy_b.map,ref.copy_b.source,ref.copy_b.destination,load,B.SharedStore(B.copy_width(ref.copy_b)))
+            @test first(B.shared_stores(vector,8))==first(B.shared_stores(ref.copy_b,8))
+            # A store atom wider than what a thread's values fill has no lowering.
+            wide=B.CopyPlan(ref.copy_a.map,ref.copy_a.source,ref.copy_a.destination,load,B.SharedStore(8))
+            @test_throws B.UnsupportedPlan B.shared_stores(wide,8)
+            @test_throws ArgumentError B.SharedStore(3)
+            @test_throws ArgumentError B.GlobalLoad(8;alignment_bytes=3)
         end
         # Shared double buffering is a K32 recipe only (solution 71), exact tiles only.
         @test_throws B.UnsupportedPlan B.reference_plan(depth=16,buffers=2)
         @test_throws B.UnsupportedPlan B.reference_plan(buffers=2,exact=false)
         @test_throws B.UnsupportedPlan B.reference_plan(buffers=3)
         badsource=B.compose_layout(B.BlockPad(128*16,8),p.copy_a.source)
-        bad=B.CopyPlan(p.copy_a.map,badsource,p.copy_a.destination;width=8,alignment_bytes=16)
+        bad=B.CopyPlan(p.copy_a.map,badsource,p.copy_a.destination,B.GlobalLoad(8;alignment_bytes=16))
         @test_throws B.UnsupportedPlan B.validate_plan(B.GemmPlan(cfg,bad,p.copy_b))
         # Exercise the maintained GPU helper's host setup without allocating or
         # submitting GPU work. In particular, its local B operand must not shadow

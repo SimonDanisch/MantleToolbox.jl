@@ -232,3 +232,20 @@ end
     length(s) == 1 ? acc : accumulate_offset(acc, div(c, n), Base.tail(s), Base.tail(d))
 end
 @inline accumulate_offset(acc, l::Layout{S,D}, c) where {S,D} = accumulate_offset(acc, c, S, D)
+
+"""The (rows, columns, role) of the cooperative matrix a physical fragment of logical
+operand `op` (`:A`, `:B` or the accumulator `:C`) is."""
+fragment_matrix(::MatrixAtom{Cooperative{M,N,K},false}, ::Val{:A}) where {M,N,K} = (M, K, MatrixA)
+fragment_matrix(::MatrixAtom{Cooperative{M,N,K},false}, ::Val{:B}) where {M,N,K} = (K, N, MatrixB)
+fragment_matrix(::MatrixAtom{Cooperative{M,N,K},false}, ::Val{:C}) where {M,N,K} = (M, N, Accumulator)
+fragment_matrix(::MatrixAtom{Cooperative{M,N,K},true}, ::Val{:A}) where {M,N,K} = (K, M, MatrixB)
+fragment_matrix(::MatrixAtom{Cooperative{M,N,K},true}, ::Val{:B}) where {M,N,K} = (N, K, MatrixA)
+fragment_matrix(::MatrixAtom{Cooperative{M,N,K},true}, ::Val{:C}) where {M,N,K} = (N, M, Accumulator)
+"The type expression of a physical fragment of `op` holding elements of type `T` (an expression)."
+fragment_type(mma::TiledMMA, op::Symbol, T) =
+    (f = fragment_matrix(mma_atom(mma), Val(op)); :(AcceleratedMatrix{$T,$(f[1]),$(f[2]),$(f[3])}))
+"The (row, column) subgroup coordinate expressions of subgroup `s`, column-major over the subgroups."
+subgroup_coordinates(mma::TiledMMA, s, I) =
+    (w = mma_params(mma).subgroups[1]; (:($s % $I($w)), :($s ÷ $I($w))))
+"The update `c += a b` of logical fragments `a` and `b`, in the atom's physical operand order."
+fragment_product(mma::TiledMMA, a, b, c) = atom_transposed(mma_atom(mma)) ? :(muladd($b, $a, $c)) : :(muladd($a, $b, $c))

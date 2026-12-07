@@ -60,15 +60,22 @@ sharedwidth(cfg) = sizeof(smemtype(cfg)) ÷ sizeof(stagingtype(cfg))
 @inline shared_dim(::Type{OperandLayouts{P,A,B}}, atom, ::Val{:A}) where {P,A,B} = A
 @inline shared_dim(::Type{OperandLayouts{P,A,B}}, atom, ::Val{:B}) where {P,A,B} = B
 
-"""Shared vectors per row of operand `op`'s tile (R rows of its m or n, BK deep)."""
-@inline function smem_ld(cfg, op::Symbol)
-    AT = atomof(cfg); pad = params(cfg).PAD[op === :A ? 1 : 2]
-    R = op === :A ? bm(cfg) : bn(cfg)
-    return vecdim(cfg, Val(op)) === :k ? bk(cfg) ÷ sharedwidth(cfg) + pad : R ÷ sharedwidth(cfg) + pad
+"""The shared tile of operand `op` (R rows of its m or n, BK deep) in shared VECTOR units:
+vectors along the operand's shared vector dimension, its rows of vectors `PAD[op]`
+vectors farther apart than their length (CuTe: a layout with a padded stride)."""
+@generated function shared_layout(::Type{C}, ::Val{op}) where {C<:Config,op}
+    R = op === :A ? bm(C) : bn(C); sw = sharedwidth(C); pad = params(C).PAD[op === :A ? 1 : 2]
+    l = vecdim(C, Val(op)) === :k ? Layout((R, bk(C) ÷ sw), (bk(C) ÷ sw + pad, 1)) :
+                                    Layout((R ÷ sw, bk(C)), (1, R ÷ sw + pad))
+    :($l)
 end
-"""Shared vectors one buffer of operand `op` takes."""
+# The shared layout's mode across rows of vectors (R rows along K, K columns along R).
+row_mode(cfg, op::Symbol) = vecdim(cfg, Val(op)) === :k ? 1 : 2
+"""Shared vectors per row of operand `op`'s tile: its shared layout's row stride."""
+@inline smem_ld(cfg, op::Symbol) = layout_stride(shared_layout(cfg, Val(op)))[row_mode(cfg, op)]
+"""Shared vectors one buffer of operand `op` takes: its rows times their stride."""
 function smem_len(cfg, op::Symbol)
-    R = op === :A ? bm(cfg) : bn(cfg)
-    return vecdim(cfg, Val(op)) === :k ? R * smem_ld(cfg, op) : bk(cfg) * smem_ld(cfg, op)
+    l = shared_layout(cfg, Val(op)); i = row_mode(cfg, op)
+    layout_shape(l)[i] * layout_stride(l)[i]
 end
 smem_bytes(cfg) = params(cfg).ST * (smem_len(cfg, :A) + smem_len(cfg, :B)) * sizeof(smemtype(cfg)) + scratch_bytes(cfg)

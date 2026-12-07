@@ -55,8 +55,8 @@ end
 copy_strides(p, op, ld) = MB.copy_access_metadata(op === :A ? p.copy_a : p.copy_b).direction === :r ? (1, ld) : (ld, 1)
 
 function shared_bases(p)
-    c(x) = MB.CopyPlan(x.map, x.source, x.destination; width=MB.copy_width(x),
-                       alignment_bytes=MB.copy_alignment(x), bases=:shared)
+    c(x) = MB.CopyPlan(x.map, x.source, x.destination, MB.GlobalLoad(MB.copy_width(x);
+                       alignment_bytes=MB.copy_alignment(x), repetitions=MB.UniformRepetitions()))
     MB.GemmPlan(MB.plan_config(p), c(p.copy_a), c(p.copy_b); matrix=p.matrix, pipeline=p.pipeline,
                 traversal=p.traversal, storage_elements=MB.plan_placement(p))
 end

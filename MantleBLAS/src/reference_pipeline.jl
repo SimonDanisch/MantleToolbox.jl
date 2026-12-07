@@ -9,8 +9,8 @@ function reference_pipeline_body(plan, LA, LB, VA, VB, TA, TB, AA, AB, AI,
     mapped_matrix(plan) || throw(UnsupportedPlan("reference pipeline requires mapped matrix operands"))
     copies_a=planned_copy_program(plan,:A,LA,VA ? :vec : :plain,TA,AA,AI)
     copies_b=planned_copy_program(plan,:B,LB,VB ? :vec : :plain,TB,AB,AI)
-    schedule=reference_pipeline_schedule(phases=p.KA,buffers=buffers,copies_a=length(copies_a.fetches),
-                                         copies_b=length(copies_b.fetches))
+    schedule=reference_pipeline_schedule(phases=p.KA,buffers=buffers,rows=p.STM,columns=p.STN,
+                                         copies_a=length(copies_a.fetches),copies_b=length(copies_b.fetches))
     storage=plan_placement(plan);sw=sharedwidth(cfg)
     choose(op)=op===:A ? copies_a : copies_b
     read_global(op,copy,tile)=quote
@@ -25,26 +25,18 @@ function reference_pipeline_body(plan, LA, LB, VA, VB, TA, TB, AA, AB, AI,
         slot==0 || throw(UnsupportedPlan("reference lowering has one operand slot"))
         name=Symbol(:pipeline_,op,:_,fragment)
         base=shared_offset_code(storage,op,buffer,buffers,I)
-        if op===:A
-            layout=QuoteNode(operand_memory_layout(plan,:A))
-            quote
-                operand_map=MatrixMemoryMap($layout,(s%$I(2),$I($fragment),$I($phase)),$base)
-                $name=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixB},
-                    Mantle.retype_pointer(Float16,pointer(sA)),operand_map)
-            end
-        else
-            layout=QuoteNode(operand_memory_layout(plan,:B))
-            quote
-                operand_map=MatrixMemoryMap($layout,(s÷$I(2),$I($fragment),$I($phase)),$base)
-                $name=Shaders.coopmat_load_mapped(AcceleratedMatrix{Float16,16,16,MatrixA},
-                    Mantle.retype_pointer(Float16,pointer(sB)),operand_map)
-            end
+        layout=QuoteNode(operand_memory_layout(plan,op))
+        wave=subgroup_coordinates(plan.matrix,:s,I)[operand_index(op)]
+        quote
+            operand_map=MatrixMemoryMap($layout,($wave,$I($fragment),$I($phase)),$base)
+            $name=Shaders.coopmat_load_mapped($(fragment_type(plan.matrix,op,Float16)),
+                Mantle.retype_pointer(Float16,pointer($(op===:A ? :sA : :sB))),operand_map)
         end
     end
     matrix_update(phase,row,column,slot)=begin
         a=Symbol(:pipeline_A_,row); b=Symbol(:pipeline_B_,column)
         c=Symbol(:c_,row+1,:_,column+1)
-        :($c=muladd($b,$a,$c))
+        :($c=$(fragment_product(plan.matrix,a,b,c)))
     end
     # The final phase is followed by the shared publication barrier or output;
     # only a phase that reuses the operand slot needs this compiler constraint.
