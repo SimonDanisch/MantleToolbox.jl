@@ -150,9 +150,11 @@ Base.showerror(io::IO,e::UnsupportedPlan)=print(io,"unsupported GEMM plan: ",e.r
 
 Recipes: K16 one buffer (rocBLAS solution 55), K32 one buffer (99) and K32 two
 buffers (71). Defaults for tile order and K stagger follow the same solutions;
-the two-buffer recipe places both buffers in Tensile's shared arena."""
+the two-buffer recipe places both buffers in Tensile's shared arena. `swizzled_b`
+replaces shared B's padding by the narrowest swizzle under which its fragment row reads
+and copy stores are free of bank conflicts ([`conflict_free_swizzle`](@ref))."""
 function reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
-                        stagger=(depth,buffers)==(32,1) ? 32 : 0, exact=true)
+                        stagger=(depth,buffers)==(32,1) ? 32 : 0, exact=true, swizzled_b=false)
     depth in (16,32) || throw(ArgumentError("reference depth must be 16 or 32"))
     buffers==1 || (buffers,depth)==(2,32) ||
         throw(UnsupportedPlan("reference shared double buffering exists only for the K32 recipe"))
@@ -191,7 +193,11 @@ function reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
     # Rows in storage order (f, c, w) are the modes of the row permutation's inverse;
     # the storage order is (K pair half, c, w, K pair, f).
     shared_a=make_ordered_layout((layout_shape(right_inverse(rows)),(2,depth÷2)),((5,2,3),(1,4)))
-    shared_b=compose_layout(BlockPad(64,8),Layout((128,depth),(depth,1)))
+    # Shared B holds rows of K; fragment rows are read 16 bytes at a time, rows 2
+    # apart. Padding every 128 bytes by 16 bytes, or a swizzle, spreads them over the banks.
+    rows_b=Layout((128,depth),(depth,1)); bownership=copy_ownership(bcopy,(128,depth))
+    shared_b=swizzled_b ? composition(reference_b_swizzle(mma,shared_a,rows_b,bownership,width),rows_b) :
+        compose_layout(BlockPad(64,8),rows_b)
     # The K32 one-buffer recipe keeps per-repetition copy offsets: shared bases moved
     # eight address reloads into its loop on gfx1151 and ran within 0.3% of them at
     # 4096x4096x256. The K16 recipe shares one lane offset per operand among its four
@@ -205,10 +211,32 @@ function reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
     # FMAs per tile cost 2.5%). K32 keeps the register pairs: its 32 element stores per
     # tile ran 1.2% below 24 moves and 7 stores at 4096x4096x256.
     a=CopyPlan(copy_ownership(acopy,(128,depth)),base.copy_a.source,shared_a,load,SharedStore(depth==16 ? 1 : nothing))
-    b=CopyPlan(copy_ownership(bcopy,(128,depth)),base.copy_b.source,shared_b,load)
-    extents=(128*depth,128*depth+8*(128*depth÷64))
+    b=CopyPlan(bownership,base.copy_b.source,shared_b,load)
+    # A swizzle that moves rows' units differently per repetition leaves no uniform
+    # repetition offset: such a B addresses its repetitions per lane.
+    uniform_repetitions(b,sharedwidth(cfg)) ||
+        (b=CopyPlan(bownership,base.copy_b.source,shared_b,GlobalLoad(width;alignment_bytes=2width)))
+    extents=(storage_extent(shared_a),storage_extent(shared_b))
     GemmPlan(cfg,a,b;matrix=mma,
         pipeline=PipelinePlan(buffers=buffers,phases=depth÷16,operand_slots=1,prefetch=exact),
         traversal=TraversalPlan(group=group,stagger=stagger,stagger_stride=stagger==0 ? 0 : 256),
         storage_elements=buffers==1 ? extents : pointer_swap_arena(extents))
+end
+
+"""The swizzle of reference shared B's rows: the narrowest under which a subgroup's
+fragment row reads (16 bytes per row, rows in lane order) and the copy's stores are free
+of bank conflicts."""
+function reference_b_swizzle(mma,shared_a,rows,ownership,width)
+    p=mma_params(mma)
+    accesses(memory)=begin
+        operand=operand_memory_layout(mma,:B,shared_a,memory)
+        reads=[(2 .* [operand((r,8c,w,f,k)) for r in 0:15],16)
+               for c in 0:1,w in 0:p.subgroups[2]-1,f in 0:p.atoms[2]-1,k in 0:p.atoms[3]-1]
+        threads,values,repeats=map(shape_size,layout_shape(ownership.layout))
+        writes=[(2 .* [memory(ownership(t,0,q)) for t in 0:threads-1],2width) for q in 0:repeats-1]
+        [vec(reads);writes]
+    end
+    swizzle=conflict_free_swizzle(rows,8,accesses)
+    swizzle===nothing && throw(UnsupportedPlan("no swizzle frees shared B's reads and writes of bank conflicts"))
+    swizzle
 end

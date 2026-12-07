@@ -13,6 +13,8 @@ include(joinpath(@__DIR__, "plan_selection.jl"))
 PlanSelectionTests.cpu()
 include(joinpath(@__DIR__, "layouts.jl"))
 LayoutTests.cpu()
+include(joinpath(@__DIR__, "shared_swizzles.jl"))
+SharedSwizzleTests.cpu()
 include(joinpath(@__DIR__, "plans.jl"))
 PlanTests.cpu()
 PlanTests.host_launch()
@@ -69,7 +71,11 @@ end
 fits(d, cfg, T) = (c = Mantle.caps(d); smem_bytes(cfg) <= c.sharedbudget && wgsize(cfg) <= c.workgrouplimit && legal(cfg, T))
 cfg(AT, STM, STN, WM, WN, KA, PAD, EXACT, ST) = Config{AT,STM,STN,WM,WN,KA,PAD,EXACT,8,Int32,ST}
 
+# Register tiles swizzle their shared rows instead of padding them (`swizzled_rows`).
+const ROW_SWIZZLES = (MantleBLAS.Swizzle(2,0,3), MantleBLAS.Swizzle(2,0,3))
 const FMA_CFGS = [cfg(FMA{2,2},2,2,2,2,4,(1,1),true,1), cfg(FMA{2,2},2,2,2,2,4,(1,1),false,1),
+                  cfg(FMA{2,2},2,2,2,2,4,ROW_SWIZZLES,true,1), cfg(FMA{2,2},2,2,2,2,4,ROW_SWIZZLES,false,1),
+                  cfg(MantleBLAS.OuterFMA{4,4},2,2,2,2,32,(MantleBLAS.Swizzle(3,0,5),MantleBLAS.Swizzle(3,0,5)),false,1),
                   cfg(FMA{4,4},2,2,2,2,8,(1,1),true,1), cfg(FMA{2,2},2,2,2,2,4,(1,1),true,2)]
 const COOP_CFGS = [cfg(Coop,4,4,2,2,2,(2,2),true,1), cfg(Coop,4,4,2,2,1,(2,6),true,2),
                    cfg(Coop,4,4,2,2,2,(2,2),false,1), cfg(Coop,2,4,2,2,2,(2,2),true,1),

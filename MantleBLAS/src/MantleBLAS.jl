@@ -19,10 +19,10 @@ const V4h = NTuple{4,VecElement{Float16}}
 const U4 = NTuple{4,VecElement{UInt32}}
 
 include("atoms.jl")
-include("config.jl")
-include("staging.jl")
 include("layouts.jl")
 include("partitions.jl")
+include("config.jl")
+include("staging.jl")
 include("plans.jl")
 include("traversal.jl")
 include("pipeline_schedule.jl")

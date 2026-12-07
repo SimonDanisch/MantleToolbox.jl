@@ -24,6 +24,7 @@ atoms deep per K block, `PAD = (a, b)` shared vectors of padding per row of A an
 workgroups (tile order), `I` the index type, `ST` a `Pipeline` policy or shared buffers (1, or 2: the next
 block is fetched into registers while this one is multiplied, one barrier per block; a
 prefetching `Pipeline` also takes a ring of three or more).
+`PAD` entries may instead be [`Swizzle`](@ref)s of the unpadded rows ([`shared_layout`](@ref)).
 `OperandLayouts{policy,LA,LB}` additionally specifies each shared tile's contiguous
 dimension, `:r` (output rows/columns) or `:k`, independently of the matrix instruction.
 """
@@ -60,22 +61,35 @@ sharedwidth(cfg) = sizeof(smemtype(cfg)) ÷ sizeof(stagingtype(cfg))
 @inline shared_dim(::Type{OperandLayouts{P,A,B}}, atom, ::Val{:A}) where {P,A,B} = A
 @inline shared_dim(::Type{OperandLayouts{P,A,B}}, atom, ::Val{:B}) where {P,A,B} = B
 
+# The shared tile from its unpadded or `n`-padded rows `rows(n)` and its `PAD` entry.
+shared_rows(pad::Integer, rows) = rows(pad)
+shared_rows(pad::Swizzle, rows) = composition(pad, rows(0))
 """The shared tile of operand `op` (R rows of its m or n, BK deep) in shared VECTOR units:
-vectors along the operand's shared vector dimension, its rows of vectors `PAD[op]`
-vectors farther apart than their length (CuTe: a layout with a padded stride)."""
+vectors along the operand's shared vector dimension. `PAD[op]` describes how rows of
+vectors avoid bank conflicts: an integer pads each row by that many vectors (CuTe: a
+layout with a padded stride), a [`Swizzle`](@ref) permutes the unpadded tile's vectors
+(CuTe: a swizzle composed with the layout)."""
 @generated function shared_layout(::Type{C}, ::Val{op}) where {C<:Config,op}
     R = op === :A ? bm(C) : bn(C); sw = sharedwidth(C); pad = params(C).PAD[op === :A ? 1 : 2]
-    l = vecdim(C, Val(op)) === :k ? Layout((R, bk(C) ÷ sw), (bk(C) ÷ sw + pad, 1)) :
-                                    Layout((R ÷ sw, bk(C)), (1, R ÷ sw + pad))
-    :($l)
+    rows(n) = vecdim(C, Val(op)) === :k ? Layout((R, bk(C) ÷ sw), (bk(C) ÷ sw + n, 1)) :
+                                          Layout((R ÷ sw, bk(C)), (1, R ÷ sw + n))
+    :($(shared_rows(pad, rows)))
 end
+"""The generated index of a shared vector: the `base` terms plus the vector's affine
+offset, the sum of `terms`, through the layout's swizzle if it has one."""
+shared_index(::Layout, base::Tuple, terms::Tuple) = Expr(:call, :+, base..., terms...)
+shared_index(l::ComposedLayout{<:Swizzle}, base::Tuple, terms::Tuple) =
+    Expr(:call, :+, base..., :($(l.outer)($(Expr(:call, :+, terms...)))))
+# The affine layout under a swizzle.
+affine_layout(l::Layout) = l
+affine_layout(l::ComposedLayout) = affine_layout(l.inner)
 # The shared layout's mode across rows of vectors (R rows along K, K columns along R).
 row_mode(cfg, op::Symbol) = vecdim(cfg, Val(op)) === :k ? 1 : 2
 """Shared vectors per row of operand `op`'s tile: its shared layout's row stride."""
-@inline smem_ld(cfg, op::Symbol) = layout_stride(shared_layout(cfg, Val(op)))[row_mode(cfg, op)]
+@inline smem_ld(cfg, op::Symbol) = layout_stride(affine_layout(shared_layout(cfg, Val(op))))[row_mode(cfg, op)]
 """Shared vectors one buffer of operand `op` takes: its rows times their stride."""
 function smem_len(cfg, op::Symbol)
-    l = shared_layout(cfg, Val(op)); i = row_mode(cfg, op)
+    l = affine_layout(shared_layout(cfg, Val(op))); i = row_mode(cfg, op)
     layout_shape(l)[i] * layout_stride(l)[i]
 end
 smem_bytes(cfg) = params(cfg).ST * (smem_len(cfg, :A) + smem_len(cfg, :B)) * sizeof(smemtype(cfg)) + scratch_bytes(cfg)

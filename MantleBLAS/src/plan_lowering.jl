@@ -82,10 +82,10 @@ end
 # coordinate delta is a workgroup-uniform element offset.
 linear_source(::Layout{S,D}) where {S,D} = S isa Tuple && all(x->x isa Integer,S)
 linear_source(source) = false
+agree(f,threads)=allequal(f(t) for t in 0:threads-1)
 function uniform_delta(f,threads)
-    deltas=Set(f(t) for t in 0:threads-1)
-    length(deltas)==1 || throw(UnsupportedPlan("copy repetitions do not differ uniformly across the workgroup"))
-    only(deltas)
+    agree(f,threads) || throw(UnsupportedPlan("copy repetitions do not differ uniformly across the workgroup"))
+    f(0)
 end
 # Thread `t`'s stores of `unit` consecutive shared elements, each the (repetition, value)
 # sources of its elements in destination order, or nothing where an aligned group a
@@ -160,6 +160,15 @@ function shared_repetition_offsets(copy,sw)
         uniform_delta(t->destination_offset(copy,t,v,q)-destination_offset(copy,t,v0,q0),threads)
     end
     (;coordinate,destination,reference)
+end
+"""Whether every thread agrees on each repetition's source coordinate delta and each
+store's destination delta, as [`UniformRepetitions`](@ref) needs."""
+function uniform_repetitions(copy,sw)
+    threads,values,repeats=map(shape_size,layout_shape(copy.map.layout))
+    stores,unit=shared_stores(copy,sw)
+    q0,v0=first(stores[argmin(n->first(stores[n].sources),eachindex(stores))].sources)
+    all(rep->agree(t->copy.map(t,0,rep).-copy.map(t,0,0),threads),0:repeats-1) &&
+        all(store->(f=first(store.sources); agree(t->destination_offset(copy,t,f[2],f[1])-destination_offset(copy,t,v0,q0),threads)),stores)
 end
 repetition_offsets(copy,sw)=repetition_offsets(copy_repetitions(copy),copy,sw)
 repetition_offsets(::UniformRepetitions,copy,sw)=shared_repetition_offsets(copy,sw)

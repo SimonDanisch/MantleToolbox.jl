@@ -146,7 +146,7 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyA
     vec = mode === :vec
     p = params(cfg); AT = p.AT; I = p.I
     R = op === :A ? bm(cfg) : bn(cfg); BK = bk(cfg); WG = wgsize(cfg)
-    vd = vecdim(cfg, Val(op)); LD = smem_ld(cfg, op)
+    vd = vecdim(cfg, Val(op)); LD = smem_ld(cfg, op); layout = shared_layout(cfg, Val(op))
     s, X = op === :A ? (:sA, :A) : (:sB, :B)
     xo, xr, xk, r0, RT = op === :A ? (:ao, :ar, :ac, :tm, :M) : (:bo, :bc, :br, :tn, :N)
     V = vec ? 16 ÷ sizeof(Tg) : sharedwidth(cfg)
@@ -166,7 +166,8 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyA
             $coords
             $rr = $(vd === :k ? :vr : :(vr * $I($V)))
             $kk = $(vd === :k ? :(vk * $I($V)) : :vk)
-            $si = $(vd === :k ? :($I(1) + vr * $I($LD) + vk * $I($W)) : :($I(1) + vk * $I($LD) + vr * $I($W)))
+            $si = $(vd === :k ? shared_index(layout, (:($I(1)),), (:(vr * $I($LD)), :(vk * $I($W)))) :
+                                shared_index(layout, (:($I(1)),), (:(vk * $I($LD)), :(vr * $I($W)))))
             $gb = $xo + ($r0 + $rr) * $xr + $kk * $xk
             # the 16-byte path: this lane's byte offset from the uniform base
             $lo = $(lane_offset(address, lane_elements(address, ((rr, xr), (kk, xk))), sizeof(Tg)))
@@ -224,8 +225,19 @@ with element loads and with 16-byte ones: what `staging` asserts, asked up front
     return true
 end
 
+# A padded tile is legal as its staging is. A swizzled one needs register tiles (strided
+# matrix loads cannot swizzle), a power-of-two tile holding every swizzled bit, and units
+# of whole staged vector groups (a staging store writes V÷sw consecutive vectors).
+layoutlegal(::Layout, cfg, op, V) = true
+function layoutlegal(::ComposedLayout{Swizzle{B,M,S}}, cfg, op, V) where {B,M,S}
+    n = smem_len(cfg, op)
+    !(atomof(cfg) <: Cooperative) && S >= 0 && ispow2(n) && M + S + B <= trailing_zeros(n) &&
+        trailing_zeros(max(1, V ÷ sharedwidth(cfg))) <= M
+end
+
 @inline function staginglegal(cfg, op, V)
     R = op === :A ? bm(cfg) : bn(cfg)
     BK = bk(cfg); vd = vecdim(cfg, Val(op))
-    (vd === :k ? BK % V == 0 : R % V == 0) && (R * BK ÷ V) % wgsize(cfg) == 0
+    (vd === :k ? BK % V == 0 : R % V == 0) && (R * BK ÷ V) % wgsize(cfg) == 0 &&
+        layoutlegal(shared_layout(cfg, Val(op)), cfg, op, V)
 end

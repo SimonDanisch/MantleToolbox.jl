@@ -8,14 +8,16 @@ function zero_expr(::Type{<:RegisterTile{TM,TN}}, cfg) where {TM,TN}
     :(c_i_j = $(Expr(:tuple, ntuple(_ -> 0f0, TM * TN)...)))
 end
 function load_a_expr(::Type{FMA{TM,TN}}, cfg) where {TM,TN}
-    LD = smem_ld(cfg, :A); I = params(cfg).I
-    rows = [:(@inbounds sA[oA + $I(1) + (am + $I((i - 1) * $(8TM)) + lr + $I($(8 * (t - 1)))) * $I($LD) + $I(kt - 1)])
+    LD = smem_ld(cfg, :A); I = params(cfg).I; l = shared_layout(cfg, Val(:A))
+    rows = [:(@inbounds sA[$(shared_index(l, (:oA, :($I(1))),
+                (:((am + $I((i - 1) * $(8TM)) + lr + $I($(8 * (t - 1)))) * $I($LD)), :($I(kt - 1)))))])
             for t in 1:TM]
     :(a_i = $(Expr(:tuple, rows...)))
 end
 function load_b_expr(::Type{FMA{TM,TN}}, cfg) where {TM,TN}
-    LD = smem_ld(cfg, :B); I = params(cfg).I
-    cols = [:(@inbounds sB[oB + $I(1) + (an + $I((j - 1) * $(8TN)) + lc * $I($TN) + $I($(u - 1))) * $I($LD) + $I(kt - 1)])
+    LD = smem_ld(cfg, :B); I = params(cfg).I; l = shared_layout(cfg, Val(:B))
+    cols = [:(@inbounds sB[$(shared_index(l, (:oB, :($I(1))),
+                (:((an + $I((j - 1) * $(8TN)) + lc * $I($TN) + $I($(u - 1))) * $I($LD)), :($I(kt - 1)))))])
             for u in 1:TN]
     :(b_j = $(Expr(:tuple, cols...)))
 end
@@ -26,15 +28,15 @@ end
     ntuple(q -> (t = (q - 1) % TM + 1; u = (q - 1) ÷ TM + 1; dot4(a[t], b[u], c[q])), Val(TM * TN))
 
 function load_a_expr(::Type{AT}, cfg) where {TM,TN,AT<:OuterProduct{TM,TN}}
-    LD = smem_ld(cfg, :A); I = params(cfg).I
-    rows = [:((@inbounds sA[oA + $I(1) + (am + $I((i - 1) * $(atom_m(AT))) + lr * $I($TM)) ÷ $I(4) +
-                          $I($(div(t - 1, 4))) + $I(kt - 1) * $I($LD)])[$(mod(t - 1, 4) + 1)]) for t in 1:TM]
+    LD = smem_ld(cfg, :A); I = params(cfg).I; l = shared_layout(cfg, Val(:A))
+    rows = [:((@inbounds sA[$(shared_index(l, (:oA, :($I(1))), (:((am + $I((i - 1) * $(atom_m(AT))) + lr * $I($TM)) ÷ $I(4)),
+                          :($I($(div(t - 1, 4)))), :($I(kt - 1) * $I($LD)))))])[$(mod(t - 1, 4) + 1)]) for t in 1:TM]
     :(a_i = $(Expr(:tuple, rows...)))
 end
 function load_b_expr(::Type{AT}, cfg) where {TM,TN,AT<:OuterProduct{TM,TN}}
-    LD = smem_ld(cfg, :B); I = params(cfg).I
-    cols = [:((@inbounds sB[oB + $I(1) + (an + $I((j - 1) * $(atom_n(AT))) + lc * $I($TN)) ÷ $I(4) +
-                          $I($(div(u - 1, 4))) + $I(kt - 1) * $I($LD)])[$(mod(u - 1, 4) + 1)]) for u in 1:TN]
+    LD = smem_ld(cfg, :B); I = params(cfg).I; l = shared_layout(cfg, Val(:B))
+    cols = [:((@inbounds sB[$(shared_index(l, (:oB, :($I(1))), (:((an + $I((j - 1) * $(atom_n(AT))) + lc * $I($TN)) ÷ $I(4)),
+                          :($I($(div(u - 1, 4)))), :($I(kt - 1) * $I($LD)))))])[$(mod(u - 1, 4) + 1)]) for u in 1:TN]
     :(b_j = $(Expr(:tuple, cols...)))
 end
 @inline mma(::Type{<:OuterProduct{TM,TN}}, a, b, c) where {TM,TN} =

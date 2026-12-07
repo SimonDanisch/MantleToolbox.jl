@@ -18,7 +18,7 @@ CuTe's `make_tiled_copy` in thread-value form. `values` is one thread's block of
 selection; the blocks tile it in `values`' complement, and `threads` (CuTe's
 `thr_layout`) maps a block's index in that grid to the thread that copies it. The thread
 index factors as `thread_shape`, by default the grid's factors in thread order
-([`thread_order_shape`](@ref)); [`subgroup_shape`](@ref) factors it into lanes and
+(`thread_order_shape`); [`subgroup_shape`](@ref) factors it into lanes and
 subgroups instead.
 """
 function tiled_copy(tiler, threads::Layout, values::Layout, thread_shape=thread_order_shape(threads))
@@ -33,7 +33,7 @@ function thread_order_sizes(threads::Layout)
     s, d = wrap_tuple(layout_shape(f)), wrap_tuple(layout_stride(f))
     Tuple(s[i] for i in sortperm(collect(d)) if s[i] > 1)
 end
-"The thread index factored by the block grid's modes in thread order."
+# The thread index factored by the block grid's modes in thread order.
 thread_order_shape(threads::Layout) = unwrap_tuple(thread_order_sizes(threads))
 """The thread index factored as `(lanes, subgroups)` of `lanes` threads each, every factor
 a piece of a block grid mode in thread order: how a subgroup's lanes and the subgroups
@@ -56,9 +56,9 @@ function subgroup_shape(threads::Layout, lanes::Integer)
 end
 
 # A rest mode without its size-one modes (dimensions one pass covers).
-function drop_unit_modes(l::Layout)
-    s = layout_shape(l)
-    s isa Tuple || return l
+drop_unit_modes(l::Layout) = drop_unit_modes(layout_shape(l), l)
+drop_unit_modes(shape, l::Layout) = l
+function drop_unit_modes(s::Tuple, l::Layout)
     keep = Tuple(i for i in eachindex(s) if shape_size(s[i]) != 1)
     isempty(keep) && return Layout(1, 0)
     length(keep) == 1 ? layout_mode(l, only(keep)) : make_layout(map(i -> layout_mode(l, i), keep)...)
@@ -119,7 +119,7 @@ end
 offsets_of(l) = [l(i) for i in 0:layout_size(l)-1]
 mma_atom(::TiledMMA{A}) where A = A
 mma_params(::TiledMMA{A,S,R,P}) where {A,S,R,P} = (; atom=A, subgroups=S, atoms=R, permutation=P)
-"Whether the tiled MMA needs mapped operand and output memory operations."
+# Whether the tiled MMA needs mapped operand and output memory operations.
 mapped(mma::TiledMMA) = (p = mma_params(mma); atom_transposed(p.atom) || p.permutation !== (nothing, nothing))
 
 # A scalar stride over a (possibly nested) mode: compact strides of the mode, scaled.
@@ -165,14 +165,14 @@ function refined_mode(s, strides, memory)
     end
     unwrap_tuple(factors)
 end
-"The shape of operand maps over `memory`, each mode split where the memory splits it."
+# The shape of operand maps over `memory`, each mode split where the memory splits it.
 memory_refinement(maps::Tuple, memory) =
     map((s, i) -> refined_mode(s, map(m -> layout_stride(m)[i], maps), memory), layout_shape(first(maps)), Tuple(1:length(layout_shape(first(maps)))))
 
 # The finest common refinement of two splittings of one mode: their factors merged at
 # the union of their split points ((2,8) and (4,4) of 16 give (2,2,4)).
+common_refinement(a::Integer, b::Integer) = a == b ? a : throw(ArgumentError("refined modes differ in size"))
 function common_refinement(a, b)
-    a isa Tuple || b isa Tuple || (a == b || throw(ArgumentError("refined modes differ in size")); return a)
     fa, fb = flatten_tuple(a), flatten_tuple(b)
     prod(fa) == prod(fb) || throw(ArgumentError("refined modes differ in size"))
     points = sort!(unique!([cumprod(collect(fa))[1:end-1]; cumprod(collect(fb))[1:end-1]]))
@@ -182,8 +182,8 @@ function common_refinement(a, b)
     unwrap_tuple(Tuple(bounds[i+1] ÷ bounds[i] for i in 1:length(bounds)-1))
 end
 
-"""The fragment coordinate domain both operands' maps share: each operand's partition
-refined by its memory layout, then their common refinement."""
+# The fragment coordinate domain both operands' maps share: each operand's partition
+# refined by its memory layout, then their common refinement.
 function fragment_domain(mma::TiledMMA, memory_a, memory_b)
     a = memory_refinement(partition_operand(mma, :A), memory_a)
     b = memory_refinement(partition_operand(mma, :B), memory_b)
@@ -233,19 +233,70 @@ end
 end
 @inline accumulate_offset(acc, l::Layout{S,D}, c) where {S,D} = accumulate_offset(acc, c, S, D)
 
-"""The (rows, columns, role) of the cooperative matrix a physical fragment of logical
-operand `op` (`:A`, `:B` or the accumulator `:C`) is."""
+# The (rows, columns, role) of the cooperative matrix a physical fragment of logical
+# operand `op` (`:A`, `:B` or the accumulator `:C`) is.
 fragment_matrix(::MatrixAtom{Cooperative{M,N,K},false}, ::Val{:A}) where {M,N,K} = (M, K, MatrixA)
 fragment_matrix(::MatrixAtom{Cooperative{M,N,K},false}, ::Val{:B}) where {M,N,K} = (K, N, MatrixB)
 fragment_matrix(::MatrixAtom{Cooperative{M,N,K},false}, ::Val{:C}) where {M,N,K} = (M, N, Accumulator)
 fragment_matrix(::MatrixAtom{Cooperative{M,N,K},true}, ::Val{:A}) where {M,N,K} = (K, M, MatrixB)
 fragment_matrix(::MatrixAtom{Cooperative{M,N,K},true}, ::Val{:B}) where {M,N,K} = (N, K, MatrixA)
 fragment_matrix(::MatrixAtom{Cooperative{M,N,K},true}, ::Val{:C}) where {M,N,K} = (N, M, Accumulator)
-"The type expression of a physical fragment of `op` holding elements of type `T` (an expression)."
+# The type expression of a physical fragment of `op` holding elements of type `T`.
 fragment_type(mma::TiledMMA, op::Symbol, T) =
     (f = fragment_matrix(mma_atom(mma), Val(op)); :(AcceleratedMatrix{$T,$(f[1]),$(f[2]),$(f[3])}))
-"The (row, column) subgroup coordinate expressions of subgroup `s`, column-major over the subgroups."
+# The (row, column) subgroup coordinate expressions of subgroup `s`, column-major.
 subgroup_coordinates(mma::TiledMMA, s, I) =
     (w = mma_params(mma).subgroups[1]; (:($s % $I($w)), :($s ÷ $I($w))))
-"The update `c += a b` of logical fragments `a` and `b`, in the atom's physical operand order."
+# The update `c += a b` of logical fragments `a` and `b`, in the atom's physical operand order.
 fragment_product(mma::TiledMMA, a, b, c) = atom_transposed(mma_atom(mma)) ? :(muladd($b, $a, $c)) : :(muladd($a, $b, $c))
+
+# ── shared memory banks ──────────────────────────────────────────────────────
+
+"""
+    bank_conflicts(addresses, access_bytes; banks = 32, bank_bytes = 4) -> Int
+
+How many ways the busiest bank serves when lanes access `access_bytes` each at byte
+`addresses` (one per lane, in lane order): shared memory serves `banks*bank_bytes ÷
+access_bytes` consecutive lanes per phase, and lanes of one phase touching the same word
+share it. 1 is conflict-free.
+"""
+function bank_conflicts(addresses, access_bytes::Integer; banks::Integer=32, bank_bytes::Integer=4)
+    worst = 1
+    for phase in Iterators.partition(addresses, max(1, banks * bank_bytes ÷ access_bytes))
+        words = Dict{Int,Set{Int}}()
+        for a in phase, w in a ÷ bank_bytes:(a + access_bytes - 1) ÷ bank_bytes
+            push!(get!(Set{Int}, words, mod(w, banks)), w)
+        end
+        worst = max(worst, maximum(length, values(words)))
+    end
+    worst
+end
+
+"""The swizzle of a tile whose rows hold `units` 16-byte units (a power of two) that keeps
+each unit whole and gives 8 consecutive rows 8 different units at every column: the low
+three bits of the unit index XORed with the row bits above them (CuTe's Swizzle<3,M,3>
+of 128-byte rows, for any row length). `unit_elements` elements make a unit."""
+function row_swizzle(units::Integer, unit_elements::Integer)
+    ispow2(units) && ispow2(unit_elements) || throw(ArgumentError("row swizzles need power-of-two rows and units"))
+    l = trailing_zeros(units)
+    Swizzle(min(3, l), trailing_zeros(unit_elements), max(l, 3))
+end
+
+"""
+    conflict_free_swizzle(rows, unit_elements, accesses) -> Union{Swizzle,Nothing}
+
+The narrowest swizzle of the shared tile `rows` (a layout in elements, power-of-two
+cosize) in whole units of `unit_elements` (CuTe `Swizzle{B, log2(unit), S}`, `B <= 3`)
+under which every access of `accesses(memory)`, pairs of (byte addresses in lane order,
+bytes per lane) for the swizzled tile `memory`, is free of bank conflicts; `nothing` if
+none is.
+"""
+function conflict_free_swizzle(rows::Layout, unit_elements::Integer, accesses)
+    m = trailing_zeros(unit_elements); bits = trailing_zeros(layout_cosize(rows))
+    ispow2(layout_cosize(rows)) || throw(ArgumentError("a swizzled tile needs a power-of-two cosize"))
+    for b in 1:3, s in b:bits-m-b
+        memory = composition(Swizzle(b, m, s), rows)
+        all(((addresses, bytes),) -> bank_conflicts(addresses, bytes) == 1, accesses(memory)) && return Swizzle(b, m, s)
+    end
+    nothing
+end

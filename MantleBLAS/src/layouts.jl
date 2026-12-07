@@ -30,7 +30,9 @@ Layout(shape) = Layout(shape, first(compact_strides(shape, 1)))
 layout_shape(::Layout{S}) where S = S
 layout_stride(::Layout{S,D}) where {S,D} = D
 layout_size(l::Layout) = shape_size(layout_shape(l))
-layout_rank(l::Layout) = (s = layout_shape(l); s isa Tuple ? length(s) : 1)
+layout_rank(l::Layout) = shape_rank(layout_shape(l))
+shape_rank(s::Tuple) = length(s)
+shape_rank(s) = 1
 
 # Column-major strides of `s` from `start`, and the stride past its last element.
 compact_strides(s::Integer, start) = (start, start * s)
@@ -96,9 +98,14 @@ function Swizzle(b::Integer, m::Integer, s::Integer)
     Swizzle{Int(b),Int(m),Int(s)}()
 end
 swizzle_masks(::Swizzle{B,M,S}) where {B,M,S} = (((1<<B)-1) << (M+max(0,S)), ((1<<B)-1) << (M-min(0,S)))
+# The unit's offset is swizzled apart from the position in the unit, which the swizzle
+# keeps: the compiler then sees consecutive elements of a unit at consecutive offsets
+# (a mapped matrix load merges them into one vector load).
 @inline function (sw::Swizzle{B,M,S})(offset::Integer, runtime::Tuple=()) where {B,M,S}
     y = oftype(offset, first(swizzle_masks(sw)))
-    S >= 0 ? xor(offset, (offset & y) >> S) : xor(offset, (offset & y) << -S)
+    low = offset & oftype(offset, (1 << M) - 1)
+    unit = offset - low
+    (S >= 0 ? xor(unit, (unit & y) >> S) : xor(unit, (unit & y) << -S)) + low
 end
 
 struct ComposedLayout{Outer,Inner}
@@ -118,6 +125,15 @@ function layout_span(l::ComposedLayout,runtime::Tuple=())
 end
 layout_span(l::ComposedLayout{<:BlockPad},runtime::Tuple=()) = l.outer(layout_span(l.inner,runtime)-1)+1
 layout_cosize(l::ComposedLayout) = layout_span(l)
+"""The elements a shared tile allocates: its cosize, a padded tile's padding after its last
+block included, a swizzled tile's power-of-two cosize (the swizzle permutes within it)."""
+storage_extent(l::Layout) = layout_cosize(l)
+storage_extent(l::ComposedLayout{<:BlockPad}) = l.outer(storage_extent(l.inner))
+function storage_extent(l::ComposedLayout{Swizzle{B,M,S}}) where {B,M,S}
+    n = storage_extent(l.inner)
+    ispow2(n) && M + abs(S) + B <= trailing_zeros(n) || throw(ArgumentError("a swizzle must permute within its tile"))
+    n
+end
 
 static_stride(::Integer)=true
 static_stride(::RuntimeStride)=false
@@ -241,30 +257,16 @@ wrap_tuple(x) = (x,)
 wrap_tuple(t::Tuple) = t
 unwrap_tuple(t::Tuple) = length(t) == 1 ? unwrap_tuple(only(t)) : t
 unwrap_tuple(x) = x
-"Rebuild `flat`, a flat tuple, with the nesting of `profile`."
-unflatten_tuple(flat, profile) = first(unflatten_rest(flat, profile))
-unflatten_rest(flat, profile) = (first(flat), Base.tail(flat))
-function unflatten_rest(flat, profile::Tuple)
-    out = ()
-    for p in profile
-        x, flat = unflatten_rest(flat, p)
-        out = (out..., x)
-    end
-    out, flat
-end
 
 function algebra_strides(l::Layout)
-    d = flatten_tuple(layout_stride(l))
-    all(x -> x isa Integer, d) || throw(ArgumentError("layout algebra needs static strides"))
-    d
+    static_stride(layout_stride(l)) || throw(ArgumentError("layout algebra needs static strides"))
+    flatten_tuple(layout_stride(l))
 end
 
 "Mode `i` of `l` (CuTe `layout<i>`); an integral layout is its own only mode."
-function layout_mode(l::Layout, i::Integer)
-    s, d = layout_shape(l), layout_stride(l)
-    s isa Tuple && return Layout(s[i], d[i])
-    i == 1 ? l : throw(BoundsError(l, i))
-end
+layout_mode(l::Layout, i::Integer) = shape_mode(layout_shape(l), layout_stride(l), i)
+shape_mode(s::Tuple, d::Tuple, i) = Layout(s[i], d[i])
+shape_mode(s, d, i) = i == 1 ? Layout(s, d) : throw(BoundsError(Layout(s, d), i))
 layout_mode(l::Layout, i::Integer, j::Integer...) = layout_mode(layout_mode(l, i), j...)
 layout_modes(l::Layout) = ntuple(i -> layout_mode(l, i), layout_rank(l))
 "Concatenate layouts as the modes of one (CuTe `make_layout(layouts...)`)."
@@ -344,9 +346,9 @@ composition(pad::BlockPad, b::Union{Layout,ComposedLayout}) = ComposedLayout(pad
 function composition_impl(ls, ld, rs::Tuple, rd::Tuple)
     make_layout(map((s, d) -> composition_impl(ls, ld, s, d), rs, rd)...)
 end
-function composition_impl(ls, ld, rs::Integer, rd::Integer)
+composition_impl(ls::Integer, ld::Integer, rs::Integer, rd::Integer) = Layout(rs, rd * ld)
+function composition_impl(ls::Tuple, ld::Tuple, rs::Integer, rd::Integer)
     rd == 0 && return Layout(rs, 0)
-    ls isa Integer && return Layout(rs, rd * ld)
     result_shape = Int[]; result_stride = Int[]
     rest_shape, rest_stride = rs, rd
     for i in 1:length(ls)-1
@@ -476,14 +478,15 @@ flat_product(a::Layout, tiler) = (z = zipped_product(a, tiler);
 # CuTe append<R>: pad a layout to rank R with 1:0 modes.
 function append_rank(l::Layout, r::Integer)
     s, d = layout_shape(l), layout_stride(l)
-    n = s isa Tuple ? length(s) : 1
+    n = shape_rank(s)
     n == r && return l
     n < r || throw(ArgumentError("layout rank exceeds the target rank"))
     Layout((wrap_tuple(s)..., ntuple(_ -> 1, r - n)...), (wrap_tuple(d)..., ntuple(_ -> 0, r - n)...))
 end
 # CuTe zip(a, b): mode i of the result is (mode i of a, mode i of b).
-function zip_layouts(a::Layout, b::Layout)
-    layout_shape(a) isa Tuple || return make_layout(make_layout(a, b))
+zip_layouts(a::Layout, b::Layout) = zip_layouts(layout_shape(a), a, b)
+zip_layouts(shape, a::Layout, b::Layout) = make_layout(make_layout(a, b))
+function zip_layouts(shape::Tuple, a::Layout, b::Layout)
     layout_rank(a) == layout_rank(b) || throw(ArgumentError("zipped layouts must have equal ranks"))
     make_layout(ntuple(i -> make_layout(layout_mode(a, i), layout_mode(b, i)), layout_rank(a))...)
 end

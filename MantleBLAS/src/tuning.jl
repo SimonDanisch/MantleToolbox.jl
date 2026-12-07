@@ -452,10 +452,12 @@ function tuningcandidates(caps, M, N, K, Ta, Tb, Tc; layouts=(:r,:k))
 end
 
 # Tile order and K stagger change the reference recipes by 3-7% on gfx1151 at
-# 2048-4096 (group 1 or 2 ahead of the recipes' 8), so all of them are measured.
-reference_candidates() = [reference_plan(; depth, buffers, group, stagger)
+# 2048-4096 (group 1 or 2 ahead of the recipes' 8), so all of them are measured. Each
+# also with shared B swizzled instead of padded: as free of bank conflicts, 1 KB (one
+# buffer) or 17 KB (Tensile's two-buffer arena) less shared memory.
+reference_candidates() = [reference_plan(; depth, buffers, group, stagger, swizzled_b)
     for (depth, buffers, staggers) in ((16, 1, (0,)), (32, 1, (0, 32)), (32, 2, (0,)))
-    for group in (1, 2, 4, 8) for stagger in staggers]
+    for group in (1, 2, 4, 8) for stagger in staggers for swizzled_b in (false, true)]
 
 # Flexible matrix dimensions (VK_NV_cooperative_matrix2) make every multiple of the
 # granularity up to its maximum legal; tiling each of 27 such shapes like a table shape
@@ -552,7 +554,20 @@ function tuningcandidates(caps, Ta, Tb)
         prefetched = Config{Coop,4,4,2,2,1,(0,1),true,G,Int32,Pipeline{1,true,true}}
         fitsdevice(prefetched, caps, Ta) && legal(prefetched, Tb) && push!(base, prefetched)
     end
+    # Register tiles with swizzled instead of padded shared rows: as free of bank
+    # conflicts (`row_swizzle`), without the padding's shared memory.
+    swizzled = [swizzled_rows(c) for c in base if !(atomof(c) <: Cooperative) && any(>(0), params(c).PAD)]
+    append!(base, filter(c -> c !== nothing && fitsdevice(c, caps, Ta) && legal(c, Tb), swizzled))
     return base
+end
+
+"""`cfg` with each operand's padded shared rows replaced by their [`row_swizzle`](@ref) in
+shared vector units, or `nothing` where a row does not hold a power of two of vectors."""
+function swizzled_rows(cfg)
+    p = params(cfg)
+    units = map(op -> (l = shared_layout(cfg, Val(op)); layout_shape(affine_layout(l))[3 - row_mode(cfg, op)]), (:A, :B))
+    all(ispow2, units) || return nothing
+    Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,map(u -> row_swizzle(u, 1), units),p.EXACT,p.G,p.I,p.PIPE}
 end
 
 function timedlaunches(dev, launches, n)

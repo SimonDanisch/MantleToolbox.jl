@@ -48,6 +48,14 @@ function algebra()
         # A 2x5 row-major block over a 3x4 column-major tiler, blocked and raked.
         @test MB.blocked_product(L((2,5),(5,1)),MB.Layout((3,4)))===L(((2,3),(5,4)),((5,10),(1,30)))
         @test MB.raked_product(L((2,5),(5,1)),MB.Layout((3,4)))===L(((3,2),(4,5)),((10,5),(30,1)))
+        # By-mode products repeat each mode in its own complement (the tutorial's
+        # "unintuitive" tiler: 2:5 fills its holes 1..4 with 3:1), as
+        # ((M,TileM),(N,TileN)), zipped ((M,N),(TileM,TileN)), tiled, flat.
+        block=L((2,5),(5,1)); tiler=(MB.Layout(3),MB.Layout(4))
+        @test MB.logical_product(block,tiler)===L(((2,3),(5,4)),((5,1),(1,5)))
+        @test MB.zipped_product(block,tiler)===L(((2,5),(3,4)),((5,1),(1,5)))
+        @test MB.tiled_product(block,tiler)===L(((2,5),3,4),((5,1),1,5))
+        @test MB.flat_product(block,tiler)===L((2,5,3,4),(5,1,1,5))
         @test MB.make_ordered_layout((2,2,2,2),(0,2,3,1))===L((2,2,2,2),(1,4,8,2))
         @test MB.Layout(((2,3),4))===L(((2,3),4),((1,2),6))
         @test MB.upcast(L((8,4),(1,8)),4)===L((2,4),(1,2)) && MB.downcast(L((2,4),(1,2)),4)===L((8,4),(1,8))
