@@ -272,6 +272,15 @@ function gpu(d)
         @testset "K$depth proven vector output $output offset=$offset" for depth in (16,32),
                 output in (Float16,Float32),offset in (false,true)
             plan=MB.reference_plan(;depth,stagger=0)
+            # The one-slot K32 schedule needs the operand-phase boundary; the vector
+            # store does not, so a device without the boundary checks it under the
+            # two-slot control the layout-only cases below use.
+            if MB.reuses_operand_slot(plan) && !Shaders.supports_compiler_phase_boundary(d)
+                plan=MB.GemmPlan(MB.plan_config(plan),plan.copy_a,plan.copy_b;
+                    matrix=plan.matrix,traversal=plan.traversal,
+                    pipeline=MB.PipelinePlan(buffers=1,phases=2,operand_slots=2,prefetch=true),
+                    storage_elements=MB.plan_storage(plan))
+            end
             gpu_case(d,plan,(256,384,2depth);output,offset,vector=!offset)
             gpu_case(d,plan,(256,384,2depth);output,offset,β=0f0,splits=2,vector=true)
         end
