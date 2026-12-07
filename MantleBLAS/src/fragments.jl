@@ -96,61 +96,130 @@ end
     return epi(eltype(C)(v))
 end
 
-function store_expr(::Type{AT}, cfg) where {TM,TN,AT<:RegisterTile{TM,TN}}
-    p = params(cfg); I = p.I
-    row = AT <: OuterProduct ? :(lr * $I($TM) + $I(t - 1)) : :(lr + $I(8 * (t - 1)))
+"""
+    epilogue_expr(cfg, SO)
+
+The tile's output: each accumulator fragment `c_i_j` stored by its atom's `store_expr`, or
+through the shared staging tiles (`SO`, [`shared_store_expr`](@ref)). An inexact config
+makes one uniform choice per tile: a tile its atom can store directly ([`direct_store`](@ref))
+takes the same stores as an exact config, any other tile [`edge_store_expr`](@ref)'s
+element stores, each guarded by C's bounds inside a loop that stays rolled. Unrolled, one
+guarded store per element left LLVM's StructurizeCFG 1116 blocks and 5257 phis for a 256 x
+128 register tile and took 178 s of its 182 s compile (Lava, LLVM 18, 2026-12-07).
+"""
+function epilogue_expr(cfg, SO)
+    p = params(cfg)
+    fragments(ex) = quote
+        Base.Cartesian.@nexprs $(p.STN) j -> Base.Cartesian.@nexprs $(p.STM) i -> begin
+            $ex
+        end
+    end
+    SO && return fragments(shared_store_expr(cfg))
+    p.EXACT && return fragments(store_expr(p.AT, cfg))
     quote
-        Base.Cartesian.@nexprs $TN u -> Base.Cartesian.@nexprs $TM t -> begin
-            q = (u - 1) * $TM + t
-            gi = tm + am + $I((i - 1) * $(atom_m(AT))) + $row
-            gj = tn + an + $I((j - 1) * $(atom_n(AT))) + lc * $I($TN) + $I(u - 1)
-            if interior || ((gi < M) & (gj < N))
-                ci = co + gi * cr + gj * cc
-                @inbounds C[ci] = outval(C, ci, c_i_j[q], α, β, bias, gi, epi)
-            end
+        if $(direct_store(p.AT, cfg))
+            $(fragments(store_expr(p.AT, cfg)))
+        else
+            $(edge_store_expr(p.AT, cfg, fragments))
         end
     end
 end
+
+"""A loop of `body` over `i` in `0:n-1` (type `I`) that the compiler is told not to unroll."""
+rolled_loop(i, n, I, body) = quote
+    $i = $I(0)
+    while $i < $I($n)
+        $body
+        $i += $I(1)
+        $(Expr(:loopinfo, (Symbol("llvm.loop.unroll.disable"), 1)))
+    end
+end
+
+# The tile row of element `t` (from 1) of a register-tile fragment's lane rows.
+fragment_row(::Type{<:OuterProduct{TM}}, I, t) where {TM} = :(lr * $I($TM) + $t)
+fragment_row(::Type{<:FMA}, I, t) = :(lr + $I(8) * $t)
+
+"Whether a tile stores its fragments without guards: one whose output lies inside C."
+direct_store(::Type{<:RegisterTile}, cfg) = :interior
+
+function store_expr(::Type{AT}, cfg) where {TM,TN,AT<:RegisterTile{TM,TN}}
+    p = params(cfg); I = p.I
+    quote
+        Base.Cartesian.@nexprs $TN u -> Base.Cartesian.@nexprs $TM t -> begin
+            q = (u - 1) * $TM + t
+            gi = tm + am + $I((i - 1) * $(atom_m(AT))) + $(fragment_row(AT, I, :($I(t - 1))))
+            gj = tn + an + $I((j - 1) * $(atom_n(AT))) + lc * $I($TN) + $I(u - 1)
+            ci = co + gi * cr + gj * cc
+            @inbounds C[ci] = outval(C, ci, c_i_j[q], α, β, bias, gi, epi)
+        end
+    end
+end
+
+"""The element stores of a register tile at C's edge: one rolled loop over the lane's
+accumulator elements (`store_expr`'s output partition, every fragment's in one tuple),
+each stored where it lies inside C."""
+function edge_store_expr(::Type{AT}, cfg, fragments) where {TM,TN,AT<:RegisterTile{TM,TN}}
+    p = params(cfg); I = p.I
+    elements = Expr(:tuple, (:($(Symbol(:c_, i, :_, j))[$q]) for j in 1:p.STN for i in 1:p.STM for q in 1:TM * TN)...)
+    body = quote
+        q, f = splitidx(e, Val($(TM * TN)))
+        t, u = splitidx(q, Val($TM))
+        i, j = splitidx(f, Val($(p.STM)))
+        gi = tm + am + i * $I($(atom_m(AT))) + $(fragment_row(AT, I, :t))
+        gj = tn + an + j * $I($(atom_n(AT))) + lc * $I($TN) + u
+        if (gi < M) & (gj < N)
+            ci = co + gi * cr + gj * cc
+            @inbounds C[ci] = outval(C, ci, edge[e + $I(1)], α, β, bias, gi, epi)
+        end
+    end
+    quote
+        edge = $elements
+        $(rolled_loop(:e, TM * TN * p.STM * p.STN, I, body))
+    end
+end
+
 function store_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
     p = params(cfg); I = p.I
-    direct = quote
+    quote
+        gi0 = tm + am + $I((i - 1) * $M)
+        gj0 = tn + an + $I((j - 1) * $N)
         # α A B, then the bias as a stride-0 load down the tile's rows
         acc = scale(c_i_j, α)
         bias === nothing || (acc = Mantle.coopmat_add(acc, convert(AcceleratedMatrix{Float32,$M,$N,Accumulator}, AcceleratedMatrix{eltype(bias),$M,$N,Accumulator}(bp, Int(gi0) + 1, 0))))
         store_fragment!(C, Int(co + gi0 + gj0 * cc), Int(cc), acc, epi)
     end
-    p.EXACT && return quote
-        gi0 = tm + am + $I((i - 1) * $M)
-        gj0 = tn + an + $I((j - 1) * $N)
-        $direct
+end
+
+# A matrix store needs an interior tile that need not read C, with unit row stride and
+# aligned columns, even where scalar stores would be legal (an offset view or an odd row
+# count). Every term is uniform.
+direct_store(::Type{<:Cooperative}, cfg) = (I = params(cfg).I; quote
+    interior & iszero(β) & (cr == $I(1)) &
+        ((co - $I(1)) % $I(16 ÷ sizeof(eltype(C))) == $I(0)) & (cc % $I(16 ÷ sizeof(eltype(C))) == $I(0))
+end)
+
+"""The element stores of a cooperative-matrix tile at C's edge: each fragment through its
+subgroup's M x N scratch, then a rolled loop over its elements with the register tiles'
+epilogue."""
+function edge_store_expr(::Type{Cooperative{M,N,K}}, cfg, fragments) where {M,N,K}
+    p = params(cfg); I = p.I
+    body = quote
+        e = lane + $I(32) * q
+        er, ec = splitidx(e, Val($M))
+        gi = gi0 + er; gj = gj0 + ec
+        if (gi < M) & (gj < N)
+            ci = co + gi * cr + gj * cc
+            @inbounds C[ci] = outval(C, ci, sC[s * $I($(M * N)) + e + $I(1)], α, β, bias, gi, epi)
+        end
     end
-    # An inexact config stores an interior tile directly when it need not read C; a tile
-    # at the edge (or any tile with β) goes through the subgroup's M x N scratch, then
-    # element by element with the FMA atom's epilogue. Both conditions are uniform.
-    quote
+    fragments(quote
         gi0 = tm + am + $I((i - 1) * $M)
         gj0 = tn + an + $I((j - 1) * $N)
-        # Matrix stores require aligned pointers and strides even when scalar
-        # output stores would be legal (e.g. an offset view or an odd row count).
-        aligned = ((co - $I(1)) % $I(16 ÷ sizeof(eltype(C))) == $I(0)) &
-                  (cc % $I(16 ÷ sizeof(eltype(C))) == $I(0))
-        if interior & iszero(β) & (cr == $I(1)) & aligned
-            $direct
-        else
         copyto!(sC, Int(s * $I($(M * N))) + 1, $M, c_i_j)
         KI.barrier(KI.LOCAL_MEM_FENCE)
-        Base.Cartesian.@nexprs $(M * N ÷ 32) q -> begin
-            e = lane + $I(32) * $I(q - 1)
-            er, ec = splitidx(e, Val($M))
-            gi = gi0 + er; gj = gj0 + ec
-            if (gi < M) & (gj < N)
-                ci = co + gi * cr + gj * cc
-                @inbounds C[ci] = outval(C, ci, sC[s * $I($(M * N)) + e + $I(1)], α, β, bias, gi, epi)
-            end
-        end
+        $(rolled_loop(:q, M * N ÷ 32, I, body))
         KI.barrier(KI.LOCAL_MEM_FENCE)
-        end
-    end
+    end)
 end
 
 """Fp32 scratch the epilogue needs, in bytes: one accumulator tile per subgroup for an

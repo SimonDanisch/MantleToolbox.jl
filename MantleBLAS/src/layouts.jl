@@ -66,6 +66,8 @@ end
     (h, shape_coords(Base.tail(s),div(i,n))...)
 end
 layout_coords(l::Layout, i::Integer) = shape_coords(layout_shape(l),i)
+"CuTe `elem_less`: whether every mode of coordinate `c` lies below that mode of `s`."
+@inline elem_less(c::Tuple, s::Tuple) = reduce(&, map(<, c, s))
 coord_inbounds(s::Integer,c::Integer) = 0 <= c < s
 coord_inbounds(s::Tuple,c::Tuple) = length(s) == length(c) && all(map(coord_inbounds,s,c))
 coord_inbounds(s::Tuple,c::Integer) = 0 <= c < shape_size(s)
@@ -587,6 +589,28 @@ function GlobalLoad(width::Integer; alignment_bytes::Integer=1, repetitions::Rep
     width > 0 && alignment_bytes > 0 && ispow2(alignment_bytes) ||
         throw(ArgumentError("copy width must be positive and alignment a power of two"))
     GlobalLoad{Int(width),Int(alignment_bytes),repetitions}()
+end
+
+"""The source layout of an operand tile of `shape` (rows, K): its element `(r, k)` at
+`r*xr + k*xk`, the operand's runtime strides `(xr, xk)`."""
+operand_source(shape::NTuple{2,Int}) = Layout(shape, (RuntimeStride{1}(), RuntimeStride{2}()))
+
+"""
+    predicated_load(T, X, origin, source, coord, residue, runtime)
+
+One element of a guarded global copy, CuTe's `copy_if` predicated by
+`elem_less(coord, residue)`: tile element `coord` of `X`, whose tile starts at `X[origin]`
+and lies over `source` (a coordinate layout of runtime strides `runtime`), converted to
+`T`, and zero where `coord` lies outside `residue`, the operand's extents left from the
+tile's origin. Such an element is read from its coordinate clamped into the residue, an
+element of the operand, so every lane loads from inside the operand and nothing branches.
+Every mode of `residue` must be at least one: the copy belongs to a tile whose origin lies
+inside the operand, and a GEMM has no tile of an empty M or N and no K block of an empty K.
+"""
+@inline function predicated_load(::Type{T}, X, origin, source, coord, residue, runtime) where {T}
+    clamped = map((c, n) -> min(c, n - one(n)), coord, residue)
+    v = T(@inbounds X[origin + source(clamped, runtime)])
+    ifelse(elem_less(coord, residue), v, zero(T))
 end
 
 """

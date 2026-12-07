@@ -63,7 +63,7 @@ function validate_plan(plan::GemmPlan)
             (copy_width(copy)%sw==0 || sw%copy_width(copy)==0) ||
             throw(UnsupportedPlan("copy domain must use one workgroup and whole shared vectors"))
         canonical=operand_copy_plan(cfg,op,Float16)
-        typeof(copy.source)===typeof(Layout((R,K),(RuntimeStride{1}(),RuntimeStride{2}()))) ||
+        typeof(copy.source)===typeof(operand_source((R,K))) ||
             throw(UnsupportedPlan("source memory map must preserve the supplied operand strides"))
         validate_copy(copy;runtime_strides=(1,R),source_elements=R*K,
             destination_elements=plan_storage(plan)[op===:A ? 1 : 2])
@@ -237,12 +237,14 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
                 elements=Any[]
                 for j in 0:chunk-1
                     value=w*chunk+j
-                    coords=:(($cp).map(tid,$I($value),$I($rep)))
-                    src=:(source_offset($cp,tid,$I($value),$I($rep),($AI($xr),$AI($xk))))
-                    index=:($AI($xo)+$AI($r0)*$AI($xr)+$AI(kf)*$AI($xk)+$src)
-                    x=:(@inbounds $(stagingtype(cfg))($X[$index]))
-                    mode===:guarded && (x=:(($r0+$coords[1]<$RT && kf+$coords[2]<K) ? $x : zero($(stagingtype(cfg)))))
-                    push!(elements,x)
+                    origin=(:($AI($xo)),:($AI($r0)*$AI($xr)),:($AI(kf)*$AI($xk)))
+                    runtime=:(($AI($xr),$AI($xk)))
+                    # A guarded copy predicates each element on the operand's residue
+                    # from the tile's origin (predicated_load), without a branch.
+                    push!(elements,mode===:guarded ?
+                        :(predicated_load($(stagingtype(cfg)),$X,+($(origin...)),$(copy.source),
+                                          ($cp).map(tid,$I($value),$I($rep)),($RT-$r0,K-kf),$runtime)) :
+                        :(@inbounds $(stagingtype(cfg))($X[+($(origin...),source_offset($cp,tid,$I($value),$I($rep),$runtime))])))
                 end
                 packed=chunk==8 ? Expr(:tuple,[:(packhalves($(elements[j]),$(elements[j+1]))) for j in 1:2:8]...) :
                     Expr(:tuple,[:(VecElement($x)) for x in elements]...)

@@ -125,7 +125,7 @@ function operand_copy_plan(cfg, op, Tg; order=vecdim(cfg,Val(op)))
     R = op === :A ? bm(cfg) : bn(cfg); K = bk(cfg)
     V = staginglegal(cfg,op,16÷sizeof(Tg)) ? 16÷sizeof(Tg) : sharedwidth(cfg)
     coverage=copy_ownership(config_tiled_copy(cfg,op,V;order),(R,K))
-    source=Layout((R,K),(RuntimeStride{1}(),RuntimeStride{2}()))
+    source=operand_source((R,K))
     # The configuration's shared tile in elements; its vectors are the only stride-one mode.
     vectors=shared_layout(cfg,Val(op))
     count(==(1),layout_stride(vectors))==1 || throw(UnsupportedPlan("shared rows one vector apart are no element layout"))

@@ -70,12 +70,11 @@ copy_pointer(::BlockBase{AI}, base, X, origin, advance, deltas, lane, bytes) whe
     @inbounds (VecElement(T(X[x0])), VecElement(T(X[x0 + xs])),
                VecElement(T(X[x0 + 2xs])), VecElement(T(X[x0 + 3xs])))
 
-"The same, component `d` zero unless `ok & (d < left)`, loading nothing there."
-@inline gather4(::Type{T}, X, x0, xs, ok::Bool, left) where {T} =
-    @inbounds (VecElement(ok & (0 < left) ? T(X[x0]) : zero(T)),
-               VecElement(ok & (1 < left) ? T(X[x0 + xs]) : zero(T)),
-               VecElement(ok & (2 < left) ? T(X[x0 + 2xs]) : zero(T)),
-               VecElement(ok & (3 < left) ? T(X[x0 + 3xs]) : zero(T)))
+"""Four elements of a guarded copy as one shared vector of `T`: tile coordinates `c`,
+`c + step`, ... through [`predicated_load`](@ref), zero outside `residue`."""
+@inline gather4(::Type{T}, X, origin, source, c, step, residue, runtime) where {T} =
+    ntuple(d -> VecElement(predicated_load(T, X, origin, source,
+                                           map((x, s) -> x + oftype(x, d - 1) * s, c, step), residue, runtime)), Val(4))
 
 "Sixteen bytes at element `i` of `X` as four words: one wide load (SPIR-V vectors stop at 4)."
 @inline vload16(X, i) = load16(pointer(X, i))
@@ -117,15 +116,22 @@ end
 
 @inline packhalves(a, b) = VecElement(UInt32(reinterpret(UInt16, a)) |
                                      (UInt32(reinterpret(UInt16, b)) << 16))
-@inline function gatherstage(cfg, X, x0, xs, args...)
+"One shared vector of four or eight elements: from `x0` on, `xs` apart."
+@inline function gatherstage(cfg, X, x0, xs)
     T = stagingtype(cfg)
-    a = gather4(T, X, x0, xs, args...)
+    a = gather4(T, X, x0, xs)
     sharedwidth(cfg) == 4 && return a
-    b = isempty(args) ? gather4(T, X, x0 + 4xs, xs) :
-                       gather4(T, X, x0 + 4xs, xs, args[1], args[2] - 4)
-    (packhalves(a[1].value,a[2].value), packhalves(a[3].value,a[4].value),
-     packhalves(b[1].value,b[2].value), packhalves(b[3].value,b[4].value))
+    packstage(a, gather4(T, X, x0 + 4xs, xs))
 end
+"The same of a guarded copy: from tile coordinate `c` on, `step` apart, zero outside `residue`."
+@inline function gatherstage(cfg, X, origin, source, c, step, residue, runtime)
+    T = stagingtype(cfg)
+    a = gather4(T, X, origin, source, c, step, residue, runtime)
+    sharedwidth(cfg) == 4 && return a
+    packstage(a, gather4(T, X, origin, source, map((x, s) -> x + oftype(x, 4) * s, c, step), residue, runtime))
+end
+@inline packstage(a, b) = (packhalves(a[1].value,a[2].value), packhalves(a[3].value,a[4].value),
+                           packhalves(b[1].value,b[2].value), packhalves(b[3].value,b[4].value))
 
 """
     staging(cfg, op, cont, mode, Tg, address) -> (; setup, fetches, stores)
@@ -139,7 +145,8 @@ Element (r, k) of `X` is at `xo + r*xr + k*xk`. Consecutive lanes walk the opera
 contiguous dimension `cont`; a shared vector holds four or eight elements along the atom's
 `vecdim`. `mode` is `:vec` (host-checked alignment, contiguous dimension = vecdim: a
 lane loads 16 bytes at once and stores them as consecutive shared vectors), `:plain`
-(element loads, no guards) or `:guarded` (element loads, zero past the edges). The
+(element loads, no guards) or `:guarded` (element loads predicated by the operand's
+residue, [`predicated_load`](@ref): zero past the edges, without a branch). The
 16-byte loads address the operand as the [`CopyAddress`](@ref) `address` says.
 """
 function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyAddress)
@@ -181,10 +188,11 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyA
             :(stagevectors($cfg, $Tg, $load($(copy_pointer(address, base, X, origin, (:kf, xk), (), lo, sizeof(Tg))))))
         elseif mode === :plain
             :(gatherstage($cfg, $X, $g, $vstep))
-        elseif vd === :k
-            :(gatherstage($cfg, $X, $g, $vstep, $r0 + $rr < $RT, K - (kf + $kk)))
         else
-            :(gatherstage($cfg, $X, $g, $vstep, kf + $kk < K, $RT - ($r0 + $rr)))
+            # The operand tile from (r0, kf) on, its residue the operand's rows and K left.
+            step = vd === :k ? :(($I(0), $I(1))) : :(($I(1), $I(0)))
+            :(gatherstage($cfg, $X, $xo + $r0 * $xr + kf * $xk, $(operand_source((R, BK))), ($rr, $kk), $step,
+                          ($RT - $r0, K - kf), ($xr, $xk)))
         end
         push!(fetches, :($v = $load))
         push!(stores, vec ? Expr(:block, (:(@inbounds $s[$si + off + $I($(w - 1))] = $v[$w]) for w in 1:W)...) :

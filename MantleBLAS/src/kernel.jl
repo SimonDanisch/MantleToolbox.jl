@@ -78,7 +78,7 @@ or one uniform multiply of a runtime buffer."
 ring_offset(base, stride, buffer::Integer, I) = :($I($(base + buffer * stride)))
 ring_offset(base, stride, buffer, I) = :($I($base) + $buffer * $I($stride))
 
-function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, multiply_body=MultiplyBody(cfg), store_body=nothing, shared_lengths=nothing, scratch_size=scratch_bytes(cfg), kloop_body=nothing, epilogue_body=nothing, allocation_body=nothing)
+function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, multiply_body=MultiplyBody(cfg), shared_lengths=nothing, scratch_size=scratch_bytes(cfg), kloop_body=nothing, epilogue_body=nothing, allocation_body=nothing)
     p = params(cfg); AT = p.AT; I = p.I
     STM, STN, KA = p.STM, p.STN, p.KA
     BM, BN, BK = bm(cfg), bn(cfg), bk(cfg)
@@ -253,11 +253,7 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, mult
         if kstart < K
             $kloop
         end
-        $(epilogue_body===nothing ? quote
-            Base.Cartesian.@nexprs $STN j -> Base.Cartesian.@nexprs $STM i -> begin
-                $(store_body===nothing ? (SO ? shared_store_expr(cfg) : store_expr(AT, cfg)) : store_body)
-            end
-        end : epilogue_body)
+        $(epilogue_body===nothing ? epilogue_expr(cfg, SO) : epilogue_body)
         return nothing
     end
 end
