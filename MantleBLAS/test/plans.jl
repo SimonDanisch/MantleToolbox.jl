@@ -242,8 +242,9 @@ function devicecopy(d,x)
     a=KI.allocate(d,eltype(x),size(x)); copyto!(a,x); a
 end
 
+# `plans`: also the Config's two GemmPlans (copy orders), which must agree bit for bit.
 function checkcase(d,cfg,shape; input=Float16,output=Float32,ta=false,tb=false,
-                   α=1f0,β=0f0,bias=false,epi=identity,offset=false,splits=1)
+                   α=1f0,β=0f0,bias=false,epi=identity,offset=false,splits=1,plans=true)
     M,N,K=shape
     if !MB.fitsdevice(cfg,Mantle.caps(d),input)
         @test_skip MB.fitsdevice(cfg,Mantle.caps(d),input)
@@ -262,10 +263,10 @@ function checkcase(d,cfg,shape; input=Float16,output=Float32,ta=false,tb=false,
     storage=KI.allocate(d,output,(M*N+2,)); fill!(storage,output(-7))
     C=offset ? reshape(view(storage,2:M*N+1),M,N) : KI.allocate(d,output,(M,N))
     reference=epi.(α.*(Float32.(ah)*Float32.(bh)).+β.*Float32.(ch).+bias_h)
-    plans=(cfg,MB.GemmPlan(cfg;input_types=(input,input)),
-           MB.GemmPlan(cfg;input_types=(input,input),copy_order=(:k,:r)))
+    candidates=plans ? (cfg,MB.GemmPlan(cfg;input_types=(input,input)),
+                        MB.GemmPlan(cfg;input_types=(input,input),copy_order=(:k,:r))) : (cfg,)
     results=Matrix{output}[]
-    for candidate in plans
+    for candidate in candidates
         copyto!(C,ch)
         launch=if splits==1
             MB.launch(candidate,C,A,B;α,β,bias=bias_d,epi,static=false)
@@ -285,7 +286,7 @@ function checkcase(d,cfg,shape; input=Float16,output=Float32,ta=false,tb=false,
         push!(results,got)
     end
     # Identical math/fragment order should preserve bits when only copy ownership changes.
-    @test results[1]==results[2]==results[3]
+    @test allequal(results)
     @test Array(araw)==(ta ? permutedims(ah) : ah)
     @test Array(braw)==(tb ? permutedims(bh) : bh)
 end

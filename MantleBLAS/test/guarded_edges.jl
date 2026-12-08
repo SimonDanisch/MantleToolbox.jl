@@ -311,14 +311,15 @@ function gpu(d, checkcase)
         end
     end
     @testset "guarded cooperative-matrix tiles $(typeof(d))" begin
+        # These tiles have no Config plan (their copy does not tile the workgroup).
         for cfg in COOPERATIVE
             MB.fitsdevice(cfg, Mantle.caps(d), Float16) || (@test_skip MB.fitsdevice(cfg, Mantle.caps(d), Float16); continue)
             m, n, k = MB.bm(cfg), MB.bn(cfg), MB.bk(cfg)
             for shape in ((m - 3, n + 5, 2k + 1), (1, 1, 1), (m + 8, n - 8, k + 8), (2, 3, 0), (0, n, k))
-                checkcase(d, cfg, shape; input=Float16, output=Float16, α=0.75f0, β=0.25f0, bias=true, offset=true)
+                checkcase(d, cfg, shape; input=Float16, output=Float16, α=0.75f0, β=0.25f0, bias=true, offset=true, plans=false)
             end
-            checkcase(d, cfg, (m + 8, n + 16, 3k + 8); input=Float16, output=Float32)
-            checkcase(d, cfg, (m - 5, n + 3, 2k - 1); input=Float16, output=Float32, ta=true, tb=true, splits=2)
+            checkcase(d, cfg, (m + 8, n + 16, 3k + 8); input=Float16, output=Float32, plans=false)
+            checkcase(d, cfg, (m - 5, n + 3, 2k - 1); input=Float16, output=Float32, ta=true, tb=true, splits=2, plans=false)
         end
     end
     @testset "tune prints one line per compiled candidate $(typeof(d))" begin
