@@ -289,7 +289,7 @@ function cpu()
         # 0/576/1152/1728 bytes; paired A stores 8-byte register pairs of two rows, one
         # block per fragment (offsets in elements from the first store).
         @test MB.copy_repetitions(plan.copy_a)===MB.copy_repetitions(plan.copy_b)===MB.UniformRepetitions()
-        @test MB.copy_repetitions(MB.reference_plan(depth=32).copy_a)===MB.LaneRepetitions()
+        @test MB.copy_repetitions(MB.reference_plan(depth=32).copy_a)===MB.UniformRepetitions()
         a=MB.shared_repetition_offsets(plan.copy_a,8);b=MB.shared_repetition_offsets(plan.copy_b,8)
         @test a.coordinate==((0,0),(0,1),(0,4),(0,5))
         @test a.destination==(0,128,1024,1152,2048,2176,3072,3200)

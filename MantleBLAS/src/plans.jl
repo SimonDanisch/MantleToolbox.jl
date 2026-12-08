@@ -143,7 +143,27 @@ GemmPlan(cfg::Type{<:Config}; input_types=(Float16,Float16), copy_order=(:r,:k))
 # The layout algebra derives the plan once per signature, when this method specializes;
 # calls return it as a constant.
 @generated GemmPlan(::Type{C},::Type{Ta},::Type{Tb},::Val{O}) where {C<:Config,Ta,Tb,O} =
-    GemmPlan(C,operand_copy_plan(C,:A,Ta;order=O[1]),operand_copy_plan(C,:B,Tb;order=O[2]))
+    GemmPlan(C,global_read_offsets((operand_copy_plan(C,:A,Ta;order=O[1]),operand_copy_plan(C,:B,Tb;order=O[2])),sharedwidth(C))...)
+
+"""
+    global_read_offsets(copies, sw; wide) -> copies
+
+The copies with their repetitions addressed by Tensile's rule for global read offsets
+(`UseSgprForGRO=-1`, SolutionStructs.py 4642-4651): one lane offset per copy and a uniform
+offset per repetition (Tensile's SGPR offsets from GlobalReadOffset+0, Common.py 833-840)
+unless the kernel issues more than 35 global loads per thread over all its copies, then a
+lane offset per repetition (its VGPR offsets). A repetition is one load where `wide` says
+the copy reads whole vectors, else one per element. A copy whose threads disagree on a
+repetition's delta (a swizzled destination) has no uniform offsets and keeps lane offsets,
+as Tensile keeps VGPR offsets where its pointer shift must move them (4597-4600).
+"""
+function global_read_offsets(copies::Tuple,sw;wide=map(c->true,copies))
+    loads=sum(map(copy_loads,copies,wide))
+    map(c->with_repetitions(c,loads<=35 && uniform_repetitions(c,sw) ? UniformRepetitions() : LaneRepetitions()),copies)
+end
+copy_loads(copy,wide::Bool)=(repetitions=shape_size(layout_shape(copy.map.layout)[3]); wide ? repetitions : repetitions*copy_width(copy))
+with_repetitions(copy,repetitions::RepetitionAddress)=CopyPlan(copy.map,copy.source,copy.destination,
+    GlobalLoad(copy_width(copy);alignment_bytes=copy_alignment(copy),repetitions,bounds=copy_bounds(copy)),copy_store(copy))
 
 struct UnsupportedPlan <: Exception
     reason::String
@@ -205,14 +225,8 @@ function reference_plan(depth,buffers,group,stagger,exact,swizzled_b)
     rows_b=Layout((128,depth),(depth,1)); bownership=copy_ownership(bcopy,(128,depth))
     shared_b=swizzled_b ? composition(reference_b_swizzle(mma,shared_a,rows_b,bownership,width),rows_b) :
         compose_layout(BlockPad(64,8),rows_b)
-    # The K32 one-buffer recipe keeps per-repetition copy offsets: shared bases moved
-    # eight address reloads into its loop on gfx1151 and ran within 0.3% of them at
-    # 4096x4096x256. The K16 recipe shares one lane offset per operand among its four
-    # copies, with each copy's delta in its own uniform base, as Tensile does: 2 instead
-    # of 8 vector address operations per tile, +0.7% at 1024x1024x4096 on gfx1151.
-    repetitions=buffers==2 || depth==16 ? UniformRepetitions() : LaneRepetitions()
     bounds=copy_bounds(exact)
-    load=GlobalLoad(width;alignment_bytes=2width,repetitions,bounds)
+    load=GlobalLoad(width;alignment_bytes=2width,bounds)
     # Shared memory, not registers, interleaves the K16 tile's A pairs: 16 single-element
     # stores replaced 12 v_mov_b16 and 5 stores per tile, +1.6% at 1024x1024x4096 and +1.9%
     # at 1024^3 on gfx1151, where the loop runs at the speed of its VALU work (16 extra
@@ -220,10 +234,10 @@ function reference_plan(depth,buffers,group,stagger,exact,swizzled_b)
     # tile ran 1.2% below 24 moves and 7 stores at 4096x4096x256.
     a=CopyPlan(copy_ownership(acopy,(128,depth)),base.copy_a.source,shared_a,load,SharedStore(depth==16 ? 1 : nothing))
     b=CopyPlan(bownership,base.copy_b.source,shared_b,load)
-    # A swizzle that moves rows' units differently per repetition leaves no uniform
-    # repetition offset: such a B addresses its repetitions per lane.
-    uniform_repetitions(b,sharedwidth(cfg)) ||
-        (b=CopyPlan(bownership,base.copy_b.source,shared_b,GlobalLoad(width;alignment_bytes=2width,bounds)))
+    # Four 8- or 16-byte loads per operand: one lane offset per operand and a uniform base
+    # per copy, as Tensile does (2 instead of 8 vector address operations per K16 tile,
+    # +0.7% at 1024x1024x4096 on gfx1151). A swizzled B has no uniform repetition offset.
+    a,b=global_read_offsets((a,b),sharedwidth(cfg))
     extents=(storage_extent(shared_a),storage_extent(shared_b))
     GemmPlan(cfg,a,b;matrix=mma,
         pipeline=PipelinePlan(buffers=buffers,phases=depth÷16,operand_slots=1,prefetch=exact),
