@@ -22,7 +22,7 @@ function expected_steady()
         push!(ops,MB.MatrixUpdate{0,q%4,q÷4,0}())
     end
     push!(ops,MB.FinishOperandPhase{0,0}(),MB.PublishShared{0,1}())
-    Tuple(ops)
+    ops
 end
 
 # Independent host execution of logical fragment dataflow. It does not use

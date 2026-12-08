@@ -23,41 +23,59 @@ struct SharedRendezvous{Effects} <: PipelineOperation end
 # Performance ordering only: no memory visibility or thread rendezvous.
 struct CompilerBoundary <: PipelineOperation end
 
+# Every function of an operation below runs at generation time and is compiled once for
+# the operation's kind, not once per parameter combination: `@nospecialize` and the
+# parameters read from the type at run time. Specializing them compiled a few hundred
+# methods per tile shape (8 s for a 32-phase schedule, 2026-12-08).
+"The type parameters of an operation, e.g. `(operand, copy, tile)` of a `ReadGlobal`."
+operation_parameters(@nospecialize(op::PipelineOperation)) = Tuple(typeof(op).parameters)
+
 SharedRendezvous(effects::Union{PublishShared,ReleaseShared}...)=
     (check_rendezvous(effects); SharedRendezvous{effects}())
-shared_effect_buffer(::PublishShared{B}) where B=B
-shared_effect_buffer(::ReleaseShared{B}) where B=B
+shared_effect_buffer(@nospecialize(op::Union{PublishShared,ReleaseShared}))=first(operation_parameters(op))
 # What each operation is, as methods rather than `isa` tests: the cadence and the
 # rendezvous checks below ask these.
-reads_global(::PipelineOperation) = false
-reads_global(::ReadGlobal) = true
-writes_shared(::PipelineOperation) = false
-writes_shared(::WriteShared) = true
-isboundary(::PipelineOperation) = false
+reads_global(@nospecialize(op::PipelineOperation)) = false
+reads_global(@nospecialize(op::ReadGlobal)) = true
+writes_shared(@nospecialize(op::PipelineOperation)) = false
+writes_shared(@nospecialize(op::WriteShared)) = true
+isboundary(@nospecialize(op::PipelineOperation)) = false
 isboundary(::CompilerBoundary) = true
-shared_effect(::Any) = false
-shared_effect(::Union{PublishShared,ReleaseShared}) = true
+shared_effect(@nospecialize(op::Any)) = false
+shared_effect(@nospecialize(op::Union{PublishShared,ReleaseShared})) = true
+"A rendezvous's effects, as a vector: iterating their tuple compiles per combination."
+rendezvous_effects(@nospecialize(op::SharedRendezvous)) = collect(PipelineOperation,only(operation_parameters(op)))
 
 check_rendezvous(effects) =
     schedule_error("a rendezvous combines at least two publish or release effects")
 function check_rendezvous(effects::Tuple)
+    effects=collect(Any,effects)
     length(effects) >= 2 && all(shared_effect, effects) ||
         schedule_error("a rendezvous combines at least two publish or release effects")
     allunique(map(shared_effect_buffer,effects)) ||
         schedule_error("one rendezvous cannot apply two effects to the same shared buffer")
     true
 end
-releases_shared(::PipelineOperation) = false
-releases_shared(::ReleaseShared) = true
-releases_shared(::SharedRendezvous{E}) where {E} = any(releases_shared, E)
-publishes_shared(::PipelineOperation) = false
-publishes_shared(::PublishShared) = true
-publishes_shared(::SharedRendezvous{E}) where {E} = any(publishes_shared, E)
+releases_shared(@nospecialize(op::PipelineOperation)) = false
+releases_shared(@nospecialize(op::ReleaseShared)) = true
+releases_shared(@nospecialize(op::SharedRendezvous)) = any(releases_shared, rendezvous_effects(op))
+publishes_shared(@nospecialize(op::PipelineOperation)) = false
+publishes_shared(@nospecialize(op::PublishShared)) = true
+publishes_shared(@nospecialize(op::SharedRendezvous)) = any(publishes_shared, rendezvous_effects(op))
 
-struct PipelineSchedule{P,S,D}
-    prologue::P
-    steady::S
-    drain::D
+"""
+    PipelineSchedule(prologue, steady, drain, phases, rows, columns, operand_slots, shared_buffers, copies_a, copies_b)
+
+A pipeline's operations: the `prologue` once, the `steady` state per tile, the `drain` for
+the last tile. Each is a vector of the abstract `PipelineOperation`, so validating and
+lowering a schedule compiles once, not once per tile shape: a tuple of the operations'
+singleton types made every configuration's schedule a new type, and its validation and
+lowering 2-12 s of compilation (2026-12-08).
+"""
+struct PipelineSchedule
+    prologue::Vector{PipelineOperation}
+    steady::Vector{PipelineOperation}
+    drain::Vector{PipelineOperation}
     phases::Int
     rows::Int
     columns::Int
@@ -65,6 +83,8 @@ struct PipelineSchedule{P,S,D}
     shared_buffers::Int
     copies_a::Int
     copies_b::Int
+    PipelineSchedule(prologue,steady,drain,dimensions::Integer...)=
+        new(collect(PipelineOperation,prologue),collect(PipelineOperation,steady),collect(PipelineOperation,drain),dimensions...)
 end
 
 physical_buffer(buffers::Integer,tile::Integer,relative::Integer,I=Int)=mod(tile+relative,buffers)
@@ -80,14 +100,17 @@ struct ReferenceOperations
     copies_a::Int
     copies_b::Int
 end
+# Vectors of the abstract operation type, built element by element: splatting the
+# operations specializes the concatenation on every combination of their types.
+operations(f,indices)=(ops=PipelineOperation[]; for i in indices; push!(ops,f(i)); end; ops)
 global_reads(o::ReferenceOperations,tile)=
-    tuple((ReadGlobal{:A,i,tile}() for i in 0:o.copies_a-1)...,(ReadGlobal{:B,i,tile}() for i in 0:o.copies_b-1)...)
+    [operations(i->ReadGlobal{:A,i,tile}(),0:o.copies_a-1);operations(i->ReadGlobal{:B,i,tile}(),0:o.copies_b-1)]
 shared_writes(o::ReferenceOperations,buffer,tile)=
-    tuple((WriteShared{:A,i,buffer,tile}() for i in 0:o.copies_a-1)...,(WriteShared{:B,i,buffer,tile}() for i in 0:o.copies_b-1)...)
+    [operations(i->WriteShared{:A,i,buffer,tile}(),0:o.copies_a-1);operations(i->WriteShared{:B,i,buffer,tile}(),0:o.copies_b-1)]
 operand_loads(o::ReferenceOperations,phase)=
-    tuple((LoadOperand{:A,phase,i,0,0}() for i in 0:o.rows-1)...,(LoadOperand{:B,phase,j,0,0}() for j in 0:o.columns-1)...)
+    [operations(i->LoadOperand{:A,phase,i,0,0}(),0:o.rows-1);operations(j->LoadOperand{:B,phase,j,0,0}(),0:o.columns-1)]
 matrix_updates(o::ReferenceOperations,phase)=
-    tuple((MatrixUpdate{phase,i,j,0}() for j in 0:o.columns-1 for i in 0:o.rows-1)...)
+    operations(((i,j),)->MatrixUpdate{phase,i,j,0}(),((i,j) for j in 0:o.columns-1 for i in 0:o.rows-1))
 
 """One phase of a schedule whose phases each own an operand slot (slot = phase), its
 loads interleaved with its products: every fragment of the held operand, then each
@@ -95,7 +118,7 @@ fragment of the `streamed` operand (`:A` or `:B`) followed by its products. Load
 every fragment first instead cost a 128x128 cooperative-matrix tile 24 VGPRs on gfx1151."""
 function interleaved_phase(o::ReferenceOperations,phase,streamed)
     held,count=streamed===:B ? (:A,o.rows) : (:B,o.columns)
-    ops=PipelineOperation[(LoadOperand{held,phase,f,phase,0}() for f in 0:count-1)...]
+    ops=operations(f->LoadOperand{held,phase,f,phase,0}(),0:count-1)
     for f in 0:(streamed===:B ? o.columns : o.rows)-1
         push!(ops,LoadOperand{streamed,phase,f,phase,0}())
         for g in 0:count-1
@@ -106,7 +129,7 @@ function interleaved_phase(o::ReferenceOperations,phase,streamed)
     ops
 end
 interleaved_multiply(o::ReferenceOperations,streamed)=
-    PipelineOperation[(op for phase in 0:o.phases-1 for op in interleaved_phase(o,phase,streamed))...]
+    reduce(vcat,(interleaved_phase(o,phase,streamed) for phase in 0:o.phases-1);init=PipelineOperation[])
 check_streamed(streamed)=streamed in (:A,:B) || throw(ArgumentError("the streamed operand must be :A or :B"))
 
 """
@@ -124,8 +147,8 @@ function whole_tile_schedule(;phases=1,rows=1,columns=1,copies_a=1,copies_b=1,st
     copies_a>0 && copies_b>0 || throw(ArgumentError("global copies must be positive"))
     check_streamed(streamed)
     o=ReferenceOperations(phases,rows,columns,copies_a,copies_b)
-    steady=Tuple(PipelineOperation[global_reads(o,0)...,shared_writes(o,0,0)...,PublishShared{0,0}(),
-        interleaved_multiply(o,streamed)...,ReleaseShared{0}()])
+    steady=[global_reads(o,0);shared_writes(o,0,0);PipelineOperation[PublishShared{0,0}()];
+        interleaved_multiply(o,streamed);PipelineOperation[ReleaseShared{0}()]]
     schedule=PipelineSchedule((),steady,steady,phases,rows,columns,phases,1,copies_a,copies_b)
     validate_pipeline_schedule(schedule)
     schedule
@@ -148,10 +171,10 @@ function register_ahead_schedule(;phases=1,rows=1,columns=1,copies_a=1,copies_b=
     check_streamed(streamed)
     o=ReferenceOperations(phases,rows,columns,copies_a,copies_b)
     multiply=interleaved_multiply(o,streamed)
-    prologue=(global_reads(o,0)...,shared_writes(o,0,0)...,global_reads(o,1)...,PublishShared{0,0}())
-    steady=Tuple(PipelineOperation[shared_writes(o,1,1)...,global_reads(o,2)...,multiply...,
-        SharedRendezvous(PublishShared{1,1}(),ReleaseShared{0}())])
-    schedule=PipelineSchedule(prologue,steady,Tuple(multiply),phases,rows,columns,phases,2,copies_a,copies_b)
+    prologue=[global_reads(o,0);shared_writes(o,0,0);global_reads(o,1);PipelineOperation[PublishShared{0,0}()]]
+    steady=[shared_writes(o,1,1);global_reads(o,2);multiply;
+        PipelineOperation[SharedRendezvous(PublishShared{1,1}(),ReleaseShared{0}())]]
+    schedule=PipelineSchedule(prologue,steady,multiply,phases,rows,columns,phases,2,copies_a,copies_b)
     validate_pipeline_schedule(schedule)
     schedule
 end
@@ -193,7 +216,7 @@ function reference_pipeline_schedule(;phases=2,buffers=1,rows=4,columns=4,copies
         append!(drain,matrix_updates(o,phase))
         push!(drain,FinishOperandPhase{phase,0}())
     end
-    schedule=PipelineSchedule(prologue,reference_steady(Val(buffers),o;kwargs...),Tuple(drain),
+    schedule=PipelineSchedule(prologue,reference_steady(Val(buffers),o;kwargs...),drain,
         phases,rows,columns,1,buffers,copies_a,copies_b)
     validate_pipeline_schedule(schedule)
     compiler_order ? constrain_pipeline_cadence(schedule) : schedule
@@ -211,7 +234,7 @@ function reference_prologue(o::ReferenceOperations,buffers)
     end
     published=Tuple(PublishShared{tile,tile}() for tile in 0:filled-1)
     push!(ops,filled==1 ? only(published) : SharedRendezvous(published...))
-    Tuple(ops)
+    ops
 end
 
 function reference_steady(::Val{1},o::ReferenceOperations)
@@ -233,7 +256,7 @@ function reference_steady(::Val{1},o::ReferenceOperations)
         push!(ops,FinishOperandPhase{phase,0}())
     end
     push!(ops,PublishShared{0,1}())
-    Tuple(ops)
+    ops
 end
 
 # Tensile KernelWriter.py: makeSubIterSchedule (949–985) issues half of an
@@ -270,7 +293,7 @@ function reference_steady(::Val{N},o::ReferenceOperations;loads_before_copies=2)
         push!(ops,FinishOperandPhase{phase,0}())
     end
     push!(ops,SharedRendezvous(PublishShared{ahead,ahead}(),ReleaseShared{0}()))
-    Tuple(ops)
+    ops
 end
 
 """Preserve copy/update and shared-reuse cadence using compiler-only IR operations.
@@ -296,7 +319,7 @@ function constrain_pipeline_cadence(schedule::PipelineSchedule)
         push!(ops,op)
         (release || (copy(i) && !copy(i+1)) || (shared_write(i) && !shared_write(i+1))) && boundary!()
     end
-    constrained=PipelineSchedule(schedule.prologue,Tuple(ops),schedule.drain,
+    constrained=PipelineSchedule(schedule.prologue,ops,schedule.drain,
         schedule.phases,schedule.rows,schedule.columns,schedule.operand_slots,
         schedule.shared_buffers,schedule.copies_a,schedule.copies_b)
     validate_pipeline_schedule(constrained)
@@ -336,14 +359,16 @@ function skipped(T,at,message)
     true
 end
 
-function prove_operation!(p,s,::ReadGlobal{O,C,T},tile,at) where {O,C,T}
+function prove_operation!(p,s,@nospecialize(op::ReadGlobal),tile,at)
+    O,C,T=operation_parameters(op)
     check_copy(s,O,C)
     skipped(T,at,"phantom next-tile fetch in drain") && return
     key=(O,C)
     haskey(p.global_live,key) && schedule_error("global register slot overwritten before shared store consumed it")
     p.global_live[key]=tile+T
 end
-function prove_operation!(p,s,::WriteShared{O,C,B,T},tile,at) where {O,C,B,T}
+function prove_operation!(p,s,@nospecialize(op::WriteShared),tile,at)
+    O,C,B,T=operation_parameters(op)
     check_copy(s,O,C); check_buffer(s,B)
     skipped(T,at,"next-tile store in drain") && return
     target=tile+T; buffer=physical_buffer(s.shared_buffers,tile,B)
@@ -358,7 +383,8 @@ function prove_operation!(p,s,::WriteShared{O,C,B,T},tile,at) where {O,C,B,T}
     (O,C) in done && schedule_error("duplicate shared store")
     push!(done,(O,C));delete!(p.global_live,(O,C))
 end
-function prove_operation!(p,s,::PublishShared{B,T},tile,at) where {B,T}
+function prove_operation!(p,s,@nospecialize(op::PublishShared),tile,at)
+    B,T=operation_parameters(op)
     check_buffer(s,B)
     skipped(T,at,"next-tile publish in drain") && return
     buffer=physical_buffer(s.shared_buffers,tile,B)
@@ -367,7 +393,8 @@ function prove_operation!(p,s,::PublishShared{B,T},tile,at) where {B,T}
     target==tile+T && length(done)==s.copies_a+s.copies_b || schedule_error("incomplete shared publication")
     p.published[buffer]=target;delete!(p.pending,buffer)
 end
-function prove_operation!(p,s,::LoadOperand{O,P,F,S,B},tile,at) where {O,P,F,S,B}
+function prove_operation!(p,s,@nospecialize(op::LoadOperand),tile,at)
+    O,P,F,S,B=operation_parameters(op)
     check_slot(s,S);check_buffer(s,B)
     0<=P<s.phases && 0<=F<fragment_count(s,O) || schedule_error("fragment coordinate outside tile")
     buffer=physical_buffer(s.shared_buffers,tile,B)
@@ -379,7 +406,8 @@ function prove_operation!(p,s,::LoadOperand{O,P,F,S,B},tile,at) where {O,P,F,S,B
     read in p.reads && schedule_error("duplicate operand read")
     p.fragments[key]=(tile,P);push!(p.reads,read)
 end
-function prove_operation!(p,s,::MatrixUpdate{P,I,J,S},tile,at) where {P,I,J,S}
+function prove_operation!(p,s,@nospecialize(op::MatrixUpdate),tile,at)
+    P,I,J,S=operation_parameters(op)
     check_slot(s,S)
     0<=P<s.phases && 0<=I<s.rows && 0<=J<s.columns || schedule_error("matrix product outside tile")
     get(p.fragments,(:A,S,I),(-1,-1))==(tile,P) &&
@@ -388,7 +416,8 @@ function prove_operation!(p,s,::MatrixUpdate{P,I,J,S},tile,at) where {P,I,J,S}
     product in p.products && schedule_error("duplicate matrix product")
     push!(p.products,product)
 end
-function prove_operation!(p,s,::FinishOperandPhase{P,S},tile,at) where {P,S}
+function prove_operation!(p,s,@nospecialize(op::FinishOperandPhase),tile,at)
+    P,S=operation_parameters(op)
     check_slot(s,S)
     all((tile,P,i,j) in p.products for j in 0:s.columns-1 for i in 0:s.rows-1) ||
         schedule_error("operand slot released before all matrix products consumed it")
@@ -398,7 +427,8 @@ function prove_operation!(p,s,::FinishOperandPhase{P,S},tile,at) where {P,S}
         delete!(p.fragments,key)
     end
 end
-function prove_operation!(p,s,::ReleaseShared{B},tile,at) where B
+function prove_operation!(p,s,@nospecialize(op::ReleaseShared),tile,at)
+    B=only(operation_parameters(op))
     check_buffer(s,B)
     buffer=physical_buffer(s.shared_buffers,tile,B)
     get(p.published,buffer,-1)==tile || schedule_error("release has no matching shared tile")
@@ -407,9 +437,11 @@ function prove_operation!(p,s,::ReleaseShared{B},tile,at) where B
     (buffer,tile) in p.released && schedule_error("duplicate shared release")
     push!(p.released,(buffer,tile))
 end
-function prove_operation!(p,s,::SharedRendezvous{E},tile,at) where E
-    check_rendezvous(E)
-    foreach(effect->prove_operation!(p,s,effect,tile,at),E)
+function prove_operation!(p,s,@nospecialize(op::SharedRendezvous),tile,at)
+    check_rendezvous(only(operation_parameters(op)))
+    for effect in rendezvous_effects(op)
+        prove_operation!(p,s,effect,tile,at)
+    end
 end
 # Register values may outlive their tile only for a later one: a schedule that fetches
 # further ahead than it stores (Tensile's PrefetchGlobalRead=2) carries them across.
@@ -435,11 +467,15 @@ function validate_pipeline_schedule(s::PipelineSchedule)
         schedule_error("a schedule without register prefetch has no prologue and drains through its steady state")
     for tiles in 1:2*s.shared_buffers+1
         p=PipelineProof()
-        foreach(op->prove_operation!(p,s,op,0,(;later=tiles-1,guarded=true)),s.prologue)
+        for op in s.prologue
+            prove_operation!(p,s,op,0,(;later=tiles-1,guarded=true))
+        end
         for tile in 0:tiles-1
             drain=tile==tiles-1
             at=(;later=tiles-1-tile,guarded=!drain)
-            foreach(op->prove_operation!(p,s,op,tile,at),drain ? s.drain : s.steady)
+            for op in (drain ? s.drain : s.steady)
+                prove_operation!(p,s,op,tile,at)
+            end
             prove_tile_complete(p,s,tile)
         end
         isempty(p.global_live) || schedule_error("global register values outlive the last tile")
@@ -451,33 +487,38 @@ end
 # callback closures. The matrix callback maps logical operand roles to physical
 # atom roles; no native register ownership appears in the shared schedule.
 # `buffer` maps a rotation-relative buffer to the physical one.
-emit_pipeline_operation(::CompilerBoundary,e,buffer)=:(Shaders.compiler_phase_boundary())
-emit_pipeline_operation(::ReadGlobal{O,C,T},e,buffer) where {O,C,T}=e.read_global(O,C,T)
-emit_pipeline_operation(::WriteShared{O,C,B,T},e,buffer) where {O,C,B,T}=e.write_shared(O,C,buffer(B),T)
-emit_pipeline_operation(::LoadOperand{O,P,F,S,B},e,buffer) where {O,P,F,S,B}=e.load_operand(O,P,F,S,buffer(B))
-emit_pipeline_operation(::MatrixUpdate{P,I,J,S},e,buffer) where {P,I,J,S}=e.matrix_update(P,I,J,S)
-emit_pipeline_operation(::FinishOperandPhase{P,S},e,buffer) where {P,S}=e.phase_boundary(P,S)
-emit_pipeline_operation(::Union{PublishShared,ReleaseShared,SharedRendezvous},e,buffer)=:(KI.barrier(KI.LOCAL_MEM_FENCE))
-emit_pipeline_operations(ops,e,buffer)=Expr(:block,(emit_pipeline_operation(op,e,buffer) for op in ops)...)
+emit_pipeline_operation(::CompilerBoundary,@nospecialize(e),@nospecialize(buffer))=:(Shaders.compiler_phase_boundary())
+emit_pipeline_operation(@nospecialize(op::ReadGlobal),@nospecialize(e),@nospecialize(buffer))=e.read_global(operation_parameters(op)...)
+function emit_pipeline_operation(@nospecialize(op::WriteShared),@nospecialize(e),@nospecialize(buffer))
+    O,C,B,T=operation_parameters(op)
+    e.write_shared(O,C,buffer(B),T)
+end
+function emit_pipeline_operation(@nospecialize(op::LoadOperand),@nospecialize(e),@nospecialize(buffer))
+    O,P,F,S,B=operation_parameters(op)
+    e.load_operand(O,P,F,S,buffer(B))
+end
+emit_pipeline_operation(@nospecialize(op::MatrixUpdate),@nospecialize(e),@nospecialize(buffer))=e.matrix_update(operation_parameters(op)...)
+emit_pipeline_operation(@nospecialize(op::FinishOperandPhase),@nospecialize(e),@nospecialize(buffer))=e.phase_boundary(operation_parameters(op)...)
+emit_pipeline_operation(@nospecialize(op::Union{PublishShared,ReleaseShared,SharedRendezvous}),@nospecialize(e),@nospecialize(buffer))=
+    :(KI.barrier(KI.LOCAL_MEM_FENCE))
+emit_pipeline_operations(ops,@nospecialize(e),@nospecialize(buffer))=Expr(:block,Any[emit_pipeline_operation(op,e,buffer) for op in ops]...)
 
 # How far ahead an operation's tile lies; only copies and publications name one.
-tile_offset(::PipelineOperation)=0
-tile_offset(::ReadGlobal{O,C,T}) where {O,C,T}=T
-tile_offset(::WriteShared{O,C,B,T}) where {O,C,B,T}=T
-tile_offset(::PublishShared{B,T}) where {B,T}=T
-tile_offset(::SharedRendezvous{E}) where E=maximum(tile_offset,E)
+tile_offset(@nospecialize(op::PipelineOperation))=0
+tile_offset(@nospecialize(op::Union{ReadGlobal,WriteShared,PublishShared}))=last(operation_parameters(op))
+tile_offset(@nospecialize(op::SharedRendezvous))=maximum(tile_offset,rendezvous_effects(op))
 "The farthest tile ahead the steady state copies: 0 where each tile copies only its own."
 pipeline_distance(s::PipelineSchedule)=maximum(tile_offset,s.steady;init=0)
 # Copies for a later tile, which a guarded lowering skips past the last tile.
 # Publications are not guarded: their rendezvous is a workgroup barrier.
-copy_offset(::PipelineOperation)=0
-copy_offset(op::Union{ReadGlobal,WriteShared})=tile_offset(op)
+copy_offset(@nospecialize(op::PipelineOperation))=0
+copy_offset(@nospecialize(op::Union{ReadGlobal,WriteShared}))=tile_offset(op)
 
 """Lower `ops` with each run of copies for one later tile T inside a uniform
 `if guard(T)`, so the copies of a tile past the last one are skipped. A guard known
 at generation time is `true` (the tile exists: no branch) or `false` (it does not:
 the copies are left out)."""
-function emit_guarded_operations(ops,e,buffer,guard)
+function emit_guarded_operations(ops,@nospecialize(e),@nospecialize(buffer),@nospecialize(guard))
     lowered=Any[]
     i=firstindex(ops)
     while i<=lastindex(ops)
@@ -518,7 +559,7 @@ A schedule of distance 0 ([`whole_tile_schedule`](@ref)) runs every tile through
 steady state in one loop. `expand=true` lowers Tensile's ExpandPointerSwap form
 ([`expanded_pipeline`](@ref)).
 """
-function pipeline_body(schedule::PipelineSchedule,BK::Integer,I::Type{<:Integer},emitters;expand::Bool=false)
+function pipeline_body(schedule::PipelineSchedule,BK::Integer,I::Type{<:Integer},@nospecialize(emitters);expand::Bool=false)
     0<BK<=typemax(I) || throw(ArgumentError("pipeline K tile must fit the index type"))
     validate_pipeline_schedule(schedule)
     n=schedule.shared_buffers
@@ -584,7 +625,7 @@ uniform branch. The `span` or fewer tiles left after it lower by their count, ea
 its constant buffer: steady tiles whose copies past the last tile are left out (Tensile's
 NoGlobalLoadLoop), then the drain (its NoLoadLoop).
 """
-function expanded_pipeline(schedule::PipelineSchedule,BK::Integer,I::Type{<:Integer},emitters)
+function expanded_pipeline(schedule::PipelineSchedule,BK::Integer,I::Type{<:Integer},@nospecialize(emitters))
     n=schedule.shared_buffers; span=max(pipeline_distance(schedule),n)
     constant(j)=b->physical_buffer(n,j,b,I)
     advance=:(k0+=$I($BK))
@@ -624,7 +665,7 @@ TFLOPS at 2304x4096x576 on a 7900 XTX). Then every workgroup runs the [`Residue`
 tile, if K has one, once (Tensile's tail loop, KernelWriter.py 3311). Each edge copy's
 addresses are set up where it runs, not hoisted with the interior ones.
 """
-function guarded_pipeline_body(schedule::PipelineSchedule,BK::Integer,I::Type{<:Integer},lowering)
+function guarded_pipeline_body(schedule::PipelineSchedule,BK::Integer,I::Type{<:Integer},@nospecialize(lowering))
     validate_pipeline_schedule(schedule)
     pipeline_distance(schedule)==0 && schedule.shared_buffers==1 ||
         throw(ArgumentError("guarded copies lower only one-buffer schedules without register prefetch"))

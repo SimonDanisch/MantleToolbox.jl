@@ -66,6 +66,7 @@ loads address physical buffer `b` at `shared_offset(op, b)` storage vectors, and
 successor reuses its operand slot ends at a compiler phase boundary.
 """
 function pipeline_emitters(cfg, schedule, copies, body::MultiplyBody, shared_offset, source_k)
+    @nospecialize
     I = params(cfg).I
     reuses_slots = schedule.operand_slots < schedule.phases
     (; read_global = (op, copy, tile) -> quote
@@ -110,6 +111,8 @@ and epilogue from its tiled MMA (a Config's atoms or mapped matrix memory operat
 vectors; `SO`: the output reuses the shared tiles; `TA`/`TB` the operand element types.
 """
 function gemm_body(P, UA, UB, VC, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT)
+    # Generation time: compiled once, not once per plan or Config type.
+    @nospecialize
     cfg = plan_config(P)
     p = params(cfg); AT = p.AT; I = p.I
     STM, STN, KA = p.STM, p.STN, p.KA

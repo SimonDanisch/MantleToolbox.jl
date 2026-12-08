@@ -35,7 +35,7 @@ function cpu()
     end
     @testset "Pipeline schedule dependencies" begin
         s=MB.reference_pipeline_schedule()
-        @test isbitstype(typeof(s))
+        @test s.steady isa Vector{MB.PipelineOperation}
         @test MB.validate_pipeline_schedule(s)
         @test count(x->x isa MB.CompilerBoundary,s.steady)==21
         unconstrained=MB.reference_pipeline_schedule(compiler_order=false)
@@ -90,6 +90,27 @@ function cpu()
             @test length(filter(x->first(x)===:phase_end,events))==2tiles
         end
         @test_throws ArgumentError MB.pipeline_body(s,0,Int32,emitters)
+    end
+    # A Config's schedule was a tuple of its operations' singleton types, a new type per
+    # tile shape, and its validation and lowering compiled per shape: 12 s of the 26 s the
+    # first kernel generator of a 32-phase OuterProduct tile took, 2-3 s for any other
+    # Config (2026-12-08). A new shape now compiles none of the code per operation.
+    @testset "Schedules of new shapes compile no new per-operation code" begin
+        emitters=(read_global=(op,c,t)->nothing,write_shared=(op,c,b,t)->nothing,
+            load_operand=(op,p,f,slot,b)->nothing,matrix_update=(p,i,j,slot)->nothing,phase_boundary=(p,slot)->nothing)
+        instances(f)=sum(m->count(!isnothing,Base.specializations(m)),methods(f))
+        functions=(MB.prove_operation!,MB.emit_pipeline_operation,MB.tile_offset,MB.copy_offset,
+                   MB.reads_global,MB.writes_shared,MB.releases_shared,MB.publishes_shared)
+        lower(s)=MB.pipeline_body(s,16,Int32,emitters;expand=s.shared_buffers==2 && MB.pipeline_distance(s)==2)
+        lower(MB.reference_pipeline_schedule(phases=3,rows=2,columns=3,copies_a=2,copies_b=3))
+        lower(MB.whole_tile_schedule(phases=2,rows=3,columns=2,copies_a=3,copies_b=1))
+        lower(MB.register_ahead_schedule(phases=2,rows=2,columns=2,copies_a=1,copies_b=2))
+        before=map(instances,functions)
+        lower(MB.reference_pipeline_schedule(phases=7,rows=3,columns=2,copies_a=5,copies_b=1))
+        lower(MB.reference_pipeline_schedule(phases=5,buffers=3,rows=1,columns=4,copies_a=2,copies_b=6))
+        lower(MB.whole_tile_schedule(phases=9,rows=4,columns=1,copies_a=7,copies_b=2,streamed=:A))
+        lower(MB.register_ahead_schedule(phases=6,rows=1,columns=3,copies_a=4,copies_b=4))
+        @test map(instances,functions)==before
     end
 end
 end

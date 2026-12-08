@@ -124,7 +124,6 @@ function cpu()
             raw=ring(N;phases,rows,columns)
             copies=rows+columns
             @test MB.validate_pipeline_schedule(s)
-            @test isbitstype(typeof(s))
             @test MB.pipeline_distance(s)==N-1
             @test filter(x->!(x isa MB.CompilerBoundary),s.steady)==raw.steady
             # The prologue stores tiles 0 to N-2 into buffers 0 to N-2 and publishes them at once.
@@ -134,7 +133,7 @@ function cpu()
             # Each tile copies tile t+N-1 into the buffer the previous rendezvous released, and
             # its one rendezvous publishes that buffer and releases the current one.
             @test filter(x->x isa Union{MB.PublishShared,MB.ReleaseShared,MB.SharedRendezvous},s.steady)==
-                (MB.SharedRendezvous(MB.PublishShared{N-1,N-1}(),MB.ReleaseShared{0}()),)
+                [MB.SharedRendezvous(MB.PublishShared{N-1,N-1}(),MB.ReleaseShared{0}())]
             @test count(x->x isa (MB.ReadGlobal{O,C,N-1} where {O,C}),raw.steady)==copies
             @test count(x->x isa (MB.WriteShared{O,C,N-1,N-1} where {O,C}),raw.steady)==copies
             @test count(x->x isa MB.MatrixUpdate,raw.steady)==phases*rows*columns

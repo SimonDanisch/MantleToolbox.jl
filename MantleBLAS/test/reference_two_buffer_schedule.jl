@@ -27,7 +27,7 @@ function expected_steady()
     append!(ops,[MB.MatrixUpdate{1,q%4,q÷4,0}() for q in 0:15])
     push!(ops,MB.FinishOperandPhase{1,0}())
     push!(ops,MB.SharedRendezvous{(MB.PublishShared{1,1}(),MB.ReleaseShared{0}())}())
-    Tuple(ops)
+    ops
 end
 
 # Independent host execution of logical fragment dataflow through rotating
@@ -128,10 +128,9 @@ function cpu()
         @test filter(x->!(x isa MB.CompilerBoundary),s.steady)==raw.steady
         @test MB.validate_pipeline_schedule(s)
         @test (s.phases,s.operand_slots,s.shared_buffers)==(2,1,2)
-        @test isbitstype(typeof(s))
         # One workgroup rendezvous per tile, carrying both shared effects.
         rendezvous=filter(x->x isa Union{MB.PublishShared,MB.ReleaseShared,MB.SharedRendezvous},s.steady)
-        @test rendezvous==(MB.SharedRendezvous(MB.PublishShared{1,1}(),MB.ReleaseShared{0}()),)
+        @test rendezvous==[MB.SharedRendezvous(MB.PublishShared{1,1}(),MB.ReleaseShared{0}())]
         @test s.prologue[end]===MB.PublishShared{0,0}()
         @test all(x->x isa Union{MB.LoadOperand,MB.MatrixUpdate,MB.FinishOperandPhase},s.drain)
         @test count(x->x isa MB.MatrixUpdate,s.steady)==count(x->x isa MB.MatrixUpdate,s.drain)==32

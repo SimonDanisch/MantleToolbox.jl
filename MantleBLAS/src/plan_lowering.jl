@@ -216,6 +216,7 @@ end
 # `access` the BlockAccess of the blocks the program copies, which a guarded copy alone
 # lowers past Interior.
 function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI=Int64, access::BlockAccess=Interior())
+    @nospecialize
     cfg=plan_config(plan); I=params(cfg).I; sw=sharedwidth(cfg)
     copy=op===:A ? plan.copy_a : plan.copy_b
     lowers(copy_bounds(copy),access) ||
