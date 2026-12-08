@@ -50,14 +50,22 @@ function config_guarded(cfg, op, X, xo, strides, origin, extent)
     got = eltype(X)[]; want = eltype(X)[]
     for tid in 0:MB.wgsize(cfg)-1
         v, c = Base.invokelatest(f, X, I(xo), I.(strides)..., I(origin[1]), I(extent[1]), I(extent[2]), I(origin[2]), I(tid))
-        for rep in 0:reps-1, j in 0:3
-            push!(got, v[rep+1][j+1].value)
-            r, k = c[2rep+1] + (vd === :r ? j : 0), c[2rep+2] + (vd === :k ? j : 0)
-            push!(want, expected(X, xo, strides, origin, extent, r, k))
+        for rep in 0:reps-1
+            values = stage_elements(eltype(X), v[rep+1])
+            for j in 0:length(values)-1
+                push!(got, values[j+1])
+                r, k = c[2rep+1] + (vd === :r ? j : 0), c[2rep+2] + (vd === :k ? j : 0)
+                push!(want, expected(X, xo, strides, origin, extent, r, k))
+            end
         end
     end
     got, want
 end
+
+"A shared vector's elements: four staged values, or eight halves packed two per word."
+stage_elements(::Type{T}, v::NTuple{4,VecElement{T}}) where {T} = [x.value for x in v]
+stage_elements(::Type{Float16}, v::NTuple{4,VecElement{UInt32}}) =
+    [reinterpret(Float16, UInt16((w.value >> s) & 0xffff)) for w in v for s in (0, 16)]
 
 "The same for a plan's guarded copy program, at the coordinates its copy map names."
 function plan_guarded(p, op, X, xo, strides, origin, extent)
@@ -151,6 +159,15 @@ function cpu()
                     got, want = plan_guarded(p, op, X, 5, strides, origin, extent)
                     @test got == want
                 end
+            end
+        end
+        # A guarded fp16 tile whose shared vectors pack eight halves into four words.
+        packed = MB.Config{MB.Cooperative{16,16,16},2,4,2,2,4,(1,1),false,8,Int32,MB.Pipeline{1,true,true}}
+        @test MB.packed_staging(packed) && MB.sharedwidth(packed) == 8
+        for op in (:A, :B)
+            residues(Float16, op === :A ? MB.bm(packed) : MB.bn(packed), MB.bk(packed)) do X, strides, origin, extent
+                got, want = config_guarded(packed, op, X, 5, strides, origin, extent)
+                @test got == want
             end
         end
         # The guarded reference recipes: four halves per copy, or eight packed in pairs.

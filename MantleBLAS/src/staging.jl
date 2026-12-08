@@ -128,7 +128,7 @@ end
     T = stagingtype(cfg)
     a = gather4(T, X, origin, source, c, step, residue, runtime)
     sharedwidth(cfg) == 4 && return a
-    packstage(a, gather4(T, X, origin, source, map((x, s) -> x + oftype(x, 4) * s, c, step), residue, runtime))
+    packstage(a, gather4(T, X, origin, source, map((x, s) -> x + oftype(x, 4) * s, c, step), step, residue, runtime))
 end
 @inline packstage(a, b) = (packhalves(a[1].value,a[2].value), packhalves(a[3].value,a[4].value),
                            packhalves(b[1].value,b[2].value), packhalves(b[3].value,b[4].value))
