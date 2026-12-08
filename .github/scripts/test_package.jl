@@ -12,11 +12,10 @@ const TEST_ARTIFACTS = Dict(
 
 package = only(ARGS)
 Pkg.instantiate(; allow_autoprecomp=false)
+# Loaded before any package initializes Vulkan, Lavapipe_jll adds its software
+# driver: the headless runner's only device, so the suites' default device.
 using Lavapipe_jll
-
-# Use the bundled driver before any package can initialize Vulkan.
-ENV["VK_DRIVER_FILES"] = Lavapipe_jll.lvp_icd
-println("Lavapipe_jll ", pkgversion(Lavapipe_jll), " ICD ", ENV["VK_DRIVER_FILES"])
+println("Lavapipe_jll ", pkgversion(Lavapipe_jll))
 
 for name in get(TEST_ARTIFACTS, package, String[])
     ensure_artifact_installed(name, joinpath(package, "Artifacts.toml"))
