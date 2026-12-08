@@ -314,8 +314,6 @@ function splitsfor(cfg::Type{C}, caps, M, N, K) where {C<:Config}
     return clamp(min(cld(target, t), blocks ÷ 4), 1, 8)
 end
 
-const CHOSEN = Dict{Any,Any}()
-
 function guardedconfig(cfg)
     p = params(cfg)
     Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,p.PAD,false,p.G,p.I,guarded_pipeline(p.PIPE)}
@@ -554,11 +552,10 @@ function defaultexecution(dev,C,A,B,M,N,K; α=1f0,β=0f0,bias=nothing,epi=identi
         planned = defaultplans(dev, eltype(A), eltype(B), eltype(C), layouts)
         planned === nothing || return select_plan_ranking(dev,C,A,B,M,N,K,planned;α,β,bias,epi)
     end
-    return get!(CHOSEN, (:gemm_execution_policy, objectid(dev), M, N, K, eltype(A), eltype(B), eltype(C), objectid(ranking), guarded_output, layouts)) do
-        caps = Mantle.caps(dev)
-        chooseexecution(caps, M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking, layouts, guarded_output,
-                        workgroup_bound_supported=supports_workgroup_bound(dev))
-    end
+    # Selection costs under 2 µs (candidate tables derived once per signature), so every
+    # call selects; nothing is cached per device.
+    return chooseexecution(Mantle.caps(dev), M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking, layouts,
+                           guarded_output, workgroup_bound_supported=supports_workgroup_bound(dev))
 end
 
 """

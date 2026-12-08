@@ -53,8 +53,8 @@ function prepare_execution(choice::ExecutionChoice{R},dev,C,A,B,M,N,K;β=0f0) wh
     ExecutionChoice{R,typeof(proof)}(choice.config,choice.splits,choice.workgroup_bound,proof)
 end
 
-# Uses TUNED.lock. Keeping this separate preserves the existing Config-only
-# CHOSEN fast path and prevents exact proofs being reused under its coarse key.
+# Uses TUNED.lock. Kept apart from Config selection so exact proofs are never reused
+# under a coarser key.
 const PLAN_RANKED=(devices=WeakKeyDict{Mantle.Device,Dict{Any,ExecutionChoice}}(),)
 function select_plan_ranking(dev,C,A,B,M,N,K,ranking;α=1f0,β=0f0,bias=nothing,epi=identity)
     Mantle.refuseretired(dev)
