@@ -210,7 +210,7 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyA
     name(x) = Symbol(op, mode, access_tag(access), x)
     base = name(:base); origin = copy_origin(address, xo, r0, xr)
     tile = (; cfg, I, AI = index_type(address), Tg, address, X, xo, xr, xk, r0, RT, vd, vec, V,
-            origin, base, rowbase = name(:rowbase), last = name(:last))
+            origin, base, last = name(:last))
     push!(setup.args, block_setup(access, tile))
     for rep in 0:nv ÷ WG - 1
         si, gb, rr, kk, v, lo = (name(Symbol(x, rep)) for x in (:si, :gb, :rr, :kk, :v, :lo))
@@ -223,9 +223,9 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyA
             $kk = $(vd === :k ? :(vk * $I($V)) : :vk)
             $si = $(vd === :k ? shared_index(layout, (:($I(1)),), (:(vr * $I($LD)), :(vk * $I($W)))) :
                                 shared_index(layout, (:($I(1)),), (:(vk * $I($LD)), :(vr * $I($W)))))
-            $gb = $xo + ($r0 + $rr) * $xr + $kk * $xk
+            $gb = $xo + ($r0 + $(lane_row(access, tile, rr))) * $xr + $kk * $xk
             # the 16-byte path: this lane's byte offset from the uniform base
-            $lo = $(lane_offset(address, lane_elements(address, ((rr, xr), (kk, xk))), sizeof(Tg)))
+            $lo = $(lane_offset(address, lane_elements(address, ((lane_row(access, tile, rr), xr), (kk, xk))), sizeof(Tg)))
         end)
         load = staged_fetch(access, (; tile..., g = :($gb + kf * $xk), vstep = vd === :k ? xk : xr, kk, lo))
         push!(fetches, :($v = $load))
@@ -235,22 +235,23 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyA
     return (; setup, fetches = Tuple(fetches), stores = Tuple(stores))
 end
 
+# A shifted block's access in one row of the operand (a 16-byte vector, or elements along
+# K) clamps that row once, in the lane's setup, as Tensile's `graShift` clamps a load's
+# free-dimension offset: to the operand's last row, or the first row of its last whole
+# vector of rows; its K loop then fetches as an interior block does. A gather along rows
+# clamps each element instead ([`staged_fetch`](@ref)).
+rowwise(t) = t.vec || t.vd === :k
+lane_row(::Union{Interior,Residue}, t, rr) = rr
+lane_row(::Shifted, t, rr) = rowwise(t) ?
+    :(min($(t.r0) + $rr, $(t.RT) - $(t.I)($(t.vec && t.vd === :r ? t.V : 1))) - $(t.r0)) : rr
+
 # What a block access sets up once per tile, before its K loop, besides the lanes'
-# coordinates: an interior block's wide copies their uniform base, a shifted block the
-# clamp of its accesses, the operand's last element (element loads) or the offset of its
-# last whole vector from the tile's row origin.
+# coordinates: a wide copy its uniform base, a shifted gather along rows the operand's last
+# element.
 block_setup(::Interior, t) = t.vec ? copy_base(t.address, t.base, t.X, t.origin) : nothing
 block_setup(::Residue, t) = nothing
-function block_setup(::Shifted, t)
-    I = t.I
-    t.vec || return :($(t.last) = $(t.xo) + ($(t.RT) - $I(1)) * $(t.xr) + (K - $I(1)) * $(t.xk))
-    rows, ks = t.vd === :r ? (:($(t.RT) - $(t.r0) - $I($(t.V))), :(K - $I(1))) :
-                             (:($(t.RT) - $(t.r0) - $I(1)), :(K - $I($(t.V))))
-    quote
-        $(t.rowbase) = pointer($(t.X), $(t.origin))
-        $(t.last) = $(shifted_last(t.address, rows, ks, t.xr, t.xk, sizeof(t.Tg)))
-    end
-end
+block_setup(::Shifted, t) = rowwise(t) ? block_setup(Interior(), t) :
+    :($(t.last) = $(t.xo) + ($(t.RT) - $(t.I)(1)) * $(t.xr) + (K - $(t.I)(1)) * $(t.xk))
 
 # One fetch of a block: `g` the first element's index, `vstep` the stride along the shared
 # vector, `kk` its K coordinate in the block, `lo` the lane's byte offset.
@@ -261,8 +262,7 @@ function staged_fetch(::Interior, f)
     load = prefetch_staging(f.cfg) ? :readonly16 : :load16
     :(stagevectors($(f.cfg), $(f.Tg), $load($(copy_pointer(f.address, f.base, f.X, f.origin, (:kf, f.xk), (), f.lo, sizeof(f.Tg))))))
 end
-staged_fetch(::Shifted, f) = f.vec ?
-    :(stagevectors($(f.cfg), $(f.Tg), load16($(shifted_pointer(f.address, f.rowbase, (:kf, f.xk), (), f.lo, sizeof(f.Tg), f.last))))) :
+staged_fetch(::Shifted, f) = rowwise(f) ? staged_fetch(Interior(), f) :
     :(gatherstage($(f.cfg), $(f.X), $(f.g), $(f.vstep), $(f.last)))
 # From the block's origin, element (r0, kf); its K predicate: the vector's first K value
 # (a wide vector along K lies wholly before or past K, the host proved K a multiple of it).

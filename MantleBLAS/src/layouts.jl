@@ -592,8 +592,8 @@ copy_bounds(exact::Bool) = exact ? Unguarded() : Guarded()
 The K blocks a guarded copy lowers for, after Tensile's kernels (KernelWriterAssembly.py),
 which keep every edge test out of the unrolled loop. [`Interior`](@ref): a block of a tile
 inside the operand, read as an exact copy. [`Shifted`](@ref): a whole K block of a tile at
-the M or N edge; every access is moved back inside the operand, the last element or vector
-it has (`graShift`'s clamp of the free-dimension offsets, once per tile), so it reads the
+the M or N edge; every access is moved back inside the operand (`graShift`'s clamp of the
+free-dimension offsets, once per tile where an access lies in one row), so it reads the
 operand and nothing tests it. What a shifted access reads only reaches rows or columns of C
 that the edge epilogue drops. [`Residue`](@ref): the final K block, partly past K; each
 access is a `Shaders.bounded_load` from the block's origin, its K predicate folded into the
