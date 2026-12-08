@@ -130,7 +130,7 @@ function operand_copy_plan(cfg, op, Tg; order=vecdim(cfg,Val(op)))
     vectors=shared_layout(cfg,Val(op))
     count(==(1),layout_stride(vectors))==1 || throw(UnsupportedPlan("shared rows one vector apart are no element layout"))
     destination=downcast(vectors,sharedwidth(cfg))
-    CopyPlan(coverage,source,destination,GlobalLoad(V;alignment_bytes=16))
+    CopyPlan(coverage,source,destination,GlobalLoad(V;alignment_bytes=16,bounds=copy_bounds(params(cfg).EXACT)))
 end
 
 """A runnable plan for the existing matrix atom, with independently chosen copy ownership.
@@ -209,7 +209,8 @@ function reference_plan(depth,buffers,group,stagger,exact,swizzled_b)
     # copies, with each copy's delta in its own uniform base, as Tensile does: 2 instead
     # of 8 vector address operations per tile, +0.7% at 1024x1024x4096 on gfx1151.
     repetitions=buffers==2 || depth==16 ? UniformRepetitions() : LaneRepetitions()
-    load=GlobalLoad(width;alignment_bytes=2width,repetitions)
+    bounds=copy_bounds(exact)
+    load=GlobalLoad(width;alignment_bytes=2width,repetitions,bounds)
     # Shared memory, not registers, interleaves the K16 tile's A pairs: 16 single-element
     # stores replaced 12 v_mov_b16 and 5 stores per tile, +1.6% at 1024x1024x4096 and +1.9%
     # at 1024^3 on gfx1151, where the loop runs at the speed of its VALU work (16 extra
@@ -220,7 +221,7 @@ function reference_plan(depth,buffers,group,stagger,exact,swizzled_b)
     # A swizzle that moves rows' units differently per repetition leaves no uniform
     # repetition offset: such a B addresses its repetitions per lane.
     uniform_repetitions(b,sharedwidth(cfg)) ||
-        (b=CopyPlan(bownership,base.copy_b.source,shared_b,GlobalLoad(width;alignment_bytes=2width)))
+        (b=CopyPlan(bownership,base.copy_b.source,shared_b,GlobalLoad(width;alignment_bytes=2width,bounds)))
     extents=(storage_extent(shared_a),storage_extent(shared_b))
     GemmPlan(cfg,a,b;matrix=mma,
         pipeline=PipelinePlan(buffers=buffers,phases=depth÷16,operand_slots=1,prefetch=exact),

@@ -63,18 +63,55 @@ end
 copy_pointer(::BlockBase{AI}, base, X, origin, advance, deltas, lane, bytes) where {AI} =
     :(pointer($X, +($origin, $(uniform_terms(AI, (advance, deltas...))...))) + $lane)
 
+# A [`Shifted`](@ref) block's wide copies: the byte offset from the tile's row origin
+# `rowbase` (its K advance and repetition delta included) at most `last`, the offset of
+# the operand's last whole vector (`shifted_last`). The host's proof for `UniformBase`
+# keeps the sum in 32 bits.
+function shifted_pointer(::UniformBase{AI}, rowbase, advance, deltas, lane, bytes, last) where {AI}
+    k, stride = advance
+    terms = [lane; :(($k % UInt32) * ($stride % UInt32) * UInt32($bytes));
+             [:(($(d) * $AI($bytes)) % UInt32) for d in uniform_terms(AI, deltas)]]
+    :($rowbase + min(+($(terms...)), $last))
+end
+shifted_pointer(::BlockBase{AI}, rowbase, advance, deltas, lane, bytes, last) where {AI} =
+    :($rowbase + min(+($lane, $([:($t * $AI($bytes)) for t in uniform_terms(AI, (advance, deltas...))]...)), $last))
+"""The byte offset, from a tile's row origin, of the last whole vector of the operand: `rows`
+rows and `ks` K values past the origin, strides `xr`, `xk`, in the copy's offset type."""
+shifted_last(::UniformBase{AI}, rows, ks, xr, xk, bytes) where {AI} =
+    :(unsigned_limit(($AI($rows) * $AI($xr) + $AI($ks) * $AI($xk)) * $AI($bytes)))
+shifted_last(::BlockBase{AI}, rows, ks, xr, xk, bytes) where {AI} =
+    :(($AI($rows) * $AI($xr) + $AI($ks) * $AI($xk)) * $AI($bytes))
+
 # ── staging: global -> registers -> shared ───────────────────────────────────
 
 "Four elements of `X` from `x0` on, `xs` apart, as one shared vector of `T`."
 @inline gather4(::Type{T}, X, x0, xs) where {T} =
     @inbounds (VecElement(T(X[x0])), VecElement(T(X[x0 + xs])),
                VecElement(T(X[x0 + 2xs])), VecElement(T(X[x0 + 3xs])))
+"The same of a [`Shifted`](@ref) block: each element index at most `last`, X's last element."
+@inline gather4(::Type{T}, X, x0, xs, last) where {T} =
+    @inbounds (VecElement(T(X[min(x0, last)])), VecElement(T(X[min(x0 + xs, last)])),
+               VecElement(T(X[min(x0 + 2xs, last)])), VecElement(T(X[min(x0 + 3xs, last)])))
+"""The same of a [`Residue`](@ref) block: element `d` the `Tg` at byte offset `o + d*os` from
+the block's origin `base`, zero where its K coordinate `k + d*ks` is at or past `left`, the K
+the block has; `limit` is the block's byte limit ([`residue_limit`](@ref))."""
+@inline gather4(::Type{T}, ::Type{Tg}, base, o, os, k, ks, left, limit) where {T,Tg} =
+    ntuple(d -> VecElement(T(Shaders.bounded_load(Tg, base,
+        ifelse(k + oftype(k, d - 1) * ks < left, o + UInt32(d - 1) * os, OUTSIDE), limit))), Val(4))
 
-"""Four elements of a guarded copy as one shared vector of `T`: tile coordinates `c`,
-`c + step`, ... through [`predicated_load`](@ref), zero outside `residue`."""
-@inline gather4(::Type{T}, X, origin, source, c, step, residue, runtime) where {T} =
-    ntuple(d -> VecElement(predicated_load(T, X, origin, source,
-                                           map((x, s) -> x + oftype(x, d - 1) * s, c, step), residue, runtime)), Val(4))
+"""
+    residue_limit(rows, ks, xr, xk, bytes)
+
+The byte limit of a [`Residue`](@ref) block's bounded loads: from the block's origin to the
+operand's last element, `rows` rows and `ks` K values on (each at least one), strides `xr`,
+`xk`, in the type of the address arithmetic. A buffer resource holds 32 bits, so a longer
+span is cut to `typemax(UInt32)`, past every 32-bit offset (Tensile's 64-bit shadow limit);
+an `Int32` span is one the host proved to fit.
+"""
+@inline residue_limit(rows::AI, ks::AI, xr::AI, xk::AI, bytes) where {AI} =
+    unsigned_limit(((rows - one(AI)) * xr + (ks - one(AI)) * xk + one(AI)) * AI(bytes))
+@inline unsigned_limit(span::Int64) = min(span, Int64(typemax(UInt32))) % UInt32
+@inline unsigned_limit(span::Int32) = span % UInt32
 
 "Sixteen bytes at element `i` of `X` as four words: one wide load (SPIR-V vectors stop at 4)."
 @inline vload16(X, i) = load16(pointer(X, i))
@@ -123,18 +160,25 @@ end
     sharedwidth(cfg) == 4 && return a
     packstage(a, gather4(T, X, x0 + 4xs, xs))
 end
-"The same of a guarded copy: from tile coordinate `c` on, `step` apart, zero outside `residue`."
-@inline function gatherstage(cfg, X, origin, source, c, step, residue, runtime)
+"The same of a [`Shifted`](@ref) block: each element index at most `last`."
+@inline function gatherstage(cfg, X, x0, xs, last)
     T = stagingtype(cfg)
-    a = gather4(T, X, origin, source, c, step, residue, runtime)
+    a = gather4(T, X, x0, xs, last)
     sharedwidth(cfg) == 4 && return a
-    packstage(a, gather4(T, X, origin, source, map((x, s) -> x + oftype(x, 4) * s, c, step), step, residue, runtime))
+    packstage(a, gather4(T, X, x0 + 4xs, xs, last))
+end
+"The same of a [`Residue`](@ref) block (the residue `gather4`'s arguments)."
+@inline function gatherstage(cfg, ::Type{Tg}, base, o, os, k, ks, left, limit) where {Tg}
+    T = stagingtype(cfg)
+    a = gather4(T, Tg, base, o, os, k, ks, left, limit)
+    sharedwidth(cfg) == 4 && return a
+    packstage(a, gather4(T, Tg, base, o + UInt32(4) * os, os, k + oftype(k, 4) * ks, ks, left, limit))
 end
 @inline packstage(a, b) = (packhalves(a[1].value,a[2].value), packhalves(a[3].value,a[4].value),
                            packhalves(b[1].value,b[2].value), packhalves(b[3].value,b[4].value))
 
 """
-    staging(cfg, op, cont, mode, Tg, address) -> (; setup, fetches, stores)
+    staging(cfg, op, cont, mode, Tg, address, access = Interior()) -> (; setup, fetches, stores)
 
 The staging of operand `op`'s R x BK block as a copy program: `setup` (once, before the
 K loop: each pass's shared index and global base), and per copy (one pass of the
@@ -144,12 +188,13 @@ and `stores` (registers into shared, at buffer offset `off`) expressions.
 Element (r, k) of `X` is at `xo + r*xr + k*xk`. Consecutive lanes walk the operand's
 contiguous dimension `cont`; a shared vector holds four or eight elements along the atom's
 `vecdim`. `mode` is `:vec` (host-checked alignment, contiguous dimension = vecdim: a
-lane loads 16 bytes at once and stores them as consecutive shared vectors), `:plain`
-(element loads, no guards) or `:guarded` (element loads predicated by the operand's
-residue, [`predicated_load`](@ref): zero past the edges, without a branch). The
-16-byte loads address the operand as the [`CopyAddress`](@ref) `address` says.
+lane loads 16 bytes at once and stores them as consecutive shared vectors) or `:plain`
+(element loads). `access` is the [`BlockAccess`](@ref) of the blocks the program copies:
+an interior one's loads are unguarded, a shifted one's stay inside the operand, a residue
+one's are bounded and read zero past K. The 16-byte loads address the operand as the
+[`CopyAddress`](@ref) `address` says.
 """
-function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyAddress)
+function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyAddress, access::BlockAccess=Interior())
     vec = mode === :vec
     p = params(cfg); AT = p.AT; I = p.I
     R = op === :A ? bm(cfg) : bn(cfg); BK = bk(cfg); WG = wgsize(cfg)
@@ -162,10 +207,13 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyA
     nv = nr * nk
     @assert nv % WG == 0 "staging $nv loads over $WG lanes"
     setup = quote end; fetches = Expr[]; stores = Expr[]
-    base = Symbol(op, mode, :base); origin = copy_origin(address, xo, r0, xr)
-    vec && push!(setup.args, copy_base(address, base, X, origin))
+    name(x) = Symbol(op, mode, access_tag(access), x)
+    base = name(:base); origin = copy_origin(address, xo, r0, xr)
+    tile = (; cfg, I, AI = index_type(address), Tg, address, X, xo, xr, xk, r0, RT, vd, vec, V,
+            origin, base, rowbase = name(:rowbase), last = name(:last))
+    push!(setup.args, block_setup(access, tile))
     for rep in 0:nv ÷ WG - 1
-        si, gb, rr, kk, v, lo = (Symbol(op, mode, x, rep) for x in (:si, :gb, :rr, :kk, :v, :lo))
+        si, gb, rr, kk, v, lo = (name(Symbol(x, rep)) for x in (:si, :gb, :rr, :kk, :v, :lo))
         fastr = cont === :r
         coords = fastr ? :((vr, vk) = splitidx(tid + $I($(rep * WG)), Val($nr))) :
                          :((vk, vr) = splitidx(tid + $I($(rep * WG)), Val($nk)))
@@ -179,26 +227,53 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyA
             # the 16-byte path: this lane's byte offset from the uniform base
             $lo = $(lane_offset(address, lane_elements(address, ((rr, xr), (kk, xk))), sizeof(Tg)))
         end)
-        g = :($gb + kf * $xk)
-        vstep = vd === :k ? xk : xr
-        load = if vec
-            # A uniform base and a lane byte offset (the Tensile port's addressing): an
-            # element index per lane made the compiler redo 64-bit address math each block.
-            load = prefetch_staging(cfg) ? :readonly16 : :load16
-            :(stagevectors($cfg, $Tg, $load($(copy_pointer(address, base, X, origin, (:kf, xk), (), lo, sizeof(Tg))))))
-        elseif mode === :plain
-            :(gatherstage($cfg, $X, $g, $vstep))
-        else
-            # The operand tile from (r0, kf) on, its residue the operand's rows and K left.
-            step = vd === :k ? :(($I(0), $I(1))) : :(($I(1), $I(0)))
-            :(gatherstage($cfg, $X, $xo + $r0 * $xr + kf * $xk, $(operand_source((R, BK))), ($rr, $kk), $step,
-                          ($RT - $r0, K - kf), ($xr, $xk)))
-        end
+        load = staged_fetch(access, (; tile..., g = :($gb + kf * $xk), vstep = vd === :k ? xk : xr, kk, lo))
         push!(fetches, :($v = $load))
         push!(stores, vec ? Expr(:block, (:(@inbounds $s[$si + off + $I($(w - 1))] = $v[$w]) for w in 1:W)...) :
                             :(@inbounds $s[$si + off] = $v))
     end
     return (; setup, fetches = Tuple(fetches), stores = Tuple(stores))
+end
+
+# What a block access sets up once per tile, before its K loop, besides the lanes'
+# coordinates: an interior block's wide copies their uniform base, a shifted block the
+# clamp of its accesses, the operand's last element (element loads) or the offset of its
+# last whole vector from the tile's row origin.
+block_setup(::Interior, t) = t.vec ? copy_base(t.address, t.base, t.X, t.origin) : nothing
+block_setup(::Residue, t) = nothing
+function block_setup(::Shifted, t)
+    I = t.I
+    t.vec || return :($(t.last) = $(t.xo) + ($(t.RT) - $I(1)) * $(t.xr) + (K - $I(1)) * $(t.xk))
+    rows, ks = t.vd === :r ? (:($(t.RT) - $(t.r0) - $I($(t.V))), :(K - $I(1))) :
+                             (:($(t.RT) - $(t.r0) - $I(1)), :(K - $I($(t.V))))
+    quote
+        $(t.rowbase) = pointer($(t.X), $(t.origin))
+        $(t.last) = $(shifted_last(t.address, rows, ks, t.xr, t.xk, sizeof(t.Tg)))
+    end
+end
+
+# One fetch of a block: `g` the first element's index, `vstep` the stride along the shared
+# vector, `kk` its K coordinate in the block, `lo` the lane's byte offset.
+function staged_fetch(::Interior, f)
+    f.vec || return :(gatherstage($(f.cfg), $(f.X), $(f.g), $(f.vstep)))
+    # A uniform base and a lane byte offset (the Tensile port's addressing): an
+    # element index per lane made the compiler redo 64-bit address math each block.
+    load = prefetch_staging(f.cfg) ? :readonly16 : :load16
+    :(stagevectors($(f.cfg), $(f.Tg), $load($(copy_pointer(f.address, f.base, f.X, f.origin, (:kf, f.xk), (), f.lo, sizeof(f.Tg))))))
+end
+staged_fetch(::Shifted, f) = f.vec ?
+    :(stagevectors($(f.cfg), $(f.Tg), load16($(shifted_pointer(f.address, f.rowbase, (:kf, f.xk), (), f.lo, sizeof(f.Tg), f.last))))) :
+    :(gatherstage($(f.cfg), $(f.X), $(f.g), $(f.vstep), $(f.last)))
+# From the block's origin, element (r0, kf); its K predicate: the vector's first K value
+# (a wide vector along K lies wholly before or past K, the host proved K a multiple of it).
+function staged_fetch(::Residue, f)
+    AI = f.AI; I = f.I; bytes = sizeof(f.Tg)
+    base = :(pointer($(f.X), $AI($(f.xo)) + $AI($(f.r0)) * $AI($(f.xr)) + $AI(kf) * $AI($(f.xk))))
+    limit = :(residue_limit($AI($(f.RT) - $(f.r0)), $AI(K - kf), $AI($(f.xr)), $AI($(f.xk)), $bytes))
+    f.vec && return :(stagevectors($(f.cfg), $(f.Tg),
+        Shaders.bounded_load(U4, $base, ifelse($(f.kk) < K - kf, $(f.lo) % UInt32, OUTSIDE), $limit)))
+    :(gatherstage($(f.cfg), $(f.Tg), $base, $(f.lo) % UInt32, ($(f.vstep) % UInt32) * UInt32($bytes),
+                  $(f.kk), $I($(f.vd === :k ? 1 : 0)), K - kf, $limit))
 end
 
 """

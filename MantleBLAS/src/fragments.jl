@@ -97,17 +97,14 @@ end
 end
 
 """
-    epilogue_expr(cfg, SO)
+    epilogue_expr(cfg, SO, AI)
 
 The tile's output: each accumulator fragment `c_i_j` stored by its atom's `store_expr`, or
-through the shared staging tiles (`SO`, [`shared_store_expr`](@ref)). An inexact config
-makes one uniform choice per tile: a tile its atom can store directly ([`direct_store`](@ref))
-takes the same stores as an exact config, any other tile [`edge_store_expr`](@ref)'s
-element stores, each guarded by C's bounds inside a loop that stays rolled. Unrolled, one
-guarded store per element left LLVM's StructurizeCFG 1116 blocks and 5257 phis for a 256 x
-128 register tile and took 178 s of its 182 s compile (Lava, LLVM 18, 2026-12-07).
+through the shared staging tiles (`SO`, [`shared_store_expr`](@ref)), as the output's
+[`GlobalStore`](@ref) atom ([`output_store`](@ref)) says. `AI` is the type of full-array
+address arithmetic.
 """
-function epilogue_expr(cfg, SO)
+function epilogue_expr(cfg, SO, AI)
     p = params(cfg)
     fragments(ex) = quote
         Base.Cartesian.@nexprs $(p.STN) j -> Base.Cartesian.@nexprs $(p.STM) i -> begin
@@ -115,27 +112,83 @@ function epilogue_expr(cfg, SO)
         end
     end
     SO && return fragments(shared_store_expr(cfg))
-    p.EXACT && return fragments(store_expr(p.AT, cfg))
+    output_epilogue(atom_bounds(output_store(cfg)), p.AT, cfg, AI, fragments)
+end
+
+"The epilogue's store atom: one output element per store, guarded where the config is inexact."
+output_store(cfg) = GlobalStore(1; bounds = copy_bounds(params(cfg).EXACT))
+
+output_epilogue(::Unguarded, AT, cfg, AI, fragments) = fragments(store_expr(AT, cfg))
+# One uniform choice per tile, as Tensile's `checkIsEdge` branches once between its full
+# and edge tile stores (KernelWriterAssembly.py): a tile its atom can store directly
+# ([`direct_store`](@ref)) takes the same stores as an exact config, any other tile
+# [`edge_store_expr`](@ref)'s.
+output_epilogue(::Guarded, AT, cfg, AI, fragments) = quote
+    if $(direct_store(AT, cfg))
+        $(fragments(store_expr(AT, cfg)))
+    else
+        $(edge_store_expr(AT, cfg, AI, fragments))
+    end
+end
+
+# The tile at C's edge as one bounded region: from the tile's origin (tm, tn), an element
+# of C, to C's last element (residue_limit).
+output_tile(AI) = quote
+    cbase = pointer(C, $AI(co) + $AI(tm) * $AI(cr) + $AI(tn) * $AI(cc))
+    climit = residue_limit($AI(M - tm), $AI(N - tn), $AI(cr), $AI(cc), sizeof(eltype(C)))
+end
+
+"""The byte offset of tile element `(r, c)` from the tile's origin, at most the tile's span,
+which the host proved to fit 32 bits."""
+@inline output_offset(r, c, cr, cc, ::Type{T}) where {T} =
+    ((r % UInt32) * (cr % UInt32) + (c % UInt32) * (cc % UInt32)) * UInt32(sizeof(T))
+
+"""The output value of an edge tile's element: `v α + prior β + bias`, converted, through
+`epi`. `prior` is `nothing` where β is zero: the edge epilogue tests β once per tile
+(CUTLASS's `is_source_needed`, Tensile's beta and no-beta stores). A row past C reads the
+bias of C's last row; its store is dropped."""
+@inline function edgeval(v::Float32, α, prior, β, bias, row, M, epi, ::Type{T}) where {T}
+    v = v * α
+    prior === nothing || (v = muladd(Float32(prior), β, v))
+    bias === nothing || (v += Float32(@inbounds bias[min(row, M - one(M)) + one(M)]))
+    return epi(T(v))
+end
+
+"""
+    edge_store_expr(AT, cfg, AI, fragments)
+
+The stores of a tile at C's edge: one `Shaders.bounded_store!` per output access, C's
+elements prior to it a `Shaders.bounded_load` where β is not zero, each access's predicate
+`elem_less` of its coordinate and C's extents folded into its offset. That is CUTLASS's
+epilogue (default_epilogue.hpp: a predicate per access, the residue once per tile; the
+predicated output iterator's masks) and Tensile's edge stores (an offset past the buffer
+where the element is outside, `edgeProtectCode`/`emitLdChange`), unrolled like both.
+"""
+function edge_store_expr end
+
+# The fragment's lane rows (`fragment_row`, from 0) and columns, one access each.
+function edge_store_expr(::Type{AT}, cfg, AI, fragments) where {TM,TN,AT<:RegisterTile{TM,TN}}
+    p = params(cfg); I = p.I
+    stores(prior) = fragments(quote
+        Base.Cartesian.@nexprs $TN u -> Base.Cartesian.@nexprs $TM t -> begin
+            r = am + $I((i - 1) * $(atom_m(AT))) + $(fragment_row(AT, I, :($I(t - 1))))
+            c = an + $I((j - 1) * $(atom_n(AT))) + lc * $I($TN) + $I(u - 1)
+            o = ifelse(elem_less((tm + r, tn + c), (M, N)), output_offset(r, c, cr, cc, eltype(C)), OUTSIDE)
+            Shaders.bounded_store!(cbase, o, climit,
+                edgeval(c_i_j[(u - 1) * $TM + t], α, $prior, β, bias, tm + r, M, epi, eltype(C)))
+        end
+    end)
     quote
-        if $(direct_store(p.AT, cfg))
-            $(fragments(store_expr(p.AT, cfg)))
+        $(output_tile(AI))
+        if iszero(β)
+            $(stores(nothing))
         else
-            $(edge_store_expr(p.AT, cfg, fragments))
+            $(stores(:(Shaders.bounded_load(eltype(C), cbase, o, climit))))
         end
     end
 end
 
-"""A loop of `body` over `i` in `0:n-1` (type `I`) that the compiler is told not to unroll."""
-rolled_loop(i, n, I, body) = quote
-    $i = $I(0)
-    while $i < $I($n)
-        $body
-        $i += $I(1)
-        $(Expr(:loopinfo, (Symbol("llvm.loop.unroll.disable"), 1)))
-    end
-end
-
-# The tile row of element `t` (from 1) of a register-tile fragment's lane rows.
+# The tile row of element `t` (from 0) of a register-tile fragment's lane rows.
 fragment_row(::Type{<:OuterProduct{TM}}, I, t) where {TM} = :(lr * $I($TM) + $t)
 fragment_row(::Type{<:FMA}, I, t) = :(lr + $I(8) * $t)
 
@@ -152,29 +205,6 @@ function store_expr(::Type{AT}, cfg) where {TM,TN,AT<:RegisterTile{TM,TN}}
             ci = co + gi * cr + gj * cc
             @inbounds C[ci] = outval(C, ci, c_i_j[q], α, β, bias, gi, epi)
         end
-    end
-end
-
-"""The element stores of a register tile at C's edge: one rolled loop over the lane's
-accumulator elements (`store_expr`'s output partition, every fragment's in one tuple),
-each stored where it lies inside C."""
-function edge_store_expr(::Type{AT}, cfg, fragments) where {TM,TN,AT<:RegisterTile{TM,TN}}
-    p = params(cfg); I = p.I
-    elements = Expr(:tuple, (:($(Symbol(:c_, i, :_, j))[$q]) for j in 1:p.STN for i in 1:p.STM for q in 1:TM * TN)...)
-    body = quote
-        q, f = splitidx(e, Val($(TM * TN)))
-        t, u = splitidx(q, Val($TM))
-        i, j = splitidx(f, Val($(p.STM)))
-        gi = tm + am + i * $I($(atom_m(AT))) + $(fragment_row(AT, I, :t))
-        gj = tn + an + j * $I($(atom_n(AT))) + lc * $I($TN) + u
-        if (gi < M) & (gj < N)
-            ci = co + gi * cr + gj * cc
-            @inbounds C[ci] = outval(C, ci, edge[e + $I(1)], α, β, bias, gi, epi)
-        end
-    end
-    quote
-        edge = $elements
-        $(rolled_loop(:e, TM * TN * p.STM * p.STN, I, body))
     end
 end
 
@@ -198,28 +228,33 @@ direct_store(::Type{<:Cooperative}, cfg) = (I = params(cfg).I; quote
         ((co - $I(1)) % $I(16 ÷ sizeof(eltype(C))) == $I(0)) & (cc % $I(16 ÷ sizeof(eltype(C))) == $I(0))
 end)
 
-"""The element stores of a cooperative-matrix tile at C's edge: each fragment through its
-subgroup's M x N scratch, then a rolled loop over its elements with the register tiles'
-epilogue."""
-function edge_store_expr(::Type{Cooperative{M,N,K}}, cfg, fragments) where {M,N,K}
+# Each fragment through its subgroup's M x N scratch (the warp tile CUTLASS's epilogue
+# stages through shared memory), then the lane's elements `lane + 32q`, consecutive lanes
+# down a column: a lane's row is the same in every access, so its row predicate is one per
+# fragment and its column predicate one per access.
+function edge_store_expr(::Type{Cooperative{M,N,K}}, cfg, AI, fragments) where {M,N,K}
     p = params(cfg); I = p.I
-    body = quote
-        e = lane + $I(32) * q
-        er, ec = splitidx(e, Val($M))
-        gi = gi0 + er; gj = gj0 + ec
-        if (gi < M) & (gj < N)
-            ci = co + gi * cr + gj * cc
-            @inbounds C[ci] = outval(C, ci, sC[s * $I($(M * N)) + e + $I(1)], α, β, bias, gi, epi)
-        end
-    end
-    fragments(quote
-        gi0 = tm + am + $I((i - 1) * $M)
-        gj0 = tn + an + $I((j - 1) * $N)
+    stores(prior) = fragments(quote
         copyto!(sC, Int(s * $I($(M * N))) + 1, $M, c_i_j)
         KI.barrier(KI.LOCAL_MEM_FENCE)
-        $(rolled_loop(:q, M * N ÷ 32, I, body))
+        Base.Cartesian.@nexprs $(M * N ÷ 32) q -> begin
+            e = lane + $I(32) * $I(q - 1)
+            er, ec = splitidx(e, Val($M))
+            r = am + $I((i - 1) * $M) + er; c = an + $I((j - 1) * $N) + ec
+            o = ifelse(elem_less((tm + r, tn + c), (M, N)), output_offset(r, c, cr, cc, eltype(C)), OUTSIDE)
+            Shaders.bounded_store!(cbase, o, climit,
+                edgeval((@inbounds sC[s * $I($(M * N)) + e + $I(1)]), α, $prior, β, bias, tm + r, M, epi, eltype(C)))
+        end
         KI.barrier(KI.LOCAL_MEM_FENCE)
     end)
+    quote
+        $(output_tile(AI))
+        if iszero(β)
+            $(stores(nothing))
+        else
+            $(stores(:(Shaders.bounded_load(eltype(C), cbase, o, climit))))
+        end
+    end
 end
 
 """Fp32 scratch the epilogue needs, in bytes: one accumulator tile per subgroup for an

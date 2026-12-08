@@ -44,11 +44,15 @@ function cpu()
         @test p.copy_b.map(1,0,0)!=q.copy_b.map(1,0,0)
         @test isbitstype(typeof(p))
         @test B.plan_config(p)===cfg
-        @test B.plan_copy_access_static(Val(p.copy_a),(1,128),16,1,64,Float16)==(true,true)
+        @test B.plan_copy_access_static(Val(p.copy_a),(1,128),16,1,(128,64),Float16)==(true,true)
         # A uniform base needs 16-byte copies and 32-bit offsets over the whole K extent.
-        @test B.plan_copy_access_static(Val(p.copy_a),(1,128),16,2,64,Float16)==(false,false)
-        @test !first(B.plan_copy_access_static(Val(p.copy_a),(128,1),16,1,64,Float16))
-        @test !last(B.plan_copy_access_static(Val(p.copy_a),(1,1<<30),16,1,64,Float16))
+        @test B.plan_copy_access_static(Val(p.copy_a),(1,128),16,2,(128,64),Float16)==(false,false)
+        @test !first(B.plan_copy_access_static(Val(p.copy_a),(128,1),16,1,(128,64),Float16))
+        @test !last(B.plan_copy_access_static(Val(p.copy_a),(1,1<<30),16,1,(128,64),Float16))
+        # A wide access lies wholly inside or past the extent along it (rows of A here).
+        @test B.copy_access_metadata(p.copy_a).direction===:r
+        @test !first(B.plan_copy_access_static(Val(p.copy_a),(1,128),16,1,(124,64),Float16))
+        @test first(B.plan_copy_access_static(Val(p.copy_a),(1,128),16,1,(120,63),Float16))
         @test B.plan_address_legal(Int64,(65536,65536),1,(1,65536),2)
         @test !B.plan_address_legal(Int32,(65536,65536),1,(1,65536),2)
         # Narrow A/B alone does not establish legality of a large output plane.
@@ -228,8 +232,8 @@ function host_launch()
         @test 3f0*B.UnitScale()===3f0
         # 8-byte copy eligibility uses actual declared alignment and tile origins.
         copy=mapped.copy_a
-        @test first(B.plan_copy_access_static(Val(copy),(1,128),8,1,64,Float16))
-        @test !first(B.plan_copy_access_static(Val(copy),(1,128),8,2,64,Float16))
+        @test first(B.plan_copy_access_static(Val(copy),(1,128),8,1,(128,64),Float16))
+        @test !first(B.plan_copy_access_static(Val(copy),(1,128),8,2,(128,64),Float16))
     end
 end
 

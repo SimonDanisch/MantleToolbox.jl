@@ -74,10 +74,14 @@ function launch_configuration(cfg::Type{<:Config}, C, A, B, ::Val{Mapped}, share
     end
     shared_bytes <= caps.sharedbudget && wgsize(cfg) <= caps.workgrouplimit ||
         throw(ArgumentError("GEMM configuration exceeds the device's shared-memory or workgroup limit"))
+    # A 16-byte vector also lies wholly inside or wholly past the operand's extent along it,
+    # as CUTLASS requires the problem's extents to be multiples of an operand's access width
+    # (`GemmUniversal::can_implement`): the guarded blocks then test and shift whole vectors.
+    # An exact tile divides the extent anyway.
     va = la === vecdim(cfg, Val(:A)) && staginglegal(cfg, :A, 16 ÷ sizeof(eltype(A))) &&
-         wideok(a, la === :r ? (a[3], a[4]) : (a[4], a[3]))
+         wideok(a, la === :r ? (a[3], a[4]) : (a[4], a[3])) && (la === :r ? M : K) % (16 ÷ sizeof(eltype(A))) == 0
     vb = lb === vecdim(cfg, Val(:B)) && staginglegal(cfg, :B, 16 ÷ sizeof(eltype(B))) &&
-         wideok(b, lb === :r ? (b[4], b[3]) : (b[3], b[4]))
+         wideok(b, lb === :r ? (b[4], b[3]) : (b[3], b[4])) && (lb === :r ? N : K) % (16 ÷ sizeof(eltype(B))) == 0
     # 16-byte copies address an operand from one uniform base where its tile rows over
     # the whole K extent stay within 32-bit byte offsets (A: rows m; B: rows n).
     ua = va && uniform_offsets_fit(bm(cfg), K, (a[3], a[4]), sizeof(eltype(A)))
@@ -93,6 +97,10 @@ function launch_configuration(cfg::Type{<:Config}, C, A, B, ::Val{Mapped}, share
         C = partials; c = (partials, 1, 1, M)      # dense planes, element (i, j, s) at 1 + i + j*M + s*M*N
         α, β, bias, epi = 1f0, 0f0, nothing, identity
     end
+    # A guarded tile's bounded loads and stores take 32-bit byte offsets from a block's or
+    # the output tile's origin.
+    p.EXACT || guarded_offsets_fit(cfg, a, b, c, eltype(A), eltype(B), eltype(C)) || throw(ArgumentError(
+        "a guarded tile's operand blocks and output tile must each lie within 2^32 bytes of their first element"))
     static === nothing && (static = va && vb && specializeshape(cfg, caps, eltype(C), (la,lb)))
     so = !Mapped && shared_output(cfg, eltype(C), wideok(c, (c[3], c[4])), K)
     # gemmstrides' offsets are 1-based: element (i, j), from 0, at base[o + i*rs + j*cs]
@@ -105,6 +113,13 @@ function launch_configuration(cfg::Type{<:Config}, C, A, B, ::Val{Mapped}, share
     kern = config_kernel(cfg, ua, ub, address_index_type(dev))
     return KernelLaunch(kern, args, splits * nblk * wgsize(cfg), wgsize(cfg); workgroup_bound)
 end
+
+"""Host proof for a guarded tile's bounded accesses: an R x BK block of A and of B, and the
+BM x BN output tile of C (`gemmstrides` tuples `a`, `b`, `c`), within 32-bit byte offsets."""
+guarded_offsets_fit(cfg, a, b, c, Ta, Tb, Tc) =
+    uniform_offsets_fit(bm(cfg), bk(cfg), (a[3], a[4]), sizeof(Ta)) &&
+    uniform_offsets_fit(bn(cfg), bk(cfg), (b[4], b[3]), sizeof(Tb)) &&
+    uniform_offsets_fit(bm(cfg), bn(cfg), (c[3], c[4]), sizeof(Tc))
 
 # Literal branches keep the four kernel types inferable (see `plan_flag`).
 @inline config_kernel(cfg, ua::Bool, ub::Bool, ::Type{AI}) where {AI} =

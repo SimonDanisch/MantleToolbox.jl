@@ -16,20 +16,23 @@ function copy_access_metadata(copy)
     end
     (;gr,gk,direction=contiguous ? direction : :none)
 end
-# `extent` is the problem's K: a uniform copy base stays at the tile's K origin, so its
-# offsets must cover every K block, not one.
+# `extent` is the operand's (rows, K): a uniform copy base stays at the tile's K origin, so
+# its offsets must cover every K block, not one, and a wide access lies wholly inside or past
+# the extent along it (CUTLASS's `GemmUniversal::can_implement` alignment of extents).
 @generated function plan_copy_access_static(::Val{P},runtime,base_alignment,offset,extent,::Type{T}) where {P,T}
     meta=copy_access_metadata(P); R,K=logical_shape(P.map)
-    bytes=copy_width(P)*sizeof(T)
+    width=copy_width(P); bytes=width*sizeof(T)
     alignment=max(copy_alignment(P),bytes)
     :(begin
         xr,xk=runtime
+        rows,ks=extent
         wide=$(bytes in (8,16) && meta.direction!==:none) && base_alignment>=$alignment &&
             (offset-1)*$(sizeof(T))%$alignment==0 &&
             $(meta.direction===:r ? :(xr==1) : :(xk==1)) &&
             (Int128($(meta.gr))*xr*$(sizeof(T)))%$alignment==0 &&
-            (Int128($(meta.gk))*xk*$(sizeof(T)))%$alignment==0
-        wide,wide && uniform_offsets_fit($R,extent,runtime,$(sizeof(T)))
+            (Int128($(meta.gk))*xk*$(sizeof(T)))%$alignment==0 &&
+            $(meta.direction===:r ? :rows : :ks)%$width==0
+        wide,wide && uniform_offsets_fit($R,ks,runtime,$(sizeof(T)))
     end)
 end
 function plan_copy_access(copy,x,runtime,extent,T)
@@ -125,8 +128,8 @@ function prepare_plan(plan::GemmPlan,C,A,B; splits::Int=1,
         plan_address_legal(AI,logical_shape(plan.copy_a.map),1,(a[3],a[4]),sizeof(eltype(A))) &&
         plan_address_legal(AI,logical_shape(plan.copy_b.map),1,(b[4],b[3]),sizeof(eltype(B))) ||
         throw(UnsupportedPlan("operand span exceeds backend address arithmetic or uses negative strides"))
-    va,ua=plan_copy_access(plan.copy_a,a,(a[3],a[4]),size(A,2),eltype(A))
-    vb,ub=plan_copy_access(plan.copy_b,b,(b[4],b[3]),size(A,2),eltype(B))
+    va,ua=plan_copy_access(plan.copy_a,a,(a[3],a[4]),(size(A,1),size(A,2)),eltype(A))
+    vb,ub=plan_copy_access(plan.copy_b,b,(b[4],b[3]),(size(B,2),size(A,2)),eltype(B))
     prepared_plan(Val(plan),plan_flag(va),plan_flag(vb),plan_flag(ua),plan_flag(ub),AI)
 end
 

@@ -78,7 +78,58 @@ or one uniform multiply of a runtime buffer."
 ring_offset(base, stride, buffer::Integer, I) = :($I($(base + buffer * stride)))
 ring_offset(base, stride, buffer, I) = :($I($base) + $buffer * $I($stride))
 
-function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, multiply_body=MultiplyBody(cfg), shared_lengths=nothing, scratch_size=scratch_bytes(cfg), kloop_body=nothing, epilogue_body=nothing, allocation_body=nothing)
+"""
+    single_buffer_kloop(bounds, I, BK, parts)
+
+The K loop through one shared buffer, by the copies' [`CopyBounds`](@ref). An unguarded
+copy runs every block alike. A guarded one makes one uniform choice per workgroup, not
+per block: a branch between two stagings inside the loop cost the cooperative-matrix
+kernel 40% on aligned shapes (70.7 -> 45 TFLOPS at 2304x4096x576 on a 7900 XTX). An
+interior workgroup runs whole K blocks unguarded, a workgroup at the edge of C runs them
+[`Shifted`](@ref); then every workgroup runs the [`Residue`](@ref) block, if K has one, as
+Tensile runs its tail loop after the unrolled one and CuTe its residue tile once
+(sm80_mma_multistage.hpp). Each edge staging's addresses are computed where it runs, not
+hoisted with the others.
+"""
+single_buffer_kloop(::Unguarded, I, BK, parts) = quote
+    k0 = kstart
+    while k0 < K
+        kf = k0; $(parts.fetchA); $(parts.fetchB)
+        $(parts.stage(0))
+        KI.barrier(KI.LOCAL_MEM_FENCE)
+        $(parts.multiply(0))
+        KI.barrier(KI.LOCAL_MEM_FENCE)
+        k0 += $I($BK)
+    end
+end
+function single_buffer_kloop(::Guarded, I, BK, parts)
+    shifted = parts.edge(Shifted()); residue = parts.edge(Residue())
+    quote
+        k0 = kstart
+        if interior
+            while k0 + $I($BK) <= K
+                kf = k0; off = $I(0)
+                $(parts.fetchA); $(parts.fetchB); $(parts.stage(0))
+                KI.barrier(KI.LOCAL_MEM_FENCE)
+                $(parts.multiply(0))
+                KI.barrier(KI.LOCAL_MEM_FENCE)
+                k0 += $I($BK)
+            end
+        else
+            $(shifted[1].setup); $(shifted[2].setup)
+            while k0 + $I($BK) <= K
+                $(parts.block(shifted))
+                k0 += $I($BK)
+            end
+        end
+        if k0 < K
+            $(residue[1].setup); $(residue[2].setup)
+            $(parts.block(residue))
+        end
+    end
+end
+
+function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, address_index, bounds=copy_bounds(params(cfg).EXACT), multiply_body=MultiplyBody(cfg), shared_lengths=nothing, scratch_size=scratch_bytes(cfg), kloop_body=nothing, epilogue_body=nothing, allocation_body=nothing)
     p = params(cfg); AT = p.AT; I = p.I
     STM, STN, KA = p.STM, p.STN, p.KA
     BM, BN, BK = bm(cfg), bn(cfg), bk(cfg)
@@ -88,17 +139,16 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, mult
     st = smemtype(cfg)
     nexp(n, v, ex) = :(Base.Cartesian.@nexprs $n $v -> $ex)
     lanesetup = AT <: RegisterTile ? :((lr, lc) = splitidx(lane, Val($(lane_rows(AT))))) : :()
-    # Interior blocks (the workgroup's tile inside C, a whole K block) stage with 16-byte
-    # loads where the host found them aligned, else with unguarded element loads; an
-    # inexact config adds a guarded staging for the blocks at the edges.
+    # Blocks stage with 16-byte loads where the host found them aligned, else with element
+    # loads. Interior blocks (the workgroup's tile inside C, a whole K block) are unguarded;
+    # a guarded copy adds the [`Shifted`](@ref) blocks of tiles at the edges and the
+    # [`Residue`](@ref) block at the end of K.
     modeA = VA ? :vec : :plain; modeB = VB ? :vec : :plain
-    copiesA = staging_emitter(cfg, :A, LA, modeA, TA)
-    copiesB = staging_emitter(cfg, :B, LB, modeB, TB)
-    blocks(c) = c === nothing ? (nothing, nothing, nothing) : (c.setup, Expr(:block, c.fetches...), Expr(:block, c.stores...))
+    copiesA = staging_emitter(cfg, :A, LA, modeA, TA, Interior())
+    copiesB = staging_emitter(cfg, :B, LB, modeB, TB, Interior())
+    blocks(c) = (c.setup, Expr(:block, c.fetches...), Expr(:block, c.stores...))
     setupA, fetchA, storeA = blocks(copiesA)
     setupB, fetchB, storeB = blocks(copiesB)
-    edgesetupA, edgefetchA, edgestoreA = blocks(p.EXACT ? nothing : staging_emitter(cfg, :A, LA, :guarded, TA))
-    edgesetupB, edgefetchB, edgestoreB = blocks(p.EXACT ? nothing : staging_emitter(cfg, :B, LB, :guarded, TB))
     multiply(buf) = quote
         oA = $I($(buf * LA_)); oB = $I($(BBASE + buf * LB_))
         $((interleaved(multiply_body, STM, STN, kt) for kt in 1:KA)...)
@@ -122,54 +172,16 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, mult
             copies_a=length(copiesA.fetches), copies_b=length(copiesB.fetches))
         prefetch_loop(cfg, schedule, (copiesA, copiesB), multiply_body,
             (op, buffer) -> op === :A ? ring_offset(0, LA_, buffer, I) : ring_offset(BBASE, LB_, buffer, I))
-    elseif p.ST == 1 && p.EXACT
-        quote
-            k0 = kstart
-            while k0 < K
-                kf = k0; $fetchA; $fetchB
-                $(stage(0))
-                KI.barrier(KI.LOCAL_MEM_FENCE)
-                $(multiply(0))
-                KI.barrier(KI.LOCAL_MEM_FENCE)
-                k0 += $I($BK)
-            end
-        end
     elseif p.ST == 1
-        # One uniform choice per workgroup, not per block: a branch between the two
-        # stagings inside the loop cost the cooperative-matrix kernel 40% on aligned
-        # shapes (70.7 -> 45 TFLOPS at 2304x4096x576 on a 7900 XTX). An interior
-        # workgroup runs whole K blocks unguarded and at most one guarded tail block;
-        # a workgroup at the edge runs every block guarded. The guarded staging's
-        # addresses are computed where it runs, not hoisted with the others.
-        edgeblock = quote
-            $edgesetupA; $edgesetupB
+        block(copies) = quote
             kf = k0; off = $I(0)
-            $edgefetchA; $edgefetchB; $edgestoreA; $edgestoreB
+            $(copies[1].fetches...); $(copies[2].fetches...); $(copies[1].stores...); $(copies[2].stores...)
             KI.barrier(KI.LOCAL_MEM_FENCE)
             $(multiply(0))
             KI.barrier(KI.LOCAL_MEM_FENCE)
         end
-        quote
-            k0 = kstart
-            if interior
-                while k0 + $I($BK) <= K
-                    kf = k0; off = $I(0)
-                    $fetchA; $fetchB; $storeA; $storeB
-                    KI.barrier(KI.LOCAL_MEM_FENCE)
-                    $(multiply(0))
-                    KI.barrier(KI.LOCAL_MEM_FENCE)
-                    k0 += $I($BK)
-                end
-                if k0 < K
-                    $edgeblock
-                end
-            else
-                while k0 < K
-                    $edgeblock
-                    k0 += $I($BK)
-                end
-            end
-        end
+        edge(access) = (staging_emitter(cfg, :A, LA, modeA, TA, access), staging_emitter(cfg, :B, LB, modeB, TB, access))
+        single_buffer_kloop(bounds, I, BK, (; fetchA, fetchB, stage, multiply, block, edge))
     else
         # Two shared buffers, Tensile's schedule: each step stores the block fetched a
         # step earlier into the buffer the previous barrier freed, fetches the next one,
@@ -253,7 +265,7 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, mult
         if kstart < K
             $kloop
         end
-        $(epilogue_body===nothing ? epilogue_expr(cfg, SO) : epilogue_body)
+        $(epilogue_body===nothing ? epilogue_expr(cfg, SO, address_index) : epilogue_body)
         return nothing
     end
 end
@@ -267,8 +279,8 @@ end
 # address computation they enter.
 function config_gemm_body(cfg, UA, UB, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT)
     address = (A = copy_address(UA, AI), B = copy_address(UB, AI))
-    gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT;
-              staging_emitter = (c, op, cont, mode, T) -> staging(c, op, cont, mode, T, address[op]))
+    gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; address_index = AI,
+              staging_emitter = (c, op, cont, mode, T, access) -> staging(c, op, cont, mode, T, address[op], access))
 end
 
 @generated function (::GemmKernel{CFG,UA,UB,AI})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB}, ::Val{SO}, ::Val{SPLIT},

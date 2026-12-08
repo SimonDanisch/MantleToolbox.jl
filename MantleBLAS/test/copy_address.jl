@@ -75,7 +75,7 @@ function cpu()
         @test !MB.uniform_offsets_fit(128, 64, (1, -128), 2)
         cfg = MB.Config{MB.Coop,4,4,2,2,1,(0,1),true,2,Int32,MB.Pipeline{1,true,true}}
         p = MB.GemmPlan(cfg)
-        access(K, offset=1) = MB.plan_copy_access_static(Val(p.copy_a), (1, 1 << 20), 16, offset, K, Float16)
+        access(K, offset=1) = MB.plan_copy_access_static(Val(p.copy_a), (1, 1 << 20), 16, offset, (128, K), Float16)
         # One K block fits 32 bits at any of these K; the whole K extent decides.
         @test access(2048) == (true, true)
         @test access(2049) == (true, false)

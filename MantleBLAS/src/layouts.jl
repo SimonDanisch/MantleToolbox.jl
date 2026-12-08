@@ -578,40 +578,78 @@ struct UniformRepetitions <: RepetitionAddress end
 struct LaneRepetitions <: RepetitionAddress end
 
 """
-    GlobalLoad(width; alignment_bytes = 1, repetitions = LaneRepetitions())
+How a global copy's accesses relate to its operand, the bounds policy its atom carries.
+[`Unguarded`](@ref): every access of every tile lies inside the operand (an exact plan).
+[`Guarded`](@ref): the tiles at the operand's edges have accesses past it (an inexact plan),
+and their K blocks lower as a [`BlockAccess`](@ref) says.
+"""
+abstract type CopyBounds end
+struct Unguarded <: CopyBounds end
+struct Guarded <: CopyBounds end
+copy_bounds(exact::Bool) = exact ? Unguarded() : Guarded()
+
+"""
+The K blocks a guarded copy lowers for, after Tensile's kernels (KernelWriterAssembly.py),
+which keep every edge test out of the unrolled loop. [`Interior`](@ref): a block of a tile
+inside the operand, read as an exact copy. [`Shifted`](@ref): a whole K block of a tile at
+the M or N edge; every access is moved back inside the operand, the last element or vector
+it has (`graShift`'s clamp of the free-dimension offsets, once per tile), so it reads the
+operand and nothing tests it. What a shifted access reads only reaches rows or columns of C
+that the edge epilogue drops. [`Residue`](@ref): the final K block, partly past K; each
+access is a `Shaders.bounded_load` from the block's origin, its K predicate folded into the
+offset (CuTe's residue tile; Tensile's tail loop and buffer limit), so the elements past K
+read zero.
+"""
+abstract type BlockAccess end
+struct Interior <: BlockAccess end
+struct Shifted <: BlockAccess end
+struct Residue <: BlockAccess end
+"Whether a copy of these bounds has blocks of this access: an unguarded one only interior blocks."
+lowers(::Guarded, ::BlockAccess) = true
+lowers(::Unguarded, ::Interior) = true
+lowers(::Unguarded, ::BlockAccess) = false
+# The symbols of a block's copy program; an interior one keeps the exact copy's names.
+access_tag(::Interior) = Symbol("")
+access_tag(::Shifted) = :shifted
+access_tag(::Residue) = :residue
+
+"""
+    GlobalLoad(width; alignment_bytes = 1, repetitions = LaneRepetitions(), bounds = Unguarded())
 
 The global-to-register copy atom: `width` consecutive source elements per load,
 `alignment_bytes` their required byte alignment, the repetitions addressed per
-[`RepetitionAddress`](@ref) `repetitions`.
+[`RepetitionAddress`](@ref) `repetitions`, the operand's edges handled per
+[`CopyBounds`](@ref) `bounds`.
 """
-struct GlobalLoad{Width,Alignment,Repetitions} end
-function GlobalLoad(width::Integer; alignment_bytes::Integer=1, repetitions::RepetitionAddress=LaneRepetitions())
+struct GlobalLoad{Width,Alignment,Repetitions,Bounds} end
+function GlobalLoad(width::Integer; alignment_bytes::Integer=1, repetitions::RepetitionAddress=LaneRepetitions(),
+                    bounds::CopyBounds=Unguarded())
     width > 0 && alignment_bytes > 0 && ispow2(alignment_bytes) ||
         throw(ArgumentError("copy width must be positive and alignment a power of two"))
-    GlobalLoad{Int(width),Int(alignment_bytes),repetitions}()
+    GlobalLoad{Int(width),Int(alignment_bytes),repetitions,bounds}()
 end
+
+"""
+    GlobalStore(width = 1; bounds = Unguarded())
+
+The epilogue's register-to-global atom: `width` consecutive output elements per store, the
+output's edges handled per [`CopyBounds`](@ref) `bounds`. A guarded store at C's edge is a
+`Shaders.bounded_store!`, its predicate folded into the offset (CUTLASS's predicated output
+iterator; Tensile's out-of-range store offset).
+"""
+struct GlobalStore{Width,Bounds} end
+function GlobalStore(width::Integer=1; bounds::CopyBounds=Unguarded())
+    width > 0 || throw(ArgumentError("a store atom holds a positive number of elements"))
+    GlobalStore{Int(width),bounds}()
+end
+atom_bounds(::GlobalStore{W,B}) where {W,B} = B
 
 """The source layout of an operand tile of `shape` (rows, K): its element `(r, k)` at
 `r*xr + k*xk`, the operand's runtime strides `(xr, xk)`."""
 operand_source(shape::NTuple{2,Int}) = Layout(shape, (RuntimeStride{1}(), RuntimeStride{2}()))
 
-"""
-    predicated_load(T, X, origin, source, coord, residue, runtime)
-
-One element of a guarded global copy, CuTe's `copy_if` predicated by
-`elem_less(coord, residue)`: tile element `coord` of `X`, whose tile starts at `X[origin]`
-and lies over `source` (a coordinate layout of runtime strides `runtime`), converted to
-`T`, and zero where `coord` lies outside `residue`, the operand's extents left from the
-tile's origin. Such an element is read from its coordinate clamped into the residue, an
-element of the operand, so every lane loads from inside the operand and nothing branches.
-Every mode of `residue` must be at least one: the copy belongs to a tile whose origin lies
-inside the operand, and a GEMM has no tile of an empty M or N and no K block of an empty K.
-"""
-@inline function predicated_load(::Type{T}, X, origin, source, coord, residue, runtime) where {T}
-    clamped = map((c, n) -> min(c, n - one(n)), coord, residue)
-    v = T(@inbounds X[origin + source(clamped, runtime)])
-    ifelse(elem_less(coord, residue), v, zero(T))
-end
+"""An offset that a `Shaders.bounded_load` or `bounded_store!` leaves untouched: past every limit."""
+const OUTSIDE = typemax(UInt32)
 
 """
     SharedStore(width = nothing)
@@ -649,6 +687,8 @@ atom_width(::GlobalLoad{W}) where W = W
 atom_width(::SharedStore{W}) where W = W
 atom_alignment(::GlobalLoad{W,A}) where {W,A} = A
 atom_repetitions(::GlobalLoad{W,A,R}) where {W,A,R} = R
+atom_bounds(::GlobalLoad{W,A,R,B}) where {W,A,R,B} = B
+copy_bounds(p::CopyPlan) = atom_bounds(copy_load(p))
 copy_width(p::CopyPlan) = atom_width(copy_load(p))
 copy_alignment(p::CopyPlan) = atom_alignment(copy_load(p))
 copy_repetitions(p::CopyPlan) = atom_repetitions(copy_load(p))
