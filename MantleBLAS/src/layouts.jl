@@ -49,7 +49,14 @@ end
 @inline resolve_stride(::RuntimeStride{S}, runtime::Tuple) where S = runtime[S]
 @inline layout_offset(c::Integer, s::Integer, d::Integer, runtime) = c * oftype(c,d)
 @inline layout_offset(c::Integer, s::Integer, d::RuntimeStride, runtime) = c * resolve_stride(d,runtime)
-@inline layout_offset(c::Tuple, s::Tuple, d::Tuple, runtime) = reduce(+,map((x,y,z)->layout_offset(x,y,z,runtime), c,s,d))
+# Mode by mode, summed left to right, without a closure: the CUDA and ROCm kernel compilers
+# do not force inlining, and Julia left a mapped closure as a call that took the shape and
+# strides from memory and hid the offsets' alignment (split 16-byte shared stores on CUDA).
+@inline layout_offset(c::Tuple, s::Tuple, d::Tuple, runtime) =
+    mode_offsets(layout_offset(first(c),first(s),first(d),runtime),Base.tail(c),Base.tail(s),Base.tail(d),runtime)
+@inline mode_offsets(offset, ::Tuple{}, ::Tuple{}, ::Tuple{}, runtime) = offset
+@inline mode_offsets(offset, c::Tuple, s::Tuple, d::Tuple, runtime) =
+    mode_offsets(offset+layout_offset(first(c),first(s),first(d),runtime),Base.tail(c),Base.tail(s),Base.tail(d),runtime)
 @inline function layout_offset(c::Integer, s::Tuple, d::Tuple, runtime)
     headsize = oftype(c,shape_size(first(s)))
     x = layout_offset(rem(c, headsize), first(s), first(d), runtime)

@@ -299,5 +299,23 @@ function cpu()
             @test all(i->reduced(i)==original(i),0:11)
         end
     end
+    # A kernel evaluates layouts at the thread index; CUDA and ROCm compile it without forced
+    # inlining. A mapped closure over nested modes stayed a call there (12 calls per padded
+    # Coop tile on CUDA, 16 on gfx1151), its shape and strides read from memory, and LLVM lost
+    # the destinations' 16-byte alignment: CUDA split every 16-byte shared store in two.
+    @testset "layout evaluation inlines" begin
+        calls(f,tt)=count(x->Meta.isexpr(x,:invoke),first(only(code_typed(f,tt))).code)
+        T3=Tuple{Tuple{Int32,Int32,Int32}}
+        @test calls(MB.Layout{((16,8),8,4),((8,136),1,1088)}(),T3)==0
+        @test calls(MB.Layout{(((4,8),4),8,4),(((1024,1),32),128,8)}(),T3)==0
+        @test calls(MB.compose_layout(MB.BlockPad(64,8),MB.Layout((128,32),(32,1))),Tuple{Tuple{Int32,Int32}})==0
+        @test calls(MB.Layout((128,32),(MB.RuntimeStride(1),MB.RuntimeStride(2))),Tuple{Tuple{Int32,Int32},Tuple{Int64,Int64}})==0
+        domain=(16,16,2,(2,2),2)
+        maps=(MB.Layout(domain,(2,0,32,(1,64),0)),MB.Layout(domain,(0,1,0,(0,0),16)))
+        nested=MB.compose_coordinate_layout(MB.Layout(((2,64),32),((1,5),700)),maps)
+        @test nested isa MB.CoordinateLayout
+        @test calls(nested,Tuple{NTuple{5,Int32}})==0
+        @test MB.Layout{((16,8),8,4),((8,136),1,1088)}()((Int32(37),Int32(3),Int32(2)))===Int32(5*8+2*136+3+2*1088)
+    end
 end
 end
