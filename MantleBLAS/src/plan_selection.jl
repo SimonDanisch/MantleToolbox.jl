@@ -71,8 +71,7 @@ function select_plan_ranking(dev,C,A,B,M,N,K,ranking;α=1f0,β=0f0,bias=nothing,
                 else
                     cfg=rankedconfig(entry,caps,M,N,K,eltype(A),eltype(B))
                     cfg===nothing && continue
-                    cfg=operandconfig(cfg,caps,eltype(A),eltype(B),layouts)
-                    ExecutionChoice(executionconfig(cfg,caps,M,N,K,eltype(A),eltype(B),guardedoutput(gemmstrides(C),β))...)
+                    executionchoice(cfg,caps,M,N,K,eltype(A),eltype(B),layouts,guardedoutput(gemmstrides(C),β))
                 end
                 selected=prepare_execution(choice,dev,C,A,B,M,N,K;β)
                 selected===nothing || return selected

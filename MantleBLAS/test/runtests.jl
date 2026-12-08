@@ -3,6 +3,8 @@ import KernelInterface as KI
 using MantleBLAS: Config, FMA, Coop, launch, choose, bm, bn, bk, smem_bytes, wgsize, legal
 include(joinpath(@__DIR__, "execution_choices.jl"))
 ExecutionChoiceTests.cpu()
+include(joinpath(@__DIR__, "selection_identity.jl"))
+SelectionIdentityTests.cpu()
 include(joinpath(@__DIR__, "split_partials.jl"))
 include(joinpath(@__DIR__, "tuning_cache.jl"))
 TuningCacheTests.cpu()

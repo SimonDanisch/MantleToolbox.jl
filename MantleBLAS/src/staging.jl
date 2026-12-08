@@ -124,10 +124,11 @@ end
 
 Whether `cfg`'s copies spread evenly over its lanes for operands of element type `Tg`,
 with element loads and with 16-byte ones ([`config_copy_ownership`](@ref)), asked up front.
+Derived once per signature.
 """
-# The configuration and element type are compile-time values at launch. Keep
-# these checks inline so each call does not re-evaluate the tile layout.
-@inline function legal(cfg, Tg; wide=true)
+legal(cfg, ::Type{Tg}; wide=true) where {Tg} = legal(cfg, Tg, Val(wide))
+# The derivation, which the generated `legal(::Type, ::Type, ::Val)` runs once per signature.
+function legal(cfg, Tg, wide::Bool)
     p = params(cfg)
     (p.ST == 1 || (p.EXACT && (p.ST == 2 || prefetch_staging(cfg)))) || return false
     packed_staging(cfg) && !(p.AT <: Cooperative) && return false
@@ -167,3 +168,7 @@ end
     (vd === :k ? BK % V == 0 : R % V == 0) && (R * BK ÷ V) % wgsize(cfg) == 0 &&
         layoutlegal(shared_layout(cfg, Val(op)), cfg, op, V)
 end
+
+# A launch or selection with a constant configuration reads the answer as a constant.
+# Defined after every function the derivation calls.
+@generated legal(::Type{C}, ::Type{Tg}, ::Val{wide}) where {C<:Config,Tg,wide} = legal(C, Tg, wide)

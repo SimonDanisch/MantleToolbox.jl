@@ -108,9 +108,17 @@ function candidates(::Type{OuterProduct})
 end
 
 isexact(cfg) = params(cfg).EXACT
-fitsdevice(cfg, caps, ::Type{T}) where {T} =
-    smem_bytes(cfg) <= caps.sharedbudget && wgsize(cfg) <= caps.workgrouplimit && legal(cfg, T) &&
-    supported(atomof(cfg), caps, T, T)
+# Selection specializes its decisions on the configuration (`::Type{C}`), so the properties
+# of a chosen configuration fold to constants: one dynamic call per decision, never a walk
+# of its parameters. Property checks that tuning applies to hundreds of configurations stay
+# unspecialized and inline, which folds them inside a specialized decision without compiling
+# one method per configuration.
+@inline fitsdevice(cfg, caps, ::Type{T}) where {T} =
+    fitslimits(cfg, caps) && legal(cfg, T) && supported(atomof(cfg), caps, T, T)
+fitslimits(cfg, caps) = smem_bytes(cfg) <= caps.sharedbudget && wgsize(cfg) <= caps.workgrouplimit
+# Fits the device for inputs `Ta` and `Tb`; with one input type fitsdevice already asked for its atom.
+fitsinputs(cfg::Type{C}, caps, ::Type{Ta}, ::Type{Tb}) where {C<:Config,Ta,Tb} =
+    fitsdevice(cfg, caps, Ta) && legal(cfg, Tb) && (Ta === Tb || supported(atomof(cfg), caps, Ta, Tb))
 tiles(cfg, M, N) = cld(M, bm(cfg)) * cld(N, bn(cfg))
 
 # The 64x64 prefetched tile avoids a reduction on these short products, even
@@ -127,7 +135,7 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing, layo
     if Tc === Float16 && short64product(caps, M, N, K) && supported(Coop, caps, Ta, Tb)
         c = Config{Coop,2,2,2,2,2,(0,1),true,4,Int32,Pipeline{1,true,true}}
         c = operandconfig(c, caps, Ta, Tb, layouts)
-        fitsdevice(c, caps, Ta) && legal(c, Tb) && return c
+        fitsinputs(c, caps, Ta, Tb) && return c
     end
     if Tc === Float16 && caps.cores > 0 && 256 <= K <= 1024 && K % 32 == 0 &&
        M % 64 == N % 64 == 0 && caps.cores <= (M ÷ 64) * (N ÷ 64) < 4caps.cores &&
@@ -137,7 +145,7 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing, layo
         # a separate reduction, including for narrow and transposed operands.
         c = Config{Cooperative{32,32,16},1,1,2,2,2,(1,1),true,1,Int32,Pipeline{1,true,true}}
         c = operandconfig(c, caps, Ta, Tb, layouts)
-        fitsdevice(c, caps, Ta) && legal(c, Tb) && return c
+        fitsinputs(c, caps, Ta, Tb) && return c
     end
     if Tc === Float16 && layouts != (:r,:k) && M >= 512 && M % 128 == 64 &&
        N % 128 == 0 && K >= 512 && K % 64 == 0 &&
@@ -147,7 +155,7 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing, layo
         # existing tile when this geometry still needs a split-K reduction.
         c = Config{Cooperative{64,32,16},1,1,1,4,4,(1,1),true,8,Int32,Pipeline{1,true,true}}
         c = operandconfig(c, caps, Ta, Tb, layouts)
-        fitsdevice(c, caps, Ta) && legal(c, Tb) && splitsfor(c, caps, M, N, K) == 1 && return c
+        fitsinputs(c, caps, Ta, Tb) && splitsfor(c, caps, M, N, K) == 1 && return c
     end
     c = if supported(Cooperative{64,64,16}, caps, Ta, Tb)
         if N <= 64
@@ -160,9 +168,10 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing, layo
                 # Packed operands reduce staging traffic for the 64-row tile.
                 # A 32-deep block keeps more workgroups resident than BK=64.
                 Config{Cooperative{64,32,16},1,1,1,4,2,(1,1),true,8,Int32,Pipeline{1,true,false}}
+            elseif K <= 1024
+                Config{Cooperative{64,32,16},1,1,1,4,4,(2,2),true,8,Int32,1}
             else
-                ka = K <= 1024 ? 4 : 2
-                Config{Cooperative{64,32,16},1,1,1,4,ka,(2,2),true,8,Int32,1}
+                Config{Cooperative{64,32,16},1,1,1,4,2,(2,2),true,8,Int32,1}
             end
         elseif M * N <= 512^2 && 256 <= K <= 512 && M % 64 == N % 64 == 0 &&
                (M ÷ 64) * (N ÷ 64) >= max(caps.cores, 1)
@@ -172,12 +181,12 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing, layo
             # Packed reads also help smaller matrix atoms. Prefetching benefits
             # half output; fp32 output and split-K partials prefer fewer registers.
             packed = Config{Cooperative{32,64,16},1,1,4,1,2,(1,1),true,8,Int32,Pipeline{1,true,false}}
-            prefetch = Tc === Float16 && splitsfor(packed, caps, M, N, K) == 1
-            Config{Cooperative{32,64,16},1,1,4,1,2,(1,1),true,8,Int32,Pipeline{1,true,prefetch}}
+            Tc === Float16 && splitsfor(packed, caps, M, N, K) == 1 ?
+                Config{Cooperative{32,64,16},1,1,4,1,2,(1,1),true,8,Int32,Pipeline{1,true,true}} : packed
         else
             # Large products benefit from reusing B across consecutive row tiles.
-            group = K >= 1024 && M * N >= 4096^2 ? 1 : 8
-            Config{Cooperative{64,64,16},1,1,2,2,2,(1,1),true,group,Int32,1}
+            K >= 1024 && M * N >= 4096^2 ? Config{Cooperative{64,64,16},1,1,2,2,2,(1,1),true,1,Int32,1} :
+                                           Config{Cooperative{64,64,16},1,1,2,2,2,(1,1),true,8,Int32,1}
         end
     elseif supported(Coop, caps, Ta, Tb) && caps.subgroup >= 64 && M % 128 != 0
         # A 192-row tile fills these products without a partial 128-row tile.
@@ -192,20 +201,21 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing, layo
     elseif supported(Coop, caps, Ta, Tb) && caps.subgroup >= 64 &&
            Tc === Float16 && min(M,N) >= 2048 && K >= 1024
         # Packed shared tiles reduce staging instructions for large products.
-        group = layouts == (:r,:k) ? 4 : 8
-        Config{Coop,4,4,2,2,2,(0,1),true,group,Int32,Pipeline{1,true,false}}
+        layouts == (:r,:k) ? Config{Coop,4,4,2,2,2,(0,1),true,4,Int32,Pipeline{1,true,false}} :
+                             Config{Coop,4,4,2,2,2,(0,1),true,8,Int32,Pipeline{1,true,false}}
     elseif Ta === Tb === Float32 && caps.cores > 0 && caps.subgroup >= 32 && min(M,N) >= 64
         if caps.subgroup >= 64
             if M % 128 != 0
-                ka = K >= 1024 ? 32 : 16
                 # The long-K 64-row tile benefits from overlapping operand reads;
                 # short products retain the smaller register footprint.
-                Config{OuterFMA{4,4},1,2,2,2,ka,(1,1),true,8,Int32,Pipeline{1,false,K >= 1024}}
+                K >= 1024 ? Config{OuterFMA{4,4},1,2,2,2,32,(1,1),true,8,Int32,Pipeline{1,false,true}} :
+                            Config{OuterFMA{4,4},1,2,2,2,16,(1,1),true,8,Int32,Pipeline{1,false,false}}
             elseif N <= 64 || M * N <= 2048^2
                 Config{OuterFMA{4,4},2,1,2,2,16,(1,1),true,8,Int32,1}
+            elseif K < 512
+                Config{OuterFMA{4,8},2,1,2,2,8,(1,1),true,8,Int32,1}
             else
-                ka = K < 512 ? 8 : 16
-                Config{OuterFMA{4,8},2,1,2,2,ka,(1,1),true,8,Int32,1}
+                Config{OuterFMA{4,8},2,1,2,2,16,(1,1),true,8,Int32,1}
             end
         elseif N <= 64
             Config{OuterFMA{4,4},2,1,2,2,16,(1,1),true,8,Int32,1}
@@ -229,9 +239,12 @@ function preferredconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing, layo
     else
         return nothing
     end
-    M % bm(c) == N % bn(c) == K % bk(c) == 0 &&
-        fitsdevice(c, caps, Ta) && legal(c, Tb) && supported(atomof(c), caps, Ta, Tb) ? c : nothing
+    # Every tile above is a constant type: building one from runtime parameters costs as
+    # much as the rest of the selection.
+    return exactfit(c, caps, M, N, K, Ta, Tb)
 end
+exactfit(c::Type{C}, caps, M, N, K, ::Type{Ta}, ::Type{Tb}) where {C<:Config,Ta,Tb} =
+    M % bm(c) == N % bn(c) == K % bk(c) == 0 && fitsinputs(c, caps, Ta, Tb) ? c : nothing
 
 """
     choose(caps, M, N, K, Ta, Tb; Tc = nothing, ranking = nothing, layouts = (:r,:k)) -> Config
@@ -253,12 +266,12 @@ function choose(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc = nothing, ranking = n
     return operandconfig(c, caps, Ta, Tb, layouts)
 end
 
-function rankedconfig(c::Type{<:Config}, caps, M, N, K, Ta, Tb)
+function rankedconfig(c::Type{C}, caps, M, N, K, ::Type{Ta}, ::Type{Tb}) where {C<:Config,Ta,Tb}
     if isexact(c) && !(M % bm(c) == N % bn(c) == K % bk(c) == 0)
         params(c).ST == 1 || return nothing
         c = guardedconfig(c)
     end
-    return fitsdevice(c, caps, Ta) && legal(c, Tb) && supported(atomof(c), caps, Ta, Tb) ? c : nothing
+    return fitsinputs(c, caps, Ta, Tb) ? c : nothing
 end
 rankedconfig(c::ExecutionChoice, caps, M, N, K, Ta, Tb) =
     # Config-only inspection has no backend to query for compiler-option support.
@@ -273,19 +286,7 @@ function chooseconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc, ranking, layout
     end
     preferred = preferredconfig(caps, M, N, K, Ta, Tb; Tc, layouts)
     preferred === nothing || return preferred
-    AT = atomfor(caps, Ta, Tb)
-    fit = filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), candidates(AT))
-    exact = filter(c -> isexact(c) && M % bm(c) == 0 && N % bn(c) == 0 && K % bk(c) == 0, fit)
-    pool = isempty(exact) ? filter(!isexact, fit) : exact
-    isempty(pool) && throw(ArgumentError("no $AT config fits this device"))
-    cores = max(caps.cores, 1)
-    filled = filter(c -> tiles(c, M, N) >= cores, pool)
-    # Unknown core count is not evidence that a device benefits from the largest
-    # register tile. A 64x64 tile is over twice as fast as 128x128 on WebGPU here.
-    area(c) = caps.cores == 0 ? min(bm(c), 64) * min(bn(c), 64) : bm(c) * bn(c)
-    pick = isempty(filled) ? argmax(c -> (tiles(c, M, N) * 1.0 / (bm(c) * bn(c)), min(bk(c), 32), -smem_bytes(c)), pool) :
-                             argmax(c -> (area(c), min(bk(c), 32), -smem_bytes(c)), filled)
-    return pick
+    return poolconfig(caps, M, N, K, atomfor(caps, Ta, Tb), Ta, Tb)
 end
 
 """
@@ -296,7 +297,7 @@ on tile area, at most 8, each range at least 4 K blocks. Single-buffered
 configs only. One workgroup per core was too few: 4096x64x4096 in fp16 on a 7900 XTX ran
 28.6 TFLOPS at 2 splits and 35.6 at 4.
 """
-function splitsfor(cfg, caps, M, N, K)
+function splitsfor(cfg::Type{C}, caps, M, N, K) where {C<:Config}
     params(cfg).ST == 1 || return 1
     t = tiles(cfg, M, N); cores = max(caps.cores, 1)
     atomof(cfg) === Coop && bm(cfg) == bn(cfg) == 64 && prefetch_staging(cfg) &&
@@ -319,6 +320,99 @@ function guardedconfig(cfg)
     p = params(cfg)
     Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,p.PAD,false,p.G,p.I,guarded_pipeline(p.PIPE)}
 end
+guardedcandidates(::Type{AT}) where {AT} = map(guardedconfig, candidates(AT))
+
+"""What selection compares of one tile in a candidate table: its sizes, whether it is
+exact, and its atom's index in the table's atoms, whose device support the caps decide."""
+struct CandidateTile
+    config::DataType
+    atom::Int
+    bm::Int
+    bn::Int
+    bk::Int
+    smem::Int
+    wgsize::Int
+    exact::Bool
+end
+bm(t::CandidateTile) = t.bm
+bn(t::CandidateTile) = t.bn
+bk(t::CandidateTile) = t.bk
+smem_bytes(t::CandidateTile) = t.smem
+wgsize(t::CandidateTile) = t.wgsize
+isexact(t::CandidateTile) = t.exact
+
+"""
+    candidatetable(list, AT, Ta, Tb) -> (atoms, tiles)
+
+The configurations `list(AT)` whose staging is legal for inputs `Ta` and `Tb`, in order, as
+[`CandidateTile`](@ref)s, and the distinct atoms they use. Derived once per signature: a
+selection over the list then compares numbers, and asks the caps once per atom.
+"""
+@generated function candidatetable(::L, ::Type{AT}, ::Type{Ta}, ::Type{Tb}) where {L,AT,Ta,Tb}
+    configs = filter(c -> legal(c, Ta, true) && legal(c, Tb, true), L.instance(AT))
+    atoms = unique(map(atomof, configs))
+    tiles = Tuple(CandidateTile(c, findfirst(isequal(atomof(c)), atoms), bm(c), bn(c), bk(c), smem_bytes(c),
+                                wgsize(c), isexact(c)) for c in configs)
+    return (Tuple(atoms), tiles)
+end
+
+# `(i, key)` replaces `best` where `key` is larger: the first maximum, as `argmax` keeps it.
+firstmax(best, i, key) = best[1] == 0 || isless(best[2], key) ? (i, key) : best
+
+"""The general choice among `candidates(AT)`: exact tilings when available, and the largest
+tile that still gives every core a workgroup, preferring K blocks up to 32 elements."""
+function poolconfig(caps, M, N, K, ::Type{AT}, ::Type{Ta}, ::Type{Tb}) where {AT,Ta,Tb}
+    atoms, table = candidatetable(candidates, AT, Ta, Tb)
+    supports = map(A -> supported(A, caps, Ta, Ta), atoms)
+    cores = max(caps.cores, 1)
+    # Unknown core count is not evidence that a device benefits from the largest
+    # register tile. A 64x64 tile is over twice as fast as 128x128 on WebGPU here.
+    area(c) = caps.cores == 0 ? min(bm(c), 64) * min(bn(c), 64) : bm(c) * bn(c)
+    filling(c) = (area(c), min(bk(c), 32), -smem_bytes(c))
+    # The pool is the exact tiles dividing the problem, else the guarded ones. Its pick is
+    # the first largest `filling` of the tiles filling every core, else the first largest
+    # `spread`. One pass keeps both picks of both pools.
+    exactspread = guardedspread = (0, (0.0, 0, 0))
+    exactfilling = guardedfilling = (0, (0, 0, 0))
+    for i in eachindex(table)
+        c = table[i]
+        fitslimits(c, caps) && supports[c.atom] || continue
+        exact = isexact(c)
+        exact && !(M % bm(c) == 0 && N % bn(c) == 0 && K % bk(c) == 0) && continue
+        t = tiles(c, M, N)
+        spread = (t * 1.0 / (bm(c) * bn(c)), min(bk(c), 32), -smem_bytes(c))
+        if exact
+            exactspread = firstmax(exactspread, i, spread)
+            t >= cores && (exactfilling = firstmax(exactfilling, i, filling(c)))
+        else
+            guardedspread = firstmax(guardedspread, i, spread)
+            t >= cores && (guardedfilling = firstmax(guardedfilling, i, filling(c)))
+        end
+    end
+    pool, filled = exactspread[1] == 0 ? (guardedspread[1], guardedfilling[1]) : (exactspread[1], exactfilling[1])
+    pool == 0 && throw(ArgumentError("no $AT config fits this device"))
+    return table[filled == 0 ? pool : filled].config
+end
+
+"The first guarded twin of `candidates(AT)` that `rankedconfig` accepts, or `nothing`."
+function firstguarded(caps, ::Type{AT}, ::Type{Ta}, ::Type{Tb}) where {AT,Ta,Tb}
+    atoms, table = candidatetable(guardedcandidates, AT, Ta, Tb)
+    supports = map(A -> supported(A, caps, Ta, Ta) && supported(A, caps, Ta, Tb), atoms)
+    for c in table
+        fitslimits(c, caps) && supports[c.atom] && return c.config
+    end
+    return nothing
+end
+
+# Scratch can push an otherwise legal exact tile over the memory budget. Try its guarded
+# twin first, then the guarded tiles of the device's atom, then `choose`'s pick.
+function guardedalternative(cfg::Type{C}, caps, M, N, K, ::Type{Ta}, ::Type{Tb}) where {C<:Config,Ta,Tb}
+    twin = rankedconfig(guardedconfig(cfg), caps, M, N, K, Ta, Tb)
+    twin === nothing || return operandconfig(twin, caps, Ta, Tb, (:r,:k))
+    other = firstguarded(caps, atomfor(caps, Ta, Tb), Ta, Tb)
+    other === nothing || return operandconfig(other, caps, Ta, Tb, (:r,:k))
+    return choose(caps, M, N, K, Ta, Tb)
+end
 
 function inputlayouts(A, B)
     a = gemmstrides(A); b = gemmstrides(B)
@@ -328,13 +422,18 @@ function inputlayouts(A, B)
 end
 
 "Match cooperative staging to input strides when the resulting tile fits."
-function operandconfig(cfg, caps, Ta, Tb, layouts)
+function operandconfig(cfg::Type{C}, caps, ::Type{Ta}, ::Type{Tb}, layouts) where {C<:Config,Ta,Tb}
     p = params(cfg)
     p.AT <: Cooperative || return cfg
     # A supplied layout policy is explicit, including in an autotuned ranking.
     p.PIPE isa Type && p.PIPE <: OperandLayouts && return cfg
     la, lb = layouts
     la === vecdim(cfg, Val(:A)) && lb === vecdim(cfg, Val(:B)) && return cfg
+    return operandconfig(cfg, caps, Ta, Tb, Val(la), Val(lb))
+end
+# Specialized on the layouts, so the new configuration is a constant, not built per call.
+function operandconfig(cfg::Type{C}, caps, ::Type{Ta}, ::Type{Tb}, ::Val{la}, ::Val{lb}) where {C<:Config,Ta,Tb,la,lb}
+    p = params(cfg)
     policy = OperandLayouts{p.PIPE,la,lb}
     # Row-major A must not inherit the unpadded column-major tile's bank stride.
     pad = (la === :k ? max(1, p.PAD[1]) : p.PAD[1], p.PAD[2])
@@ -342,33 +441,40 @@ function operandconfig(cfg, caps, Ta, Tb, layouts)
     return fitsdevice(c, caps, Ta) && legal(c, Tb) ? c : cfg
 end
 
-function executionconfig(cfg, caps, M, N, K, Ta, Tb, guarded_output)
+function executionconfig(cfg::Type{C}, caps, M, N, K, ::Type{Ta}, ::Type{Tb}, guarded_output) where {C<:Config,Ta,Tb}
     splits = splitsfor(cfg, caps, M, N, K)
-    if splits == 1 && atomof(cfg) <: Cooperative && isexact(cfg) && guarded_output
-        # Scratch can push an otherwise legal exact tile over the memory budget.
-        # Try its guarded twin first, then other legal tiles.
-        alternatives = Iterators.flatten(((cfg,), candidates(atomfor(caps, Ta, Tb))))
-        cfg = choose(caps, M, N, K, Ta, Tb; ranking=(guardedconfig(c) for c in alternatives))
-        splits = splitsfor(cfg, caps, M, N, K)
-    end
-    return cfg, splits
+    splits == 1 && atomof(cfg) <: Cooperative && isexact(cfg) && guarded_output || return cfg, splits
+    guarded = guardedalternative(cfg, caps, M, N, K, Ta, Tb)
+    return guarded, splitsfor(guarded, caps, M, N, K)::Int
+end
+
+"""The execution of a selected `cfg`: its operand layouts ([`operandconfig`](@ref)), split
+count and guarded twin ([`executionconfig`](@ref)). Specialized on the configuration, so
+selection makes one dynamic call here."""
+function executionchoice(cfg::Type{C}, caps, M, N, K, ::Type{Ta}, ::Type{Tb}, layouts, guarded_output) where {C<:Config,Ta,Tb}
+    c = operandconfig(cfg, caps, Ta, Tb, layouts)
+    # A layout policy is a new configuration, which `operandconfig` returns unchanged.
+    c === cfg || return executionchoice(c, caps, M, N, K, Ta, Tb, layouts, guarded_output)
+    guarded, splits = executionconfig(cfg, caps, M, N, K, Ta, Tb, guarded_output)
+    # `cfg` itself, not the equal `guarded`, keeps the choice's type a constant.
+    return guarded === cfg ? ExecutionChoice(cfg, splits) : ExecutionChoice(guarded, splits)
 end
 
 "Whether an explicit execution choice can run unchanged for this operation."
-function executionlegal(choice::ExecutionChoice{<:Type{<:Config}}, caps, M, N, K, Ta, Tb, guarded_output;
-                        workgroup_bound_supported=false)
+function executionlegal(choice::ExecutionChoice{<:Type{<:Config}}, caps, M, N, K, ::Type{Ta}, ::Type{Tb}, guarded_output;
+                        workgroup_bound_supported=false) where {Ta,Tb}
     cfg, splits = choice.config, choice.splits
     bound = choice.workgroup_bound
     bound === nothing || (workgroup_bound_supported && wgsize(cfg) <= bound <= caps.workgrouplimit) || return false
-    fitsdevice(cfg, caps, Ta) && legal(cfg, Tb) && supported(atomof(cfg), caps, Ta, Tb) || return false
+    fitsinputs(cfg, caps, Ta, Tb) || return false
     isexact(cfg) && !(M % bm(cfg) == N % bn(cfg) == K % bk(cfg) == 0) && return false
     splits > 1 && params(cfg).ST != 1 && return false
     splits == 1 && atomof(cfg) <: Cooperative && isexact(cfg) && guarded_output && return false
     return true
 end
 
-function chooseexecution(caps, M, N, K, Ta, Tb; Tc=nothing, ranking=nothing,
-                         layouts=(:r,:k), guarded_output=false, workgroup_bound_supported=false)
+function chooseexecution(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing, ranking=nothing,
+                         layouts=(:r,:k), guarded_output=false, workgroup_bound_supported=false) where {Ta,Tb}
     if ranking !== nothing
         for entry in ranking
             if entry isa ExecutionChoice
@@ -377,13 +483,12 @@ function chooseexecution(caps, M, N, K, Ta, Tb; Tc=nothing, ranking=nothing,
             else
                 cfg = rankedconfig(entry, caps, M, N, K, Ta, Tb)
                 cfg === nothing && continue
-                cfg = operandconfig(cfg, caps, Ta, Tb, layouts)
-                return ExecutionChoice(executionconfig(cfg, caps, M, N, K, Ta, Tb, guarded_output)...)
+                return executionchoice(cfg, caps, M, N, K, Ta, Tb, layouts, guarded_output)
             end
         end
     end
-    cfg = choose(caps, M, N, K, Ta, Tb; Tc, layouts)
-    return ExecutionChoice(executionconfig(cfg, caps, M, N, K, Ta, Tb, guarded_output)...)
+    cfg = chooseconfig(caps, M, N, K, Ta, Tb; Tc, ranking=nothing, layouts)
+    return executionchoice(cfg, caps, M, N, K, Ta, Tb, layouts, guarded_output)
 end
 
 guardedoutput(output, β=0f0) = !iszero(β) || !wideok(output, (output[3], output[4]))
