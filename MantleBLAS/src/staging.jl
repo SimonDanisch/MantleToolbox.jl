@@ -63,25 +63,6 @@ end
 copy_pointer(::BlockBase{AI}, base, X, origin, advance, deltas, lane, bytes) where {AI} =
     :(pointer($X, +($origin, $(uniform_terms(AI, (advance, deltas...))...))) + $lane)
 
-# A [`Shifted`](@ref) block's wide copies: the byte offset from the tile's row origin
-# `rowbase` (its K advance and repetition delta included) at most `last`, the offset of
-# the operand's last whole vector (`shifted_last`). The host's proof for `UniformBase`
-# keeps the sum in 32 bits.
-function shifted_pointer(::UniformBase{AI}, rowbase, advance, deltas, lane, bytes, last) where {AI}
-    k, stride = advance
-    terms = [lane; :(($k % UInt32) * ($stride % UInt32) * UInt32($bytes));
-             [:(($(d) * $AI($bytes)) % UInt32) for d in uniform_terms(AI, deltas)]]
-    :($rowbase + min(+($(terms...)), $last))
-end
-shifted_pointer(::BlockBase{AI}, rowbase, advance, deltas, lane, bytes, last) where {AI} =
-    :($rowbase + min(+($lane, $([:($t * $AI($bytes)) for t in uniform_terms(AI, (advance, deltas...))]...)), $last))
-"""The byte offset, from a tile's row origin, of the last whole vector of the operand: `rows`
-rows and `ks` K values past the origin, strides `xr`, `xk`, in the copy's offset type."""
-shifted_last(::UniformBase{AI}, rows, ks, xr, xk, bytes) where {AI} =
-    :(unsigned_limit(($AI($rows) * $AI($xr) + $AI($ks) * $AI($xk)) * $AI($bytes)))
-shifted_last(::BlockBase{AI}, rows, ks, xr, xk, bytes) where {AI} =
-    :(($AI($rows) * $AI($xr) + $AI($ks) * $AI($xk)) * $AI($bytes))
-
 # ── copies: global -> registers -> shared ────────────────────────────────────
 
 """

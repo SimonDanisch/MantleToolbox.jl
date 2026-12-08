@@ -198,6 +198,27 @@ function cpu()
             end
         end
     end
+    # 01153ac9 lowered every Config copy through the plan copy program, whose shifted blocks
+    # clamped each fetch's offset in the loop and whose element copies evaluated every
+    # element's coordinates on their own: the ragged default (a guarded 192-row tile) ran 18%
+    # slower on gfx1151, an element-copied A 19% slower on RADV (2026-12-08). A shifted
+    # block's rows are clamped once in its setup (Tensile's graShift) and fetched as interior
+    # ones; an element is its repetition's base plus a constant (CuTe's value strides).
+    @testset "shifted rows clamp in the setup, elements offset one base" begin
+        cfg = MB.Config{MB.Coop,6,4,2,2,2,(2,2),false,8,Int32,1}
+        p = MB.config_launch_plan(cfg, Val(:r), Val(:k), Val(true), Val(true), Float16, Float16)
+        for op in (:A, :B), address in (MB.UniformBase{Int64}(), MB.BlockBase{Int64}())
+            prog = MB.planned_copy_program(p, op, :r, :vec, Float16, address, Int64, MB.Shifted())
+            @test occursin("min(", string(prog.setup)) && !occursin("min(", string(Expr(:block, prog.fetches...)))
+            @test !occursin("bounded_load", string(Expr(:block, prog.fetches...)))
+        end
+        q = MB.config_launch_plan(cfg, Val(:k), Val(:r), Val(false), Val(false), Float16, Float16)
+        for access in (MB.Interior(), MB.Shifted(), MB.Residue())
+            prog = MB.planned_copy_program(q, :A, :k, :plain, Float16, MB.BlockBase{Int64}(), Int64, access)
+            fetches = string(Expr(:block, prog.fetches...))
+            @test occursin("planelement", fetches) && !occursin("Layout", fetches)
+        end
+    end
     @testset "an unguarded copy has only interior blocks" begin
         p = MB.GemmPlan(MB.Config{MB.FMA{2,2},2,2,2,2,4,(1,1),true,8,Int32,1}; input_types=(Float32, Float32))
         @test MB.copy_bounds(p.copy_a) === MB.Unguarded()

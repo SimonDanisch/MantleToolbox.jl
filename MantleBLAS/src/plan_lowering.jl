@@ -235,9 +235,14 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
     tag=access_tag(access)
     firstlo=Symbol(op,mode,tag,:planlo,0)
     base=Symbol(op,mode,tag,:planbase); origin=copy_origin(address,xo,r0,xr)
-    tile=(;cfg,I,AI,Tg,address,X,xo,xr,xk,r0,RT,V,row,kk,origin,base,vec=mode===:vec,
-          direction=copy_access_metadata(copy).direction,
-          rowbase=Symbol(op,mode,tag,:planrowbase),last=Symbol(op,mode,tag,:planlast))
+    direction=copy_access_metadata(copy).direction
+    # A repetition's values in one row of the operand: one vector, or elements along K.
+    rowwise=mode===:vec || direction===:k
+    threads=domain[1]
+    # Value `v`'s (row, K) offset from value 0 of its repetition, where every thread agrees
+    # (CuTe's partition: the value modes' strides), else nothing.
+    value_delta(v,q)=agree(t->copy.map(t,v,q).-copy.map(t,0,q),threads) ? copy.map(0,v,q).-copy.map(0,0,q) : nothing
+    tile=(;cfg,I,AI,Tg,address,X,xo,xr,xk,r0,RT,V,row,kk,origin,base,vec=mode===:vec,direction,rowwise)
     push!(setup.args,planned_block_setup(access,tile))
     # The fetched chunk holding value `v` of repetition `q`.
     fetched(q,v)=Symbol(op,mode,tag,:planv,q,:_,v÷chunk)
@@ -253,19 +258,45 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
         end
         unit==sw ? :($(dest(n))=$I(1)+$(at(part.destination,v,q))÷$I($sw)) : :($(dest(n))=$(at(part.destination,v,q)))
     end
+    clamped=access isa Shifted && rowwise
     for rep in 0:domain[3]-1
         fetch=quote end
         lo=Symbol(op,mode,tag,:planlo,rep); vals=Symbol(op,mode,tag,:planvalues,rep)
-        if offsets===nothing || rep==0
+        # The repetition's first row: a shifted block's row access moves back inside the
+        # operand once, here, as Tensile's graShift clamps a load's free-dimension offset (to
+        # the last row, or the first row of the last whole vector of rows); its K loop then
+        # fetches as an interior block does.
+        rq=if clamped
+            r=Symbol(op,mode,tag,:planrow,rep)
+            last=mode===:vec && direction===:r ? V : 1
+            push!(setup.args,:($r=min($r0+$(row(0,rep)),$RT-$I($last))-$r0))
+            r
+        else
+            row(0,rep)
+        end
+        kq=Symbol(op,mode,tag,:plank,rep)
+        push!(setup.args,:($kq=$(kk(0,rep))))
+        if offsets===nothing || rep==0 || clamped
             # Host proof established the byte range; truncation carries that proof
             # without introducing a redundant device-side conversion exception.
-            push!(setup.args,:($lo = $(lane_offset(address,lane_elements(address,((row(0,rep),xr),(kk(0,rep),xk))),sizeof(Tg)))))
+            push!(setup.args,:($lo = $(lane_offset(address,lane_elements(address,((rq,xr),(kq,xk))),sizeof(Tg)))))
             lane,deltas=lo,()
         else
             dr,dk=offsets.coordinate[rep+1]
             lane,deltas=firstlo,((dr,xr),(dk,xk))
         end
-        mode===:vec && push!(fetch.args,:($vals=$(planned_vector_fetch(access,(;tile...,lane,deltas,rep)))))
+        if mode===:plain
+            # One base per repetition, each value a constant offset from it: an index into the
+            # operand for elements fetched unbounded, else a 32-bit offset from the block origin.
+            eb=Symbol(op,mode,tag,:planelement,rep)
+            push!(setup.args,clamped || access isa Interior ?
+                :($eb=+($AI($xo),$AI($r0)*$AI($xr),$AI($rq)*$AI($xr),$AI($kq)*$AI($xk))) :
+                :($eb=$(lane_elements(UniformBase{AI}(),((rq,xr),(kq,xk))))))
+        else
+            eb=nothing
+        end
+        tile_rep=(;tile...,lane,deltas,rep,eb,kq,clamped)
+        mode===:vec && push!(fetch.args,:($vals=$(planned_vector_fetch(clamped ? Interior() : access,tile_rep))))
         for w in 0:W-1
             v=Symbol(op,mode,tag,:planv,rep,:_,w)
             # Each store's destination, set up with its first source's chunk, in source
@@ -279,7 +310,8 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
             else
                 elements=Any[]
                 for j in 0:chunk-1
-                    push!(elements,planned_element_fetch(access,(;tile...,value=w*chunk+j,rep)))
+                    value=w*chunk+j
+                    push!(elements,planned_element_fetch(clamped ? Interior() : access,(;tile_rep...,value,delta=value_delta(value,rep))))
                 end
                 packed=chunk==8 ? Expr(:tuple,[:(packhalves($(elements[j]),$(elements[j+1]))) for j in 1:2:8]...) :
                     Expr(:tuple,[:(VecElement($x)) for x in elements]...)
@@ -307,18 +339,11 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
 end
 
 
-# What a block access sets up once per tile.
+# What a block access sets up once per tile: a shifted block whose accesses lie in one row
+# clamps those rows (above) and fetches from the interior's base.
 planned_block_setup(::Interior,t)=t.vec ? copy_base(t.address,t.base,t.X,t.origin) : nothing
 planned_block_setup(::Residue,t)=nothing
-function planned_block_setup(::Shifted,t)
-    AI=t.AI; I=t.I
-    t.vec || return nothing
-    rows,ks=t.direction===:r ? (:($(t.RT)-$(t.r0)-$I($(t.V))),:(K-$I(1))) : (:($(t.RT)-$(t.r0)-$I(1)),:(K-$I($(t.V))))
-    quote
-        $(t.rowbase)=pointer($(t.X),$(t.origin))
-        $(t.last)=$(shifted_last(t.address,rows,ks,t.xr,t.xk,sizeof(t.Tg)))
-    end
-end
+planned_block_setup(::Shifted,t)=t.rowwise ? planned_block_setup(Interior(),t) : nothing
 
 # A block's bounded region: its origin, element (r0, kf), and its byte limit (residue_limit).
 residue_origin(t)=(AI=t.AI; :(pointer($(t.X),$AI($(t.xo))+$AI($(t.r0))*$AI($(t.xr))+$AI(kf)*$AI($(t.xk)))))
@@ -334,10 +359,6 @@ function planned_vector_fetch(::Interior,t)
     loader=prefetch_staging(t.cfg) ? :readonly16 : :load16
     planned_vectors(t,:($loader($ptr)))
 end
-function planned_vector_fetch(::Shifted,t)
-    ptr=shifted_pointer(t.address,t.rowbase,(:kf,t.xk),t.deltas,t.lane,sizeof(t.Tg),t.last)
-    planned_vectors(t,planned_vector_type(t)===V4h ? :(plan_load8($ptr)) : :(load16($ptr)))
-end
 # The repetition's K predicate is its first value's: a vector along K lies wholly before
 # or past K, which the host proved a multiple of its width.
 function planned_vector_fetch(::Residue,t)
@@ -345,27 +366,35 @@ function planned_vector_fetch(::Residue,t)
     delta=[:(($d*$AI($bytes))%UInt32) for d in uniform_terms(AI,t.deltas)]
     offset=:(+($(t.lane)%UInt32,$(delta...)))
     planned_vectors(t,:(Shaders.bounded_load($(planned_vector_type(t)),$(residue_origin(t)),
-        ifelse($(t.kk(0,t.rep))<K-kf,$offset,OUTSIDE),$(residue_bound(t)))))
+        ifelse($(t.kq)<K-kf,$offset,OUTSIDE),$(residue_bound(t)))))
 end
 
-# One element fetch: value `value` of repetition `rep`, converted to the staging type.
-element_terms(t)=((t.row(t.value,t.rep),t.xr),(t.kk(t.value,t.rep),t.xk))
+# One element fetch: value `value` of repetition `rep`, converted to the staging type: its
+# repetition's base `eb` plus the value's constant (row, K) offset `delta` where the
+# partition has one, else its own coordinates.
 function planned_element_index(t)
     AI=t.AI
-    :(+($AI($(t.xo)),$AI($(t.r0))*$AI($(t.xr)),$AI(kf)*$AI($(t.xk)),$(uniform_terms(AI,element_terms(t))...)))
+    t.delta===nothing && return :(+($AI($(t.xo)),$AI($(t.r0))*$AI($(t.xr)),$AI(kf)*$AI($(t.xk)),
+        $(uniform_terms(AI,((t.row(t.value,t.rep),t.xr),(t.kk(t.value,t.rep),t.xk)))...)))
+    :(+($(t.eb),$AI(kf)*$AI($(t.xk)),$(uniform_terms(AI,((t.delta[1],t.xr),(t.delta[2],t.xk)))...)))
 end
 planned_element_fetch(::Interior,t)=:(@inbounds $(stagingtype(t.cfg))($(t.X)[$(planned_element_index(t))]))
 # A shifted or residue element: a bounded load from the block's origin, one per access as
 # CuTe predicates them; rows past the operand read what the limit lets them (they reach only
 # dropped rows of C), a residue element past K reads zero. The host proved the block's span
 # 32-bit, so its offset is 32-bit arithmetic.
-planned_element_offset(t)=(address=UniformBase{t.AI}();
-    lane_offset(address,lane_elements(address,element_terms(t)),sizeof(t.Tg)))
+function planned_element_offset(t)
+    address=UniformBase{t.AI}()
+    t.delta===nothing && return lane_offset(address,lane_elements(address,
+        ((t.row(t.value,t.rep),t.xr),(t.kk(t.value,t.rep),t.xk))),sizeof(t.Tg))
+    lane_offset(address,:(+($(t.eb),$(lane_elements(address,((t.delta[1],t.xr),(t.delta[2],t.xk)))))),sizeof(t.Tg))
+end
+planned_element_k(t)=t.delta===nothing ? t.kk(t.value,t.rep) : :($(t.kq)+$(t.I)($(t.delta[2])))
 planned_element_fetch(::Shifted,t)=
     :($(stagingtype(t.cfg))(Shaders.bounded_load($(t.Tg),$(residue_origin(t)),$(planned_element_offset(t)),$(residue_bound(t)))))
 planned_element_fetch(::Residue,t)=
     :($(stagingtype(t.cfg))(Shaders.bounded_load($(t.Tg),$(residue_origin(t)),
-        ifelse($(t.kk(t.value,t.rep))<K-kf,$(planned_element_offset(t)),OUTSIDE),$(residue_bound(t)))))
+        ifelse($(planned_element_k(t))<K-kf,$(planned_element_offset(t)),OUTSIDE),$(residue_bound(t)))))
 
 # Element `i` (from zero) of a fetched shared vector, for a store that gathers several.
 @inline shared_element(v::U4,i)=reinterpret(Float16,(v[(i>>1)+1].value>>(16*(i&1)))%UInt16)
