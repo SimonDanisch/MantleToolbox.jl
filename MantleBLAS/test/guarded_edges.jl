@@ -71,37 +71,8 @@ const NAMES = Dict(:A => (:A, :ao, :ar, :ac, :tm, :M), :B => (:B, :bo, :bc, :br,
 access_name(::MB.Shifted) = :shifted
 access_name(::MB.Residue) = :residue
 
-"""A Config's staging of operand `op` for `access` blocks, evaluated on the CPU for every
-lane: the fetched elements and the ones expected at the coordinates its setup computes."""
-function config_block(cfg, op, mode, access, X, xo, strides, origin, extent, address)
-    I = MB.params(cfg).I; vd = MB.vecdim(cfg, Val(op)); T = eltype(X)
-    (; setup, fetches) = MB.staging(cfg, op, vd, mode, T, address, access)
-    tag = access_name(access); reps = length(fetches)
-    vals = [Symbol(op, mode, tag, :v, rep) for rep in 0:reps-1]
-    coords = [x for rep in 0:reps-1 for x in (Symbol(op, mode, tag, :rr, rep), Symbol(op, mode, tag, :kk, rep))]
-    s, sxo, sr, sk, so, st = NAMES[op]
-    f = Core.eval(MB, :(($s, $sxo, $sr, $sk, $so, $st, K, kf, tid) -> begin
-        $setup
-        $(fetches...)
-        (($(vals...),), ($(coords...),))
-    end))
-    got = Any[]; want = Any[]
-    for tid in 0:MB.wgsize(cfg)-1
-        v, c = Base.invokelatest(f, X, I(xo), I.(strides)..., I(origin[1]), I(extent[1]), I(extent[2]), I(origin[2]), I(tid))
-        for rep in 0:reps-1
-            values = mode === :vec ? reduce(vcat, (stage_elements(MB.stagingtype(cfg), x) for x in v[rep+1])) :
-                                     stage_elements(MB.stagingtype(cfg), v[rep+1])
-            for j in 0:length(values)-1
-                push!(got, values[j+1])
-                r, k = c[2rep+1] + (vd === :r ? j : 0), c[2rep+2] + (vd === :k ? j : 0)
-                push!(want, expected(X, xo, strides, origin, extent, r, k))
-            end
-        end
-    end
-    got, want
-end
-
-"The same for a plan's copy program, at the coordinates its copy map names."
+"""A plan's copy program of operand `op` for `access` blocks, evaluated on the CPU for every
+lane: the fetched elements and the ones expected at the coordinates its copy map names."""
 function plan_block(p, op, mode, access, X, xo, strides, origin, extent, address)
     cfg = MB.plan_config(p); I = MB.params(cfg).I
     copy = op === :A ? p.copy_a : p.copy_b
@@ -184,15 +155,16 @@ function cpu()
         rng = MersenneTwister(11)
         address = MB.BlockBase{Int64}()
         for access in (MB.Shifted(), MB.Residue())
-            # Element loads of register and cooperative-matrix tiles, Config staging and plans.
+            # Element loads of register and cooperative-matrix tiles: the plans of Config launches
+            # walking either dimension first, and the canonical plans. The 192-row Coop tile's
+            # passes do not cover whole rows of blocks (its partition composes at run time).
             for cfg in (GUARDED..., COOPERATIVE...), op in (:A, :B)
                 T = MB.atomof(cfg) <: MB.Cooperative ? Float16 : Float32
-                # These cooperative-matrix tiles have no Config plan (their copy does not tile the workgroup).
-                plans = MB.atomof(cfg) <: MB.Cooperative ? () :
-                    (MB.GemmPlan(cfg; input_types=(T, T)), MB.GemmPlan(cfg; input_types=(T, T), copy_order=(:k, :r)))
+                plans = (MB.config_launch_plan(cfg, Val(:r), Val(:k), Val(false), Val(false), T, T),
+                         MB.config_launch_plan(cfg, Val(:k), Val(:r), Val(false), Val(false), T, T),
+                         MB.GemmPlan(cfg; input_types=(T, T)), MB.GemmPlan(cfg; input_types=(T, T), copy_order=(:k, :r)))
                 blocks(access, op === :A ? MB.bm(cfg) : MB.bn(cfg), MB.bk(cfg)) do strides, origin, extent, _
                     X = operand_memory(rng, T, extent..., 5, strides)
-                    @test matches(config_block(cfg, op, :plain, access, X, 5, strides, origin, extent, address)...)
                     for p in plans
                         @test matches(plan_block(p, op, :plain, access, X, 5, strides, origin, extent, address)...)
                     end
@@ -204,10 +176,11 @@ function cpu()
                 T = MB.atomof(cfg) <: MB.Cooperative ? Float16 : Float32; V = 16 ÷ sizeof(T)
                 vd = MB.vecdim(cfg, Val(op))
                 MB.staginglegal(cfg, op, V) || continue
+                p = MB.config_launch_plan(cfg, Val(MB.vecdim(cfg, Val(:A))), Val(MB.vecdim(cfg, Val(:B))), Val(true), Val(true), T, T)
                 blocks(access, op === :A ? MB.bm(cfg) : MB.bn(cfg), MB.bk(cfg); pad=V, multiple=V) do strides, origin, extent, contiguous
                     contiguous === vd || return
                     X = operand_memory(rng, T, extent..., 1 + V, strides)
-                    @test matches(config_block(cfg, op, :vec, access, X, 1 + V, strides, origin, extent, address)...)
+                    @test matches(plan_block(p, op, :vec, access, X, 1 + V, strides, origin, extent, address)...)
                 end
             end
             # The guarded reference recipes: four halves per copy, or eight packed in pairs.
@@ -311,15 +284,14 @@ function gpu(d, checkcase)
         end
     end
     @testset "guarded cooperative-matrix tiles $(typeof(d))" begin
-        # These tiles have no Config plan (their copy does not tile the workgroup).
         for cfg in COOPERATIVE
             MB.fitsdevice(cfg, Mantle.caps(d), Float16) || (@test_skip MB.fitsdevice(cfg, Mantle.caps(d), Float16); continue)
             m, n, k = MB.bm(cfg), MB.bn(cfg), MB.bk(cfg)
             for shape in ((m - 3, n + 5, 2k + 1), (1, 1, 1), (m + 8, n - 8, k + 8), (2, 3, 0), (0, n, k))
-                checkcase(d, cfg, shape; input=Float16, output=Float16, α=0.75f0, β=0.25f0, bias=true, offset=true, plans=false)
+                checkcase(d, cfg, shape; input=Float16, output=Float16, α=0.75f0, β=0.25f0, bias=true, offset=true)
             end
-            checkcase(d, cfg, (m + 8, n + 16, 3k + 8); input=Float16, output=Float32, plans=false)
-            checkcase(d, cfg, (m - 5, n + 3, 2k - 1); input=Float16, output=Float32, ta=true, tb=true, splits=2, plans=false)
+            checkcase(d, cfg, (m + 8, n + 16, 3k + 8); input=Float16, output=Float32)
+            checkcase(d, cfg, (m - 5, n + 3, 2k - 1); input=Float16, output=Float32, ta=true, tb=true, splits=2)
         end
     end
     @testset "tune prints one line per compiled candidate $(typeof(d))" begin

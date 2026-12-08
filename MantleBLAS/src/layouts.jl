@@ -329,13 +329,17 @@ every coordinate `c` of `b`. `b` may also be an integer `n` (the layout `n:1`), 
 a tiler: a tuple of those applied to the corresponding modes of `a`, whose other modes
 are dropped. Throws where CuTe's divisibility conditions fail. A swizzled or padded
 `a` keeps its offset function outside and composes its inner layout."""
-function composition(a::Layout, b::Layout)
+composition(a::Layout, b::Layout) = divisible(divisible_composition(a, b))
+composition(a::Layout, b::Integer) =
+    (flat = coalesce_x(a); divisible(composition_impl(layout_shape(flat), layout_stride(flat), b, 1)))
+divisible(l::Layout) = l
+divisible(::Nothing) = throw(ArgumentError("composition: divisibility condition"))
+"""The composition of `a` and `b`, or `nothing` where CuTe's divisibility conditions fail."""
+function divisible_composition(a::Layout, b::Layout)
     algebra_strides(b)
     flat = coalesce_x(a)
     composition_impl(layout_shape(flat), layout_stride(flat), layout_shape(b), layout_stride(b))
 end
-composition(a::Layout, b::Integer) =
-    (flat = coalesce_x(a); composition_impl(layout_shape(flat), layout_stride(flat), b, 1))
 composition(a::Layout, ::Colon) = a
 function composition(a::Layout, tiler::Tuple)
     length(tiler) <= layout_rank(a) || throw(ArgumentError("a tiler has more modes than the layout"))
@@ -346,7 +350,8 @@ composition(sw::Swizzle, b::Union{Layout,ComposedLayout}) = ComposedLayout(sw, b
 composition(pad::BlockPad, b::Union{Layout,ComposedLayout}) = ComposedLayout(pad, b)
 
 function composition_impl(ls, ld, rs::Tuple, rd::Tuple)
-    make_layout(map((s, d) -> composition_impl(ls, ld, s, d), rs, rd)...)
+    modes = map((s, d) -> composition_impl(ls, ld, s, d), rs, rd)
+    any(isnothing, modes) ? nothing : make_layout(modes...)
 end
 composition_impl(ls::Integer, ld::Integer, rs::Integer, rd::Integer) = Layout(rs, rd * ld)
 function composition_impl(ls::Tuple, ld::Tuple, rs::Integer, rd::Integer)
@@ -355,15 +360,14 @@ function composition_impl(ls::Tuple, ld::Tuple, rs::Integer, rd::Integer)
     rest_shape, rest_stride = rs, rd
     for i in 1:length(ls)-1
         curr_shape, curr_stride = ls[i], ld[i]
-        rest_stride % curr_shape == 0 || rest_stride < curr_shape ||
-            throw(ArgumentError("composition: stride divisibility condition"))
+        rest_stride % curr_shape == 0 || rest_stride < curr_shape || return nothing
         next_shape = cld(curr_shape, abs(rest_stride))
         next_stride = cld(abs(rest_stride), curr_shape) * sign(rest_stride)
         if next_shape == 1 || rest_shape == 1
             rest_stride = next_stride
         else
             new_shape = min(next_shape, rest_shape)
-            rest_shape % new_shape == 0 || throw(ArgumentError("composition: shape divisibility condition"))
+            rest_shape % new_shape == 0 || return nothing
             push!(result_shape, new_shape); push!(result_stride, rest_stride * curr_stride)
             rest_shape ÷= new_shape; rest_stride = next_stride
         end
@@ -538,6 +542,11 @@ downcast_mode(s::Integer, d::Integer, n) = d == 1 ? (s * n, 1) : (s, d * n)
 downcast_mode(s::Tuple, d::Tuple, n) = (m = map((x, y) -> downcast_mode(x, y, n), s, d); (map(first, m), map(last, m)))
 "CuTe `downcast`: the layout in units of `1/n` elements (stride-one modes grow, others scale)."
 downcast(l::Layout, n::Integer) = Layout(downcast_mode(layout_shape(l), algebra_stride_tree(l), n)...)
+# A swizzle of units of 2^M elements permutes units of 2^M n of the finer ones.
+function downcast(l::ComposedLayout{Swizzle{B,M,S}}, n::Integer) where {B,M,S}
+    ispow2(n) || throw(ArgumentError("a swizzled layout downcasts by a power of two"))
+    ComposedLayout(Swizzle{B,M+trailing_zeros(n),S}(), downcast(l.inner, n))
+end
 algebra_stride_tree(l::Layout) = (algebra_strides(l); layout_stride(l))
 
 # CuTe make_swizzle<Y,Z>: the swizzle XORing the bits of mask y into those of mask z.

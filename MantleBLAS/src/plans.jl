@@ -98,41 +98,58 @@ end
 config_mma(cfg) = (p = params(cfg);
     TiledMMA(MatrixAtom(p.AT); subgroups=(p.WM,p.WN), atoms=(p.STM,p.STN,p.KA)))
 
-"""The tiled copy of a configuration's operand `op` tile (R x K): blocks of `V` elements
-along its shared vector dimension, the workgroup's threads walking the blocks along
-`order` first. A pass covers `WG` blocks of that dimension or, where it has fewer, all of
-them and `WG` blocks in all."""
-function config_tiled_copy(cfg, op, V; order=vecdim(cfg,Val(op)))
+"""
+    config_copy_ownership(cfg, op, V; order) -> LogicalMap
+
+Who copies what of a configuration's operand `op` tile (R x K): blocks of `V` elements
+along its shared vector dimension, numbered along `order` (`:r` or `:k`) first; pass `q`
+of thread `t` copies block `t + q*WG`. That is Tensile's global read tile and unroll
+assignment (KernelWriter.py 4509-4565) as CuTe's composition of the block walk with the
+threads' and passes' layout; the composition coalesces the walk, so a pass need not cover
+whole rows of blocks.
+"""
+function config_copy_ownership(cfg, op, V; order=vecdim(cfg,Val(op)))
     order in (:r,:k) || throw(ArgumentError("copy order must be :r or :k"))
-    R = op === :A ? bm(cfg) : bn(cfg); K = bk(cfg); WG=wgsize(cfg)
-    vd=vecdim(cfg,Val(op)); block=vd===:r ? (V,1) : (1,V)
-    grid=(R÷block[1],K÷block[2])                   # blocks along r and k
-    fast=order===:r ? 1 : 2
-    if WG <= grid[fast]
-        grid[fast] % WG == 0 || throw(ArgumentError("copy thread factor does not divide the tile"))
-        pass=Base.setindex((1,1),WG,fast)
-    else
-        WG % grid[fast] == 0 && grid[3-fast] % (WG÷grid[fast]) == 0 ||
-            throw(ArgumentError("copy tile does not divide the workgroup"))
-        pass=Base.setindex(Base.setindex((0,0),grid[fast],fast),WG÷grid[fast],3-fast)
-    end
-    tiler=map(*,pass,block)
-    values=Layout(V,vd===:r ? 1 : tiler[1])
-    threads=order===:r ? Layout(pass) : Layout(pass,(pass[2],1))
-    tiled_copy(tiler,threads,values)
+    R = op === :A ? bm(cfg) : bn(cfg); K = bk(cfg); WG = wgsize(cfg)
+    vd = vecdim(cfg,Val(op)); block = vd === :r ? (V,1) : (1,V)
+    R % block[1] == 0 && K % block[2] == 0 || throw(ArgumentError("copy vectors do not divide the tile"))
+    grid = (R ÷ block[1], K ÷ block[2])             # blocks along r and k
+    step = (block[1], R * block[2])                  # a block's step in the column-major tile
+    walk = order === :r ? Layout(grid, step) : Layout(reverse(grid), reverse(step))
+    passes, left = divrem(prod(grid), WG)
+    left == 0 || throw(ArgumentError("copy tile does not divide the workgroup"))
+    tq = composition(walk, Layout((WG, passes), (1, WG)))
+    repeats = passes == 1 ? Layout(1, 0) : layout_mode(tq, 2)
+    LogicalMap(make_layout(layout_mode(tq, 1), Layout(V, vd === :r ? 1 : R), repeats), (R, K))
 end
 
-"Build a copy ownership map independently of its source and shared memory maps."
-function operand_copy_plan(cfg, op, Tg; order=vecdim(cfg,Val(op)))
+"""Build a copy ownership map independently of its source and shared memory maps: `width`
+elements per thread and pass, by default 16 bytes where the tile's staging takes them."""
+function operand_copy_plan(cfg, op, Tg; order=vecdim(cfg,Val(op)),
+                           width=staginglegal(cfg,op,16÷sizeof(Tg)) ? 16÷sizeof(Tg) : sharedwidth(cfg))
     R = op === :A ? bm(cfg) : bn(cfg); K = bk(cfg)
-    V = staginglegal(cfg,op,16÷sizeof(Tg)) ? 16÷sizeof(Tg) : sharedwidth(cfg)
-    coverage=copy_ownership(config_tiled_copy(cfg,op,V;order),(R,K))
+    coverage=config_copy_ownership(cfg,op,width;order)
     source=operand_source((R,K))
     # The configuration's shared tile in elements; its vectors are the only stride-one mode.
     vectors=shared_layout(cfg,Val(op))
-    count(==(1),layout_stride(vectors))==1 || throw(UnsupportedPlan("shared rows one vector apart are no element layout"))
+    count(==(1),layout_stride(affine_layout(vectors)))==1 || throw(UnsupportedPlan("shared rows one vector apart are no element layout"))
     destination=downcast(vectors,sharedwidth(cfg))
-    CopyPlan(coverage,source,destination,GlobalLoad(V;alignment_bytes=16,bounds=copy_bounds(params(cfg).EXACT)))
+    CopyPlan(coverage,source,destination,GlobalLoad(width;alignment_bytes=16,bounds=copy_bounds(params(cfg).EXACT)))
+end
+
+"""
+    config_launch_plan(cfg, Val(LA), Val(LB), Val(VA), Val(VB), Ta, Tb) -> GemmPlan
+
+The plan a Config launch lowers: its canonical plan with each operand's copy walking the
+operand's contiguous dimension (`LA`, `LB`) first, `16 ÷ sizeof(T)` elements per thread and
+pass where the launch reads 16-byte vectors (`VA`, `VB`), one shared vector otherwise, as
+CUTLASS's builders derive a copy's value layout from the operand's alignment. Derived once
+per signature.
+"""
+@generated function config_launch_plan(::Type{C},::Val{LA},::Val{LB},::Val{VA},::Val{VB},::Type{Ta},::Type{Tb}) where {C<:Config,LA,LB,VA,VB,Ta,Tb}
+    width(wide,T)=wide ? 16÷sizeof(T) : sharedwidth(C)
+    copies=(operand_copy_plan(C,:A,Ta;order=LA,width=width(VA,Ta)),operand_copy_plan(C,:B,Tb;order=LB,width=width(VB,Tb)))
+    GemmPlan(C,global_read_offsets(copies,sharedwidth(C);wide=(VA,VB))...)
 end
 
 """A runnable plan for the existing matrix atom, with independently chosen copy ownership.

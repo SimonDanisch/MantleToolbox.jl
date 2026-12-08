@@ -30,26 +30,8 @@ function plan_fetch(p, op, address, X, origin, (xr, xk), r0, kf, tid)
     got, expected
 end
 
-"The same for Config staging, from the coordinates its own setup computes."
-function config_fetch(cfg, op, address, X, origin, (xr, xk), r0, kf, tid)
-    I = MB.params(cfg).I; T = eltype(X); vd = MB.vecdim(cfg, Val(op))
-    (; setup, fetches) = MB.staging(cfg, op, vd, :vec, T, address)
-    R = op === :A ? MB.bm(cfg) : MB.bn(cfg); V = 16 ÷ sizeof(T)
-    reps = R * MB.bk(cfg) ÷ V ÷ MB.wgsize(cfg)
-    vals = [Symbol(op, :vec, :v, rep) for rep in 0:reps-1]
-    coords = [x for rep in 0:reps-1 for x in (Symbol(op, :vec, :rr, rep), Symbol(op, :vec, :kk, rep))]
-    s, xo, sr, sk, so = op === :A ? (:A, :ao, :ar, :ac, :tm) : (:B, :bo, :bc, :br, :tn)
-    f = Core.eval(MB, :(($s, $xo, $sr, $sk, $so, kf, tid) -> begin
-        $setup
-        $(fetches...)
-        (($(vals...),), ($(coords...),))
-    end))
-    v, c = Base.invokelatest(f, X, I(origin), I(xr), I(xk), I(r0), I(kf), I(tid))
-    got = reduce(vcat, (fetched(T, x) for x in v))
-    expected = [X[origin + (r0 + c[2rep+1] + (vd === :r ? j : 0)) * xr + (kf + c[2rep+2] + (vd === :k ? j : 0)) * xk]
-                for rep in 0:reps-1 for j in 0:V-1]
-    got, expected
-end
+"""The plan a Config launch with 16-byte copies along the tile's own vector dimensions lowers."""
+config_plan(cfg, T) = MB.config_launch_plan(cfg, Val(MB.vecdim(cfg, Val(:A))), Val(MB.vecdim(cfg, Val(:B))), Val(true), Val(true), T, T)
 
 # Unit stride along each copy vector, `ld` along the other dimension.
 copy_strides(p, op, ld) = MB.copy_access_metadata(op === :A ? p.copy_a : p.copy_b).direction === :r ? (1, ld) : (ld, 1)
@@ -135,15 +117,19 @@ function cpu()
         end
         winner = MB.Config{MB.Coop,2,4,2,2,1,(0,1),true,4,Int32,MB.Pipeline{1,true,true}}
         plain = MB.Config{MB.Coop,4,4,2,2,2,(2,2),true,8,Int32,1}
-        for cfg in (winner, plain), op in (:A, :B), tid in (0, 101),
+        # Config launches lower their launch plans; a 192-row tile's passes do not cover whole
+        # rows of blocks, so its copy composes its partition at run time.
+        tall = MB.Config{MB.Coop,3,4,4,2,4,(0,1),true,8,Int32,MB.Pipeline{1,true,true}}
+        for cfg in (winner, plain, tall), op in (:A, :B), tid in (0, 101, 255),
             address in (MB.UniformBase{Int32}(), MB.BlockBase{Int32}())
-            strides = MB.vecdim(cfg, Val(op)) === :r ? (1, 264) : (264, 1)
-            got, expected = config_fetch(cfg, op, address, X, 9, strides, 128, 32, tid)
+            tid < MB.wgsize(cfg) || continue
+            p = config_plan(cfg, Float16)
+            got, expected = plan_fetch(p, op, address, X, 9, copy_strides(p, op, 264), 128, 32, tid)
             @test got == expected
         end
         for op in (:A, :B), address in (MB.UniformBase{Int32}(), MB.BlockBase{Int32}())
-            strides = MB.vecdim(FMA_SHARED, Val(op)) === :r ? (1, 136) : (136, 1)
-            got, expected = config_fetch(FMA_SHARED, op, address, Y, 5, strides, 64, 32, 200)
+            p = config_plan(FMA_SHARED, Float32)
+            got, expected = plan_fetch(p, op, address, Y, 5, copy_strides(p, op, 136), 64, 32, 200)
             @test got == expected
         end
     end

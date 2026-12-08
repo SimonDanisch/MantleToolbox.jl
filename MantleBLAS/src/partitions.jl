@@ -74,8 +74,13 @@ function copy_ownership(copy::TiledCopy, shape::Tuple)
 end
 
 """CuTe `partition_S`/`partition_D` of a static `tensor`, a layout over the copy's
-logical tile: (thread, value, repetition) -> its offset."""
-copy_partition(ownership::LogicalMap, tensor::Union{Layout,ComposedLayout}) = composition(tensor, ownership.layout)
+logical tile: (thread, value, repetition) -> its offset. Where CuTe's divisibility fails
+(passes that do not cover whole rows of blocks, `config_copy_ownership`), the same function
+composed at run time: the tensor evaluated at the ownership's tile index."""
+copy_partition(ownership::LogicalMap, tensor::Layout) =
+    something(divisible_composition(tensor, ownership.layout), ComposedLayout(tensor, ownership.layout))
+copy_partition(ownership::LogicalMap, tensor::ComposedLayout) =
+    ComposedLayout(tensor.outer, copy_partition(ownership, tensor.inner))
 
 # ── matrix operations ────────────────────────────────────────────────────────
 

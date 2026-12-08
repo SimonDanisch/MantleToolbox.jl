@@ -176,8 +176,42 @@ repetition_offsets(copy,sw)=repetition_offsets(copy_repetitions(copy),copy,sw)
 repetition_offsets(::UniformRepetitions,copy,sw)=shared_repetition_offsets(copy,sw)
 repetition_offsets(::LaneRepetitions,copy,sw)=nothing
 
+"""
+    copy_partition_layouts(copy) -> (; rows, ks, destination)
+
+CuTe's partition of a copy (copy_atom.hpp 221-247, 368-381: the tensor composed with the
+thread-value layout): its logical row, logical K and shared destination offset as layouts of
+(thread, value, repetition), composed at generation time. A lowered copy evaluates them at
+the thread's index, its one run-time coordinate; values and repetitions add constants.
+"""
+function copy_partition_layouts(copy)
+    S=logical_shape(copy.map)
+    (rows=copy_partition(copy.map,Layout(S,(1,0))),ks=copy_partition(copy.map,Layout(S,(0,1))),
+     destination=copy_partition(copy.map,copy.destination))
+end
+
+"""For each store of [`shared_stores`](@ref): `nothing` where it sets up its own destination,
+else `(reference, delta)`, the store whose destination it offsets by `delta` elements. CuTe's
+partition gives a thread one destination and compile-time offsets for its other values. With
+[`UniformRepetitions`](@ref) every store is offset from the one fetched first; otherwise each
+repetition's stores from that repetition's first, where every thread agrees on the delta."""
+function store_references(copy,stores,offsets)
+    offsets===nothing ||
+        return [n==offsets.reference ? nothing : (offsets.reference,offsets.destination[n]) for n in eachindex(stores)]
+    threads=shape_size(first(layout_shape(copy.map.layout)))
+    source(n)=first(stores[n].sources)
+    map(eachindex(stores)) do n
+        q,v=source(n)
+        reference=argmin(m->source(m)[2],filter(m->source(m)[1]==q,collect(eachindex(stores))))
+        reference==n && return nothing
+        v0=source(reference)[2]
+        delta(t)=destination_offset(copy,t,v,q)-destination_offset(copy,t,v0,q)
+        agree(delta,threads) ? (reference,delta(0)) : nothing
+    end
+end
+
 # The plan's coordinate map, runtime source layout and static shared layout are
-# consumed here. No staging address comes from Config's old thread equations.
+# consumed here, through their partitions ([`copy_partition_layouts`](@ref)).
 # `address` is the operand's host-proved CopyAddress; `AI` the address index type;
 # `access` the BlockAccess of the blocks the program copies, which a guarded copy alone
 # lowers past Interior.
@@ -186,17 +220,21 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
     copy=op===:A ? plan.copy_a : plan.copy_b
     lowers(copy_bounds(copy),access) ||
         throw(UnsupportedPlan("an unguarded copy has no $(nameof(typeof(access))) blocks"))
-    cp=QuoteNode(copy); V=copy_width(copy); chunk=min(V,sw); W=V÷chunk
+    V=copy_width(copy); chunk=min(V,sw); W=V÷chunk
     domain=map(shape_size,layout_shape(copy.map.layout))
     s,X=op===:A ? (:sA,:A) : (:sB,:B)
     xo,xr,xk,r0,RT=op===:A ? (:ao,:ar,:ac,:tm,:M) : (:bo,:bc,:br,:tn,:N)
     setup=quote end; fetches=Expr[]; stores=[quote end for _ in 1:domain[3]]
     planned_stores,unit=shared_stores(copy,sw)
     offsets=repetition_offsets(copy,sw)
+    references=store_references(copy,planned_stores,offsets)
+    part=copy_partition_layouts(copy)
+    at(l,v,q)=:($(QuoteNode(l))((tid,$I($v),$I($q))))
+    row(v,q)=at(part.rows,v,q); kk(v,q)=at(part.ks,v,q)
     tag=access_tag(access)
     firstlo=Symbol(op,mode,tag,:planlo,0)
     base=Symbol(op,mode,tag,:planbase); origin=copy_origin(address,xo,r0,xr)
-    tile=(;cfg,I,AI,Tg,address,X,xo,xr,xk,r0,RT,V,cp,origin,base,vec=mode===:vec,
+    tile=(;cfg,I,AI,Tg,address,X,xo,xr,xk,r0,RT,V,row,kk,origin,base,vec=mode===:vec,
           direction=copy_access_metadata(copy).direction,
           rowbase=Symbol(op,mode,tag,:planrowbase),last=Symbol(op,mode,tag,:planlast))
     push!(setup.args,planned_block_setup(access,tile))
@@ -206,11 +244,13 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
     # element offset of its first element.
     dest(n)=Symbol(op,mode,tag,:plansi,n)
     function store_setup(n,q,v)
-        offsets===nothing || n==offsets.reference || return unit==sw ?
-            :($(dest(n))=$(dest(offsets.reference))+$I($(offsets.destination[n]÷sw))) :
-            :($(dest(n))=$(dest(offsets.reference))+$I($(offsets.destination[n])))
-        unit==sw ? :($(dest(n))=$I(1)+destination_offset($cp,tid,$I($v),$I($q))÷$I($sw)) :
-            :($(dest(n))=destination_offset($cp,tid,$I($v),$I($q)))
+        reference=references[n]
+        if reference!==nothing
+            m,delta=reference
+            unit<sw && return :($(dest(n))=$(dest(m))+$I($delta))
+            delta%sw==0 && return :($(dest(n))=$(dest(m))+$I($(delta÷sw)))
+        end
+        unit==sw ? :($(dest(n))=$I(1)+$(at(part.destination,v,q))÷$I($sw)) : :($(dest(n))=$(at(part.destination,v,q)))
     end
     for rep in 0:domain[3]-1
         fetch=quote end
@@ -218,7 +258,7 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
         if offsets===nothing || rep==0
             # Host proof established the byte range; truncation carries that proof
             # without introducing a redundant device-side conversion exception.
-            push!(setup.args,:($lo = $(lane_offset(address,:(source_offset($cp,tid,$I(0),$I($rep),($AI($xr),$AI($xk)))),sizeof(Tg)))))
+            push!(setup.args,:($lo = $(lane_offset(address,lane_elements(address,((row(0,rep),xr),(kk(0,rep),xk))),sizeof(Tg)))))
             lane,deltas=lo,()
         else
             dr,dk=offsets.coordinate[rep+1]
@@ -228,7 +268,7 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
         for w in 0:W-1
             v=Symbol(op,mode,tag,:planv,rep,:_,w)
             # Each store's destination, set up with its first source's chunk, in source
-            # order so a shared-base reference precedes the stores offset from it.
+            # order so a reference precedes the stores offset from it.
             for n in sort(eachindex(planned_stores);by=n->first(planned_stores[n].sources))
                 q,first_value=first(planned_stores[n].sources)
                 (q,first_value÷chunk)==(rep,w) && push!(setup.args,store_setup(n,q,first_value))
@@ -266,7 +306,7 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
 end
 
 
-# What a plan's block access sets up once per tile (`block_setup` of the Config staging).
+# What a block access sets up once per tile.
 planned_block_setup(::Interior,t)=t.vec ? copy_base(t.address,t.base,t.X,t.origin) : nothing
 planned_block_setup(::Residue,t)=nothing
 function planned_block_setup(::Shifted,t)
@@ -303,32 +343,28 @@ function planned_vector_fetch(::Residue,t)
     AI=t.AI; I=t.I; bytes=sizeof(t.Tg)
     delta=[:(($d*$AI($bytes))%UInt32) for d in uniform_terms(AI,t.deltas)]
     offset=:(+($(t.lane)%UInt32,$(delta...)))
-    k=:(($(t.cp)).map(tid,$I(0),$I($(t.rep)))[2])
     planned_vectors(t,:(Shaders.bounded_load($(planned_vector_type(t)),$(residue_origin(t)),
-        ifelse($k<K-kf,$offset,OUTSIDE),$(residue_bound(t)))))
+        ifelse($(t.kk(0,t.rep))<K-kf,$offset,OUTSIDE),$(residue_bound(t)))))
 end
 
 # One element fetch: value `value` of repetition `rep`, converted to the staging type.
+element_terms(t)=((t.row(t.value,t.rep),t.xr),(t.kk(t.value,t.rep),t.xk))
 function planned_element_index(t)
-    AI=t.AI; I=t.I
-    :(+($AI($(t.xo)),$AI($(t.r0))*$AI($(t.xr)),$AI(kf)*$AI($(t.xk)),
-        source_offset($(t.cp),tid,$I($(t.value)),$I($(t.rep)),($AI($(t.xr)),$AI($(t.xk))))))
+    AI=t.AI
+    :(+($AI($(t.xo)),$AI($(t.r0))*$AI($(t.xr)),$AI(kf)*$AI($(t.xk)),$(uniform_terms(AI,element_terms(t))...)))
 end
 planned_element_fetch(::Interior,t)=:(@inbounds $(stagingtype(t.cfg))($(t.X)[$(planned_element_index(t))]))
 # A shifted or residue element: a bounded load from the block's origin, one per access as
 # CuTe predicates them; rows past the operand read what the limit lets them (they reach only
-# dropped rows of C), a residue element past K reads zero.
-function planned_element_offset(t)
-    AI=t.AI; I=t.I
-    :((source_offset($(t.cp),tid,$I($(t.value)),$I($(t.rep)),($AI($(t.xr)),$AI($(t.xk))))%UInt32)*UInt32($(sizeof(t.Tg))))
-end
+# dropped rows of C), a residue element past K reads zero. The host proved the block's span
+# 32-bit, so its offset is 32-bit arithmetic.
+planned_element_offset(t)=(address=UniformBase{t.AI}();
+    lane_offset(address,lane_elements(address,element_terms(t)),sizeof(t.Tg)))
 planned_element_fetch(::Shifted,t)=
     :($(stagingtype(t.cfg))(Shaders.bounded_load($(t.Tg),$(residue_origin(t)),$(planned_element_offset(t)),$(residue_bound(t)))))
-function planned_element_fetch(::Residue,t)
-    I=t.I
-    k=:(($(t.cp)).map(tid,$I($(t.value)),$I($(t.rep)))[2])
-    :($(stagingtype(t.cfg))(Shaders.bounded_load($(t.Tg),$(residue_origin(t)),ifelse($k<K-kf,$(planned_element_offset(t)),OUTSIDE),$(residue_bound(t)))))
-end
+planned_element_fetch(::Residue,t)=
+    :($(stagingtype(t.cfg))(Shaders.bounded_load($(t.Tg),$(residue_origin(t)),
+        ifelse($(t.kk(t.value,t.rep))<K-kf,$(planned_element_offset(t)),OUTSIDE),$(residue_bound(t)))))
 
 # Element `i` (from zero) of a fetched shared vector, for a store that gathers several.
 @inline shared_element(v::U4,i)=reinterpret(Float16,(v[(i>>1)+1].value>>(16*(i&1)))%UInt16)
@@ -344,20 +380,6 @@ end
     nothing
 end
 
-"""The kernel body a plan generates, for the operand layouts and element types of one
-launch. `VC`: the host proved [`vector_output`](@ref) for the output it writes."""
-function planned_gemm_body(P,UA,UB,VC,AI,LA,LB,VA,VB,SO,TA,TB,SPLIT)
-    cfg=plan_config(P); AA=copy_address(UA,AI); AB=copy_address(UB,AI)
-    gemm_body(cfg,LA,LB,VA,VB,SO,TA,TB,SPLIT;address_index=AI,bounds=copy_bounds(P.copy_a),
-        staging_emitter=(c,op,cont,mode,T,access)->planned_copy_program(P,op,cont,mode,T,op===:A ? AA : AB,AI,access),
-        multiply_body=mapped_matrix(P) ? mapped_multiply_body(P) : MultiplyBody(cfg),
-        epilogue_body=mapped_matrix(P) ? mapped_epilogue_body(P,AI,VC) : nothing,
-        shared_lengths=(plan_smem_len(P,:A),plan_smem_len(P,:B)),scratch_size=plan_scratch_bytes(P),
-        allocation_body=shared_allocation(plan_placement(P),cfg),
-        pipeline=P.pipeline,arena=shared_arena(plan_placement(P)),
-        source_k=k->traversal_source_k(P,k),traversal=traversal_setup(P))
-end
-
 # UniformA/UniformB: the host proved UniformBase copy addressing for that operand;
 # VectorC: it proved vector_output for the output the launch writes.
 struct PlannedGemmKernel{Plan,UniformA,UniformB,VectorC,AddressIndex} <: Function end
@@ -367,7 +389,7 @@ struct PlannedGemmKernel{Plan,UniformA,UniformB,VectorC,AddressIndex} <: Functio
     names=(:M,:N,:K,:co,:cr,:cc,:ao,:ar,:ac,:bo,:br,:bc,:ksplit,:ps)
     types=(M,N,K,co,cr,cc,ao,ar,ac,bo,br,bc,ksplit,ps)
     statics=[:($n=$(I(t.parameters[1]))) for (n,t) in zip(names,types) if t<:Val]
-    body=planned_gemm_body(P,UA,UB,VC,AI,LA,LB,VA,VB,SO,eltype(A),eltype(B),SPLIT)
+    body=gemm_body(P,UA,UB,VC,AI,LA,LB,VA,VB,SO,eltype(A),eltype(B),SPLIT)
     quote
         $(statics...)
         $body

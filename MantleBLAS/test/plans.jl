@@ -57,6 +57,23 @@ function cpu()
         @test all(c->B.copy_repetitions(c)===B.LaneRepetitions(),B.global_read_offsets(copies,4;wide=(true,false)))
         swizzled=B.reference_plan(depth=32,swizzled_b=true)
         @test B.copy_repetitions(swizzled.copy_a)===B.UniformRepetitions() && B.copy_repetitions(swizzled.copy_b)===B.LaneRepetitions()
+        # A lowered copy evaluates its partitions (CuTe's partition_S/D, composed at generation
+        # time): the same rows, K and destinations as its copy map. A 192-row tile's passes do
+        # not cover whole rows of blocks; its A partition composes at run time.
+        tall=B.config_launch_plan(B.Config{B.Coop,3,4,4,2,4,(0,1),true,8,Int32,B.Pipeline{1,true,true}},
+            Val(:r),Val(:k),Val(true),Val(true),Float16,Float16)
+        guarded=B.config_launch_plan(B.Config{B.FMA{2,2},2,2,2,2,4,(1,1),false,8,Int32,1},
+            Val(:k),Val(:r),Val(false),Val(false),Float32,Float32)
+        for plan in (B.reference_plan(depth=16),B.reference_plan(depth=32),B.reference_plan(depth=32,buffers=2),
+                     B.reference_plan(depth=32,swizzled_b=true),p,q,tall,guarded),copy in (plan.copy_a,plan.copy_b)
+            part=B.copy_partition_layouts(copy)
+            threads,values,reps=map(B.shape_size,B.layout_shape(copy.map.layout))
+            @test all(part.rows((t,v,r))==copy.map(t,v,r)[1] && part.ks((t,v,r))==copy.map(t,v,r)[2] &&
+                      part.destination((t,v,r))==B.destination_offset(copy,t,v,r)
+                      for t in 0:threads-1,v in 0:values-1,r in 0:reps-1)
+        end
+        @test B.copy_partition_layouts(tall.copy_a).rows isa B.ComposedLayout
+        @test B.copy_partition_layouts(p.copy_a).rows isa B.Layout
         @test B.plan_copy_access_static(Val(p.copy_a),(1,128),16,1,(128,64),Float16)==(true,true)
         # A uniform base needs 16-byte copies and 32-bit offsets over the whole K extent.
         @test B.plan_copy_access_static(Val(p.copy_a),(1,128),16,2,(128,64),Float16)==(false,false)

@@ -98,13 +98,23 @@ function pipeline_loop(::Guarded, schedule, BK, I, lowering; expand)
     guarded_pipeline_body(schedule, BK, I, lowering)
 end
 
-config_pipeline(cfg) = (p = params(cfg); PipelinePlan(buffers=p.ST, phases=p.KA, prefetch=prefetch_staging(cfg)))
+"""
+    gemm_body(plan, UA, UB, VC, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT)
 
-function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, address_index, bounds=copy_bounds(params(cfg).EXACT), multiply_body=MultiplyBody(cfg), shared_lengths=nothing, scratch_size=scratch_bytes(cfg), epilogue_body=nothing, allocation_body=nothing, pipeline=config_pipeline(cfg), arena=nothing, source_k=identity, traversal=nothing)
+The kernel body of one launch of `plan`, the only kernel generator: its copies lowered by
+[`planned_copy_program`](@ref), its K loop from [`pipeline_schedule`](@ref), its multiply
+and epilogue from its tiled MMA (a Config's atoms or mapped matrix memory operations).
+`UA`/`UB`: the host proved `UniformBase` copy addressing for that operand; `VC`: it proved
+[`vector_output`](@ref) for the output the launch writes; `AI`: the address index type;
+`LA`/`LB`: the operands' contiguous dimensions, `VA`/`VB` whether they are copied in 16-byte
+vectors; `SO`: the output reuses the shared tiles; `TA`/`TB` the operand element types.
+"""
+function gemm_body(P, UA, UB, VC, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT)
+    cfg = plan_config(P)
     p = params(cfg); AT = p.AT; I = p.I
     STM, STN, KA = p.STM, p.STN, p.KA
     BM, BN, BK = bm(cfg), bn(cfg), bk(cfg)
-    LA_, LB_ = shared_lengths===nothing ? (smem_len(cfg, :A),smem_len(cfg, :B)) : shared_lengths
+    LA_, LB_ = plan_smem_len(P, :A), plan_smem_len(P, :B)
     # Shared output can span both operands' former storage after the main loop.
     BBASE = SO ? p.ST * LA_ : 0
     st = smemtype(cfg)
@@ -114,30 +124,37 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, addr
     # loads. Interior blocks (the workgroup's tile inside C, a whole K block) are unguarded;
     # a guarded copy adds the [`Shifted`](@ref) blocks of tiles at the edges and the
     # [`Residue`](@ref) block at the end of K.
+    address = (A = copy_address(UA, AI), B = copy_address(UB, AI))
     modeA = VA ? :vec : :plain; modeB = VB ? :vec : :plain
-    copies(access) = (A = staging_emitter(cfg, :A, LA, modeA, TA, access), B = staging_emitter(cfg, :B, LB, modeB, TB, access))
+    copies(access) = (A = planned_copy_program(P, :A, LA, modeA, TA, address.A, AI, access),
+                      B = planned_copy_program(P, :B, LB, modeB, TB, address.B, AI, access))
     interior_copies = copies(Interior())
+    multiply_body = mapped_matrix(P) ? mapped_multiply_body(P) : MultiplyBody(cfg)
     @assert p.ST == 1 || p.EXACT "a double-buffered config must tile exactly"
-    schedule, expand = pipeline_schedule(pipeline; phases=KA, rows=STM, columns=STN,
+    schedule, expand = pipeline_schedule(P.pipeline; phases=KA, rows=STM, columns=STN,
         copies_a=length(interior_copies.A.fetches), copies_b=length(interior_copies.B.fetches),
         streamed=multiply_body.streamed)
     # Separate allocations (or one when the output reuses them) place buffers a constant
     # stride apart; an arena places each where it says.
+    arena = shared_arena(plan_placement(P))
     shared_offset(op, buffer) = arena !== nothing ? shared_offset_code(arena, op, buffer, p.ST, I; unit=sharedwidth(cfg)) :
         op === :A ? ring_offset(0, LA_, buffer, I) : ring_offset(BBASE, LB_, buffer, I)
+    source_k(k) = traversal_source_k(P, k)
     lowering(access) = (c = access === Interior() ? interior_copies : copies(access);
         (; setup = Expr(:block, c.A.setup, c.B.setup),
            emitters = pipeline_emitters(cfg, schedule, c, multiply_body, shared_offset, source_k)))
     kloop = quote
-        $traversal
-        $(pipeline_loop(bounds, schedule, BK, I, lowering; expand))
+        $(traversal_setup(P))
+        $(pipeline_loop(copy_bounds(P.copy_a), schedule, BK, I, lowering; expand))
     end
     setupA, setupB = interior_copies.A.setup, interior_copies.B.setup
-    # A caller-supplied allocation (one explicit arena) binds sA and sB itself.
-    allocation = allocation_body !== nothing ? allocation_body : quote
+    # An arena binds sA and sB itself (`shared_allocation`).
+    allocation = something(shared_allocation(plan_placement(P), cfg), quote
         sA = KI.localmemory($st, Val(($(p.ST * (LA_ + (SO ? LB_ : 0))),)))
         $(SO ? :(sB = sA) : :(sB = KI.localmemory($st, Val(($(p.ST * LB_),)))))
-    end
+    end)
+    scratch_size = plan_scratch_bytes(P)
+    epilogue = mapped_matrix(P) ? mapped_epilogue_body(P, AI, VC) : epilogue_expr(cfg, SO, AI)
     quote
         $allocation
         $(scratch_size > 0 ? :(sC = KI.localmemory(Float32, Val(($(scratch_size ÷ 4),)))) : nothing)
@@ -175,7 +192,7 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, addr
         if kstart < K
             $kloop
         end
-        $(epilogue_body===nothing ? epilogue_expr(cfg, SO, address_index) : epilogue_body)
+        $epilogue
         return nothing
     end
 end
@@ -187,11 +204,9 @@ end
 # Shape and stride arguments arrive as values, or as `Val`s for a kernel compiled for one
 # shape: those are bound as constants at the top of the body, so the compiler folds every
 # address computation they enter.
-function config_gemm_body(cfg, UA, UB, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT)
-    address = (A = copy_address(UA, AI), B = copy_address(UB, AI))
-    gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; address_index = AI,
-              staging_emitter = (c, op, cont, mode, T, access) -> staging(c, op, cont, mode, T, address[op], access))
-end
+# A Config launch lowers its launch plan ([`config_launch_plan`](@ref)).
+config_gemm_body(cfg, UA, UB, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT) =
+    gemm_body(config_launch_plan(cfg, Val(LA), Val(LB), Val(VA), Val(VB), TA, TB), UA, UB, false, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT)
 
 @generated function (::GemmKernel{CFG,UA,UB,AI})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB}, ::Val{SO}, ::Val{SPLIT},
         M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps, α, β) where {CFG,UA,UB,AI,LA,LB,VA,VB,SO,SPLIT}

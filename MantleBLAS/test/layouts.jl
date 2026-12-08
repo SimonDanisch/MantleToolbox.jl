@@ -222,9 +222,9 @@ function cpu()
             permutation=(MB.Layout((16,4,2),(4,2,64)),nothing))
         # Configuration copies: each thread walks the blocks along the copy order; one
         # pass covers WG blocks of that dimension or, where it has fewer, all of them.
-        # Against 90cc4b1a's coverage equations: same function, same thread and value
-        # modes (rest modes may drop a size-one mode: repetitions are generation-time
-        # constants in the lowered copy).
+        # Against 90cc4b1a's coverage equations: the same function. The walk's composition
+        # coalesces it (CuTe), so the modes may differ; the lowering evaluates the copy's
+        # partitions (`copy_partition_layouts`), which compose the modes apart again.
         function coverage(cfg,op,V,order)
             R=op===:A ? MB.bm(cfg) : MB.bn(cfg); K=MB.bk(cfg); WG=MB.wgsize(cfg)
             vd=MB.vecdim(cfg,Val(op)); nr,nk=vd===:r ? (R÷V,K) : (R,K÷V)
@@ -244,9 +244,9 @@ function cpu()
             fast,slow=order===:r ? blocks : reverse(blocks)
             WG<=fast ? fast%WG==0 : WG%fast==0 && slow%(WG÷fast)==0 || continue
             old=coverage(cfg,op,V,order)
-            derived=MB.copy_ownership(MB.config_tiled_copy(cfg,op,V;order),(R,MB.bk(cfg))).layout
-            @test MB.layout_mode(derived,1)===MB.layout_mode(old,1) && MB.layout_mode(derived,2)===MB.layout_mode(old,2)
+            derived=MB.config_copy_ownership(cfg,op,V;order).layout
             @test offsets(MB.flatten(derived))==offsets(MB.flatten(old))
+            @test MB.layout_shape(MB.layout_mode(derived,2))==V
         end
     end
     @testset "bounded affine composition" begin

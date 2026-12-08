@@ -44,7 +44,7 @@ function cpu(B=MB)
             pipeline=B.PipelinePlan(buffers=1,phases=2,operand_slots=2,prefetch=true),
             storage_elements=B.plan_storage(original))
         @test B.prefetch_staging(B.plan_config(p)) && !B.bounded_reference_pipeline(p)
-        body=macroexpand(B,B.planned_gemm_body(p,true,true,false,Int64,:r,:k,true,true,false,Float16,Float16,false))
+        body=macroexpand(B,B.gemm_body(p,true,true,false,Int64,:r,:k,true,true,false,Float16,Float16,false))
         loop,seq,ordered=prefetch_loop(body,(:physical_a_4,:physical_b_4),:c_1_1)
         @test ordered
         @test count(==(:coopmat_load_mapped),seq)==2*(4+4)
