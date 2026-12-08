@@ -592,10 +592,11 @@ copy_bounds(exact::Bool) = exact ? Unguarded() : Guarded()
 The K blocks a guarded copy lowers for, after Tensile's kernels (KernelWriterAssembly.py),
 which keep every edge test out of the unrolled loop. [`Interior`](@ref): a block of a tile
 inside the operand, read as an exact copy. [`Shifted`](@ref): a whole K block of a tile at
-the M or N edge; every access is moved back inside the operand (`graShift`'s clamp of the
-free-dimension offsets, once per tile where an access lies in one row), so it reads the
-operand and nothing tests it. What a shifted access reads only reaches rows or columns of C
-that the edge epilogue drops. [`Residue`](@ref): the final K block, partly past K; each
+the M or N edge. An access in one row of the operand is moved back inside it once per tile
+(`graShift`'s clamp of the free-dimension offsets) and then fetches as an interior one; an
+element of a gather across rows is a `Shaders.bounded_load` from the block's origin, its
+limit the operand's end (CuTe's per-access predicate). What a row past the operand reads
+only reaches rows or columns of C that the edge epilogue drops. [`Residue`](@ref): the final K block, partly past K; each
 access is a `Shaders.bounded_load` from the block's origin, its K predicate folded into the
 offset (CuTe's residue tile; Tensile's tail loop and buffer limit), so the elements past K
 read zero.

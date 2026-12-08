@@ -271,7 +271,7 @@ planned_block_setup(::Interior,t)=t.vec ? copy_base(t.address,t.base,t.X,t.origi
 planned_block_setup(::Residue,t)=nothing
 function planned_block_setup(::Shifted,t)
     AI=t.AI; I=t.I
-    t.vec || return :($(t.last)=$AI($(t.xo))+$AI($(t.RT)-$I(1))*$AI($(t.xr))+$AI(K-$I(1))*$AI($(t.xk)))
+    t.vec || return nothing
     rows,ks=t.direction===:r ? (:($(t.RT)-$(t.r0)-$I($(t.V))),:(K-$I(1))) : (:($(t.RT)-$(t.r0)-$I(1)),:(K-$I($(t.V))))
     quote
         $(t.rowbase)=pointer($(t.X),$(t.origin))
@@ -279,7 +279,7 @@ function planned_block_setup(::Shifted,t)
     end
 end
 
-# A residue block's origin, element (r0, kf), and its byte limit (residue_limit).
+# A block's bounded region: its origin, element (r0, kf), and its byte limit (residue_limit).
 residue_origin(t)=(AI=t.AI; :(pointer($(t.X),$AI($(t.xo))+$AI($(t.r0))*$AI($(t.xr))+$AI(kf)*$AI($(t.xk)))))
 residue_bound(t)=(AI=t.AI; :(residue_limit($AI($(t.RT)-$(t.r0)),$AI(K-kf),$AI($(t.xr)),$AI($(t.xk)),$(sizeof(t.Tg)))))
 
@@ -315,12 +315,19 @@ function planned_element_index(t)
         source_offset($(t.cp),tid,$I($(t.value)),$I($(t.rep)),($AI($(t.xr)),$AI($(t.xk))))))
 end
 planned_element_fetch(::Interior,t)=:(@inbounds $(stagingtype(t.cfg))($(t.X)[$(planned_element_index(t))]))
-planned_element_fetch(::Shifted,t)=:(@inbounds $(stagingtype(t.cfg))($(t.X)[min($(planned_element_index(t)),$(t.last))]))
+# A shifted or residue element: a bounded load from the block's origin, one per access as
+# CuTe predicates them; rows past the operand read what the limit lets them (they reach only
+# dropped rows of C), a residue element past K reads zero.
+function planned_element_offset(t)
+    AI=t.AI; I=t.I
+    :((source_offset($(t.cp),tid,$I($(t.value)),$I($(t.rep)),($AI($(t.xr)),$AI($(t.xk))))%UInt32)*UInt32($(sizeof(t.Tg))))
+end
+planned_element_fetch(::Shifted,t)=
+    :($(stagingtype(t.cfg))(Shaders.bounded_load($(t.Tg),$(residue_origin(t)),$(planned_element_offset(t)),$(residue_bound(t)))))
 function planned_element_fetch(::Residue,t)
-    AI=t.AI; I=t.I; bytes=sizeof(t.Tg)
-    offset=:((source_offset($(t.cp),tid,$I($(t.value)),$I($(t.rep)),($AI($(t.xr)),$AI($(t.xk))))%UInt32)*UInt32($bytes))
+    I=t.I
     k=:(($(t.cp)).map(tid,$I($(t.value)),$I($(t.rep)))[2])
-    :($(stagingtype(t.cfg))(Shaders.bounded_load($(t.Tg),$(residue_origin(t)),ifelse($k<K-kf,$offset,OUTSIDE),$(residue_bound(t)))))
+    :($(stagingtype(t.cfg))(Shaders.bounded_load($(t.Tg),$(residue_origin(t)),ifelse($k<K-kf,$(planned_element_offset(t)),OUTSIDE),$(residue_bound(t)))))
 end
 
 # Element `i` (from zero) of a fetched shared vector, for a store that gathers several.

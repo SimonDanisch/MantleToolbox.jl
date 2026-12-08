@@ -88,13 +88,13 @@ shifted_last(::BlockBase{AI}, rows, ks, xr, xk, bytes) where {AI} =
 @inline gather4(::Type{T}, X, x0, xs) where {T} =
     @inbounds (VecElement(T(X[x0])), VecElement(T(X[x0 + xs])),
                VecElement(T(X[x0 + 2xs])), VecElement(T(X[x0 + 3xs])))
-"The same of a [`Shifted`](@ref) block: each element index at most `last`, X's last element."
-@inline gather4(::Type{T}, X, x0, xs, last) where {T} =
-    @inbounds (VecElement(T(X[min(x0, last)])), VecElement(T(X[min(x0 + xs, last)])),
-               VecElement(T(X[min(x0 + 2xs, last)])), VecElement(T(X[min(x0 + 3xs, last)])))
-"""The same of a [`Residue`](@ref) block: element `d` the `Tg` at byte offset `o + d*os` from
-the block's origin `base`, zero where its K coordinate `k + d*ks` is at or past `left`, the K
-the block has; `limit` is the block's byte limit ([`residue_limit`](@ref))."""
+"""The same through `Shaders.bounded_load`: element `d` the `Tg` at byte offset `o + d*os`
+from a block's origin `base`, zero at or past its byte `limit` ([`residue_limit`](@ref)). A
+[`Shifted`](@ref) gather along rows, whose rows past the operand only reach dropped rows of C."""
+@inline gather4(::Type{T}, ::Type{Tg}, base, o, os, limit) where {T,Tg} =
+    ntuple(d -> VecElement(T(Shaders.bounded_load(Tg, base, o + UInt32(d - 1) * os, limit))), Val(4))
+"""The same of a [`Residue`](@ref) block: also zero where an element's K coordinate
+`k + d*ks` is at or past `left`, the K the block has."""
 @inline gather4(::Type{T}, ::Type{Tg}, base, o, os, k, ks, left, limit) where {T,Tg} =
     ntuple(d -> VecElement(T(Shaders.bounded_load(Tg, base,
         ifelse(k + oftype(k, d - 1) * ks < left, o + UInt32(d - 1) * os, OUTSIDE), limit))), Val(4))
@@ -160,12 +160,12 @@ end
     sharedwidth(cfg) == 4 && return a
     packstage(a, gather4(T, X, x0 + 4xs, xs))
 end
-"The same of a [`Shifted`](@ref) block: each element index at most `last`."
-@inline function gatherstage(cfg, X, x0, xs, last)
+"The same through bounded loads (the bounded `gather4`'s arguments)."
+@inline function gatherstage(cfg, ::Type{Tg}, base, o, os, limit) where {Tg}
     T = stagingtype(cfg)
-    a = gather4(T, X, x0, xs, last)
+    a = gather4(T, Tg, base, o, os, limit)
     sharedwidth(cfg) == 4 && return a
-    packstage(a, gather4(T, X, x0 + 4xs, xs, last))
+    packstage(a, gather4(T, Tg, base, o + UInt32(4) * os, os, limit))
 end
 "The same of a [`Residue`](@ref) block (the residue `gather4`'s arguments)."
 @inline function gatherstage(cfg, ::Type{Tg}, base, o, os, k, ks, left, limit) where {Tg}
@@ -209,8 +209,7 @@ function staging(cfg, op::Symbol, cont::Symbol, mode::Symbol, Tg, address::CopyA
     setup = quote end; fetches = Expr[]; stores = Expr[]
     name(x) = Symbol(op, mode, access_tag(access), x)
     base = name(:base); origin = copy_origin(address, xo, r0, xr)
-    tile = (; cfg, I, AI = index_type(address), Tg, address, X, xo, xr, xk, r0, RT, vd, vec, V,
-            origin, base, last = name(:last))
+    tile = (; cfg, I, AI = index_type(address), Tg, address, X, xo, xr, xk, r0, RT, vd, vec, V, origin, base)
     push!(setup.args, block_setup(access, tile))
     for rep in 0:nv ÷ WG - 1
         si, gb, rr, kk, v, lo = (name(Symbol(x, rep)) for x in (:si, :gb, :rr, :kk, :v, :lo))
@@ -239,19 +238,18 @@ end
 # K) clamps that row once, in the lane's setup, as Tensile's `graShift` clamps a load's
 # free-dimension offset: to the operand's last row, or the first row of its last whole
 # vector of rows; its K loop then fetches as an interior block does. A gather along rows
-# clamps each element instead ([`staged_fetch`](@ref)).
+# spans rows a clamp would move; its elements are bounded loads instead, one per access as
+# CuTe predicates them ([`staged_fetch`](@ref)).
 rowwise(t) = t.vec || t.vd === :k
 lane_row(::Union{Interior,Residue}, t, rr) = rr
 lane_row(::Shifted, t, rr) = rowwise(t) ?
     :(min($(t.r0) + $rr, $(t.RT) - $(t.I)($(t.vec && t.vd === :r ? t.V : 1))) - $(t.r0)) : rr
 
 # What a block access sets up once per tile, before its K loop, besides the lanes'
-# coordinates: a wide copy its uniform base, a shifted gather along rows the operand's last
-# element.
+# coordinates: a wide copy its uniform base.
 block_setup(::Interior, t) = t.vec ? copy_base(t.address, t.base, t.X, t.origin) : nothing
 block_setup(::Residue, t) = nothing
-block_setup(::Shifted, t) = rowwise(t) ? block_setup(Interior(), t) :
-    :($(t.last) = $(t.xo) + ($(t.RT) - $(t.I)(1)) * $(t.xr) + (K - $(t.I)(1)) * $(t.xk))
+block_setup(::Shifted, t) = rowwise(t) ? block_setup(Interior(), t) : nothing
 
 # One fetch of a block: `g` the first element's index, `vstep` the stride along the shared
 # vector, `kk` its K coordinate in the block, `lo` the lane's byte offset.
@@ -262,18 +260,25 @@ function staged_fetch(::Interior, f)
     load = prefetch_staging(f.cfg) ? :readonly16 : :load16
     :(stagevectors($(f.cfg), $(f.Tg), $load($(copy_pointer(f.address, f.base, f.X, f.origin, (:kf, f.xk), (), f.lo, sizeof(f.Tg))))))
 end
-staged_fetch(::Shifted, f) = rowwise(f) ? staged_fetch(Interior(), f) :
-    :(gatherstage($(f.cfg), $(f.X), $(f.g), $(f.vstep), $(f.last)))
+function staged_fetch(::Shifted, f)
+    rowwise(f) && return staged_fetch(Interior(), f)
+    base, limit = block_bounds(f)
+    :(gatherstage($(f.cfg), $(f.Tg), $base, $(f.lo) % UInt32, ($(f.vstep) % UInt32) * UInt32($(sizeof(f.Tg))), $limit))
+end
 # From the block's origin, element (r0, kf); its K predicate: the vector's first K value
 # (a wide vector along K lies wholly before or past K, the host proved K a multiple of it).
 function staged_fetch(::Residue, f)
-    AI = f.AI; I = f.I; bytes = sizeof(f.Tg)
-    base = :(pointer($(f.X), $AI($(f.xo)) + $AI($(f.r0)) * $AI($(f.xr)) + $AI(kf) * $AI($(f.xk))))
-    limit = :(residue_limit($AI($(f.RT) - $(f.r0)), $AI(K - kf), $AI($(f.xr)), $AI($(f.xk)), $bytes))
+    I = f.I; base, limit = block_bounds(f)
     f.vec && return :(stagevectors($(f.cfg), $(f.Tg),
         Shaders.bounded_load(U4, $base, ifelse($(f.kk) < K - kf, $(f.lo) % UInt32, OUTSIDE), $limit)))
-    :(gatherstage($(f.cfg), $(f.Tg), $base, $(f.lo) % UInt32, ($(f.vstep) % UInt32) * UInt32($bytes),
+    :(gatherstage($(f.cfg), $(f.Tg), $base, $(f.lo) % UInt32, ($(f.vstep) % UInt32) * UInt32($(sizeof(f.Tg))),
                   $(f.kk), $I($(f.vd === :k ? 1 : 0)), K - kf, $limit))
+end
+"A block's bounded region: its origin, element (r0, kf), and its byte limit ([`residue_limit`](@ref))."
+function block_bounds(f)
+    AI = f.AI
+    (:(pointer($(f.X), $AI($(f.xo)) + $AI($(f.r0)) * $AI($(f.xr)) + $AI(kf) * $AI($(f.xk)))),
+     :(residue_limit($AI($(f.RT) - $(f.r0)), $AI(K - kf), $AI($(f.xr)), $AI($(f.xk)), $(sizeof(f.Tg)))))
 end
 
 """
