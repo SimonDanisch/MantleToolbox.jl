@@ -89,6 +89,73 @@ operand_loads(o::ReferenceOperations,phase)=
 matrix_updates(o::ReferenceOperations,phase)=
     tuple((MatrixUpdate{phase,i,j,0}() for j in 0:o.columns-1 for i in 0:o.rows-1)...)
 
+"""One phase of a schedule whose phases each own an operand slot (slot = phase), its
+loads interleaved with its products: every fragment of the held operand, then each
+fragment of the `streamed` operand (`:A` or `:B`) followed by its products. Loading
+every fragment first instead cost a 128x128 cooperative-matrix tile 24 VGPRs on gfx1151."""
+function interleaved_phase(o::ReferenceOperations,phase,streamed)
+    held,count=streamed===:B ? (:A,o.rows) : (:B,o.columns)
+    ops=PipelineOperation[(LoadOperand{held,phase,f,phase,0}() for f in 0:count-1)...]
+    for f in 0:(streamed===:B ? o.columns : o.rows)-1
+        push!(ops,LoadOperand{streamed,phase,f,phase,0}())
+        for g in 0:count-1
+            push!(ops,streamed===:B ? MatrixUpdate{phase,g,f,phase}() : MatrixUpdate{phase,f,g,phase}())
+        end
+    end
+    push!(ops,FinishOperandPhase{phase,phase}())
+    ops
+end
+interleaved_multiply(o::ReferenceOperations,streamed)=
+    PipelineOperation[(op for phase in 0:o.phases-1 for op in interleaved_phase(o,phase,streamed))...]
+check_streamed(streamed)=streamed in (:A,:B) || throw(ArgumentError("the streamed operand must be :A or :B"))
+
+"""
+    whole_tile_schedule(; phases, rows, columns, copies_a, copies_b, streamed = :B)
+
+The schedule without register prefetch, Tensile's `PrefetchGlobalRead=0` (KernelWriter.py
+2518-2547: global read, local write, sync, local read and MACs in one iteration): each tile
+copies its own operands into the one shared buffer, publishes it, multiplies it phase by
+phase ([`interleaved_phase`](@ref)) and releases it. Its pipeline distance is 0, so it has
+no prologue and its drain is its steady state: the lowering runs every tile alike. Copies
+and products are separated by rendezvous, so no copy cadence is constrained.
+"""
+function whole_tile_schedule(;phases=1,rows=1,columns=1,copies_a=1,copies_b=1,streamed=:B)
+    phases>0 && rows>0 && columns>0 || throw(ArgumentError("phases and fragment counts must be positive"))
+    copies_a>0 && copies_b>0 || throw(ArgumentError("global copies must be positive"))
+    check_streamed(streamed)
+    o=ReferenceOperations(phases,rows,columns,copies_a,copies_b)
+    steady=Tuple(PipelineOperation[global_reads(o,0)...,shared_writes(o,0,0)...,PublishShared{0,0}(),
+        interleaved_multiply(o,streamed)...,ReleaseShared{0}()])
+    schedule=PipelineSchedule((),steady,steady,phases,rows,columns,phases,1,copies_a,copies_b)
+    validate_pipeline_schedule(schedule)
+    schedule
+end
+
+"""
+    register_ahead_schedule(; phases, rows, columns, copies_a, copies_b, streamed = :B)
+
+Two shared buffers fed through registers two tiles ahead, Tensile's `PrefetchGlobalRead=2`
+with two LDS buffers ("do another prefetch while writing data from vgpr to lds",
+Common.py 602-606): each tile first stores the next tile, fetched a tile earlier, into the
+buffer the previous rendezvous released, then fetches the tile after it, multiplies its own
+and synchronises once, publishing the next tile and releasing its own. The prologue stores
+tile 0 and fetches tile 1 (KernelWriter.py 3090-3150); the tile before the last stores
+without fetching (Tensile's NoGlobalLoadLoop) and the last only multiplies (its NoLoadLoop).
+"""
+function register_ahead_schedule(;phases=1,rows=1,columns=1,copies_a=1,copies_b=1,streamed=:B)
+    phases>0 && rows>0 && columns>0 || throw(ArgumentError("phases and fragment counts must be positive"))
+    copies_a>0 && copies_b>0 || throw(ArgumentError("global copies must be positive"))
+    check_streamed(streamed)
+    o=ReferenceOperations(phases,rows,columns,copies_a,copies_b)
+    multiply=interleaved_multiply(o,streamed)
+    prologue=(global_reads(o,0)...,shared_writes(o,0,0)...,global_reads(o,1)...,PublishShared{0,0}())
+    steady=Tuple(PipelineOperation[shared_writes(o,1,1)...,global_reads(o,2)...,multiply...,
+        SharedRendezvous(PublishShared{1,1}(),ReleaseShared{0}())])
+    schedule=PipelineSchedule(prologue,steady,Tuple(multiply),phases,rows,columns,phases,2,copies_a,copies_b)
+    validate_pipeline_schedule(schedule)
+    schedule
+end
+
 """Known reference schedules with one operand slot, expressed using logical operations,
 for `rows` A and `columns` B fragments per subgroup and `phases` K steps per tile.
 
@@ -344,11 +411,13 @@ function prove_operation!(p,s,::SharedRendezvous{E},tile,at) where E
     check_rendezvous(E)
     foreach(effect->prove_operation!(p,s,effect,tile,at),E)
 end
+# Register values may outlive their tile only for a later one: a schedule that fetches
+# further ahead than it stores (Tensile's PrefetchGlobalRead=2) carries them across.
 function prove_tile_complete(p,s,tile)
     all((tile,phase,i,j) in p.products for phase in 0:s.phases-1 for j in 0:s.columns-1 for i in 0:s.rows-1) ||
         schedule_error("tile has missing matrix products")
     isempty(p.fragments) || schedule_error("operand slots remain live at tile boundary")
-    isempty(p.global_live) || schedule_error("unconsumed global register values at tile boundary")
+    all(>(tile),values(p.global_live)) || schedule_error("unconsumed global register values at tile boundary")
     isempty(p.pending) || schedule_error("unpublished shared writes at tile boundary")
 end
 
@@ -357,10 +426,13 @@ end
 Tile counts cover two full rotations of the shared buffers, so the drain runs
 from every physical buffer after every steady predecessor, and every count of
 tiles from one up, so prologue and steady copies past the last tile are skipped
-as the lowering skips them."""
+as the lowering skips them. A schedule of pipeline distance 0 copies only its own
+tile, so its lowering runs every tile through the steady state: its drain must be it."""
 function validate_pipeline_schedule(s::PipelineSchedule)
     all(>(0),(s.phases,s.rows,s.columns,s.operand_slots,s.shared_buffers,s.copies_a,s.copies_b)) ||
         schedule_error("budgets and dimensions must be positive")
+    pipeline_distance(s)==0 && !(isempty(s.prologue) && s.drain==s.steady) &&
+        schedule_error("a schedule without register prefetch has no prologue and drains through its steady state")
     for tiles in 1:2*s.shared_buffers+1
         p=PipelineProof()
         foreach(op->prove_operation!(p,s,op,0,(;later=tiles-1,guarded=true)),s.prologue)
@@ -370,6 +442,7 @@ function validate_pipeline_schedule(s::PipelineSchedule)
             foreach(op->prove_operation!(p,s,op,tile,at),drain ? s.drain : s.steady)
             prove_tile_complete(p,s,tile)
         end
+        isempty(p.global_live) || schedule_error("global register values outlive the last tile")
     end
     true
 end
@@ -393,15 +466,17 @@ tile_offset(::ReadGlobal{O,C,T}) where {O,C,T}=T
 tile_offset(::WriteShared{O,C,B,T}) where {O,C,B,T}=T
 tile_offset(::PublishShared{B,T}) where {B,T}=T
 tile_offset(::SharedRendezvous{E}) where E=maximum(tile_offset,E)
-"The farthest tile ahead the steady state copies, at least the next one."
-pipeline_distance(s::PipelineSchedule)=max(1,maximum(tile_offset,s.steady))
+"The farthest tile ahead the steady state copies: 0 where each tile copies only its own."
+pipeline_distance(s::PipelineSchedule)=maximum(tile_offset,s.steady;init=0)
 # Copies for a later tile, which a guarded lowering skips past the last tile.
 # Publications are not guarded: their rendezvous is a workgroup barrier.
 copy_offset(::PipelineOperation)=0
 copy_offset(op::Union{ReadGlobal,WriteShared})=tile_offset(op)
 
 """Lower `ops` with each run of copies for one later tile T inside a uniform
-`if guard(T)`, so the copies of a tile past the last one are skipped."""
+`if guard(T)`, so the copies of a tile past the last one are skipped. A guard known
+at generation time is `true` (the tile exists: no branch) or `false` (it does not:
+the copies are left out)."""
 function emit_guarded_operations(ops,e,buffer,guard)
     lowered=Any[]
     i=firstindex(ops)
@@ -411,11 +486,13 @@ function emit_guarded_operations(ops,e,buffer,guard)
             j+=1
         end
         block=emit_pipeline_operations(ops[i:j],e,buffer)
-        push!(lowered,T==0 ? block : :(if $(guard(T)); $block; end))
+        push!(lowered,T==0 ? block : guarded_block(guard(T),block))
         i=j+1
     end
     Expr(:block,lowered...)
 end
+guarded_block(exists::Bool,block)=exists ? block : nothing
+guarded_block(exists,block)=:(if $exists; $block; end)
 
 """Lower an exact-tile pipeline into the existing kernel's `kstart`, `K`, `k0` scope.
 
@@ -436,19 +513,37 @@ while it drains its pipes. Publications stay unconditional workgroup barriers.
 The caller must select a qualified compiler phase-boundary implementation before
 claiming a bounded operand-slot plan. This generator does not inspect disassembly
 or convert scheduling hints into synchronization.
+
+A schedule of distance 0 ([`whole_tile_schedule`](@ref)) runs every tile through its
+steady state in one loop. `expand=true` lowers Tensile's ExpandPointerSwap form
+([`expanded_pipeline`](@ref)).
 """
-function pipeline_body(schedule::PipelineSchedule,BK::Integer,I::Type{<:Integer},emitters)
+function pipeline_body(schedule::PipelineSchedule,BK::Integer,I::Type{<:Integer},emitters;expand::Bool=false)
     0<BK<=typemax(I) || throw(ArgumentError("pipeline K tile must fit the index type"))
     validate_pipeline_schedule(schedule)
     n=schedule.shared_buffers
     D=pipeline_distance(schedule)
-    D*BK<=typemax(I) || throw(ArgumentError("pipeline distance must fit the index type"))
+    max(D,n)*BK<=typemax(I) || throw(ArgumentError("pipeline distance must fit the index type"))
+    D==0 && return quote
+        k0=kstart
+        while k0<K
+            $(emit_pipeline_operations(schedule.steady,emitters,b->physical_buffer(n,0,b,I)))
+            k0+=$I($BK)
+        end
+    end
+    exists(T)=:(k0+$I($(T*BK))<K)
+    prologue=emit_guarded_operations(schedule.prologue,emitters,b->physical_buffer(n,0,b,I),exists)
+    expand && return quote
+        k0=kstart
+        if k0<K
+            $prologue
+            $(expanded_pipeline(schedule,BK,I,emitters))
+        end
+    end
     current=n==1 ? 0 : :pipeline_buffer
     buffer(tile)=b->physical_buffer(n,tile,b,I)
-    exists(T)=:(k0+$I($(T*BK))<K)
     lower(ops,tile)=emit_pipeline_operations(ops,emitters,buffer(tile))
     guarded(ops,tile)=emit_guarded_operations(ops,emitters,buffer(tile),exists)
-    prologue=guarded(schedule.prologue,0)
     steady=lower(schedule.steady,current)
     drain=lower(schedule.drain,current)
     advance=n==1 ? :(k0+=$I($BK)) : quote
@@ -473,6 +568,86 @@ function pipeline_body(schedule::PipelineSchedule,BK::Integer,I::Type{<:Integer}
             end
             $tail
             $drain
+        end
+    end
+end
+
+"""
+    expanded_pipeline(schedule, BK, I, emitters)
+
+The loop of Tensile's ExpandPointerSwap (Common.py 714-717, `loopCopies`, KernelWriter.py
+3186-3212): the steady state once per shared buffer, each copy with constant buffer
+offsets, so a loop iteration starts at a tile whose physical buffer is 0. It runs while
+every copy's tile is a steady one and the first copy's copies all exist, `span` =
+max(distance, buffers) tiles ahead; a copy's copies whose tile may lie past K sit in a
+uniform branch. The `span` or fewer tiles left after it lower by their count, each with
+its constant buffer: steady tiles whose copies past the last tile are left out (Tensile's
+NoGlobalLoadLoop), then the drain (its NoLoadLoop).
+"""
+function expanded_pipeline(schedule::PipelineSchedule,BK::Integer,I::Type{<:Integer},emitters)
+    n=schedule.shared_buffers; span=max(pipeline_distance(schedule),n)
+    constant(j)=b->physical_buffer(n,j,b,I)
+    advance=:(k0+=$I($BK))
+    copies=[emit_guarded_operations(schedule.steady,emitters,constant(j),T->j+T<=span || :(k0+$I($(T*BK))<K))
+            for j in 0:n-1]
+    loop=:(while k0+$I($(span*BK))<K; $(Expr(:block,(:($c; $advance) for c in copies)...)); end)
+    # `left` tiles remain, from a tile whose physical buffer is 0.
+    remainder(left)=begin
+        drain=emit_pipeline_operations(schedule.drain,emitters,constant(left-1))
+        left==1 && return drain
+        tiles=[emit_guarded_operations(schedule.steady,emitters,constant(j),T->j+T<left) for j in 0:left-2]
+        quote
+            if k0+$I($((left-1)*BK))<K
+                $(Expr(:block,(:($t; $advance) for t in tiles)...))
+                $drain
+            else
+                $(remainder(left-1))
+            end
+        end
+    end
+    quote
+        $loop
+        $(remainder(span))
+    end
+end
+
+"""
+    guarded_pipeline_body(schedule, BK, I, lowering)
+
+A schedule of distance 0 over guarded copies, after Tensile's unrolled loop and tail
+loop and CuTe's residue tile. `lowering(access)` gives the `setup` and `emitters` of the
+copies for a [`BlockAccess`](@ref). Whole K tiles run the steady state with one uniform
+choice per workgroup, not per tile: an `interior` workgroup's copies are exact, a
+workgroup at the edge of C copies [`Shifted`](@ref) blocks. A branch between two copies
+inside the loop cost the cooperative-matrix kernel 40% on aligned shapes (70.7 -> 45
+TFLOPS at 2304x4096x576 on a 7900 XTX). Then every workgroup runs the [`Residue`](@ref)
+tile, if K has one, once (Tensile's tail loop, KernelWriter.py 3311). Each edge copy's
+addresses are set up where it runs, not hoisted with the interior ones.
+"""
+function guarded_pipeline_body(schedule::PipelineSchedule,BK::Integer,I::Type{<:Integer},lowering)
+    validate_pipeline_schedule(schedule)
+    pipeline_distance(schedule)==0 && schedule.shared_buffers==1 ||
+        throw(ArgumentError("guarded copies lower only one-buffer schedules without register prefetch"))
+    0<BK<=typemax(I) || throw(ArgumentError("pipeline K tile must fit the index type"))
+    tile(l)=emit_pipeline_operations(schedule.steady,l.emitters,b->physical_buffer(1,0,b,I))
+    shifted=lowering(Shifted()); residue=lowering(Residue())
+    quote
+        k0=kstart
+        if interior
+            while k0+$I($BK)<=K
+                $(tile(lowering(Interior())))
+                k0+=$I($BK)
+            end
+        else
+            $(shifted.setup)
+            while k0+$I($BK)<=K
+                $(tile(shifted))
+                k0+=$I($BK)
+            end
+        end
+        if k0<K
+            $(residue.setup)
+            $(tile(residue))
         end
     end
 end

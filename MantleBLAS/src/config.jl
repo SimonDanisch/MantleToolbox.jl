@@ -1,9 +1,10 @@
 # ── configuration ────────────────────────────────────────────────────────────
 
 """Explicit staging policy: shared-buffer count, packed 16-byte matrix vectors,
-and register prefetch for an exact loop, lowered from the pipeline schedule: through
-one buffer, or a ring of `Buffers` that copies the tile `Buffers-1` ahead. Without
-prefetch, two buffers run the loop that stores each block a step after fetching it.
+and register prefetch for an exact loop. Every policy lowers from its pipeline schedule
+([`pipeline_schedule`](@ref)): with prefetch through one buffer, or a ring of `Buffers` that
+copies the tile `Buffers-1` ahead; without it one buffer copies each tile before multiplying
+it, and two buffers store each tile a step after fetching it.
 Integer buffer counts in `Config` retain the default policy for that instruction and tile."""
 struct Pipeline{Buffers,Packed,Prefetch} end
 "A staging policy with explicit contiguous dimensions for shared A and B tiles."

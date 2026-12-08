@@ -66,6 +66,8 @@ shared_offset_code(storage,op,buffer::Union{Symbol,Expr},buffers,I;unit=1) =
     foldr((b,rest)->:(ifelse($buffer==$I($b),$(shared_offset_code(storage,op,b,buffers,I;unit)),$rest)),0:buffers-2;
           init=shared_offset_code(storage,op,buffers-1,buffers,I;unit))
 # Separate operand allocations are gemm_body's default; an arena replaces them.
+shared_arena(::Tuple) = nothing
+shared_arena(arena::SharedArena) = arena
 shared_allocation(::Tuple,cfg) = nothing
 shared_allocation(arena::SharedArena,cfg) = quote
     sA=KI.localmemory($(smemtype(cfg)),Val(($(arena_elements(arena)÷sharedwidth(cfg)),)))

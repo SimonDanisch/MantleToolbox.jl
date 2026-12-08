@@ -92,15 +92,25 @@ function symbolic_barriers(x)
     x.head===:call && x.args[1]==:(Shaders.compiler_phase_boundary) && return :(push!(events,(:compiler_point,k0)))
     Expr(x.head,map(symbolic_barriers,x.args)...)
 end
-function lowered(schedule,BK)
-    emitters=(
-        read_global=(op,c,t)->:(push!(events,(:read,$(QuoteNode(op)),$c,k0+$(BK*t)))),
-        write_shared=(op,c,b,t)->:(push!(events,(:write,$(QuoteNode(op)),$c,$b,k0+$(BK*t)))),
-        load_operand=(op,p,f,slot,b)->:(push!(events,(:operand,$(QuoteNode(op)),$p,$f,$slot,$b,k0))),
-        matrix_update=(p,i,j,slot)->:(push!(events,(:matrix,$p,$i,$j,$slot,k0))),
-        phase_boundary=(p,slot)->:(push!(events,(:phase_end,$p,$slot,k0))))
-    body=symbolic_barriers(MB.pipeline_body(schedule,BK,Int32,emitters))
+# `access`, when given, tags each copy with the block access whose emitters issue it.
+event_emitters(BK,access=nothing)=(
+    read_global=(op,c,t)->:(push!(events,(:read,$(QuoteNode(op)),$c,$(QuoteNode(access)),k0+$(BK*t)))),
+    write_shared=(op,c,b,t)->:(push!(events,(:write,$(QuoteNode(op)),$c,$b,k0+$(BK*t)))),
+    load_operand=(op,p,f,slot,b)->:(push!(events,(:operand,$(QuoteNode(op)),$p,$f,$slot,$b,k0))),
+    matrix_update=(p,i,j,slot)->:(push!(events,(:matrix,$p,$i,$j,$slot,k0))),
+    phase_boundary=(p,slot)->:(push!(events,(:phase_end,$p,$slot,k0))))
+function lowered(schedule,BK;expand=false)
+    body=symbolic_barriers(MB.pipeline_body(schedule,BK,Int32,event_emitters(BK);expand))
     Core.eval(@__MODULE__,:(function(kstart,K)
+        events=Any[]
+        $body
+        events
+    end))
+end
+function lowered_guarded(schedule,BK)
+    lowering(access)=(setup=:(push!(events,(:setup,$(QuoteNode(access))))),emitters=event_emitters(BK,access))
+    body=symbolic_barriers(MB.guarded_pipeline_body(schedule,BK,Int32,lowering))
+    Core.eval(@__MODULE__,:(function(kstart,K,interior)
         events=Any[]
         $body
         events
@@ -204,6 +214,100 @@ function cpu()
                 end
             end
         end
+    end
+    prefetchless()
+end
+
+# Tensile's PrefetchGlobalRead=0 (one tile at a time) and =2 (registers two tiles ahead of
+# two shared buffers), the schedules of the Config loops without register prefetch.
+whole(;phases=2,rows=2,columns=2,streamed=:B)=MB.whole_tile_schedule(;phases,rows,columns,copies_a=rows,copies_b=columns,streamed)
+ahead(;phases=2,rows=2,columns=2,streamed=:B)=MB.register_ahead_schedule(;phases,rows,columns,copies_a=rows,copies_b=columns,streamed)
+function prefetchless()
+    @testset "schedules without register prefetch" begin
+        for phases in (1,2),(rows,columns) in ((1,1),(2,4)),streamed in (:A,:B)
+            s=whole(;phases,rows,columns,streamed)
+            @test MB.validate_pipeline_schedule(s) && isempty(s.prologue) && s.drain==s.steady
+            @test MB.pipeline_distance(s)==0 && s.operand_slots==phases
+            # A phase loads the held operand, then each streamed fragment before its products.
+            first_phase=collect(s.steady[findfirst(x->x isa MB.PublishShared,s.steady)+1:end])
+            held=streamed===:B ? rows : columns
+            @test all(x->x isa (MB.LoadOperand{O} where O),first_phase[1:held])
+            @test first_phase[held+1] isa (MB.LoadOperand{streamed})
+            t=ahead(;phases,rows,columns,streamed)
+            @test MB.validate_pipeline_schedule(t) && MB.pipeline_distance(t)==2 && t.shared_buffers==2
+            @test all(x->x isa Union{MB.LoadOperand,MB.MatrixUpdate,MB.FinishOperandPhase},t.drain)
+            for tiles in 0:7
+                rng=MersenneTwister(17tiles+phases)
+                K=16phases*tiles
+                a=Float64.(rand(rng,-4:4,16rows,K)); b=Float64.(rand(rng,-4:4,K,16columns))
+                @test simulate(s,a,b,tiles)==a*b
+                @test simulate(t,a,b,tiles)==a*b
+            end
+        end
+        # A distance-0 schedule drains through its steady state, and has no prologue.
+        s=whole()
+        @test_throws ArgumentError MB.validate_pipeline_schedule(with(s;drain=filter(x->!(x isa MB.ReadGlobal),collect(s.drain))))
+        @test_throws ArgumentError MB.validate_pipeline_schedule(with(s;prologue=[MB.PublishShared{0,0}()]))
+        # Registers may hold a later tile across a tile boundary, never a value no tile stores.
+        t=ahead()
+        @test_throws ArgumentError MB.validate_pipeline_schedule(with(t;steady=filter(x->!(x isa MB.WriteShared{:A,0}),collect(t.steady))))
+        # Fetching three tiles ahead overwrites registers the next tile has not stored yet.
+        further(x)=x
+        further(::MB.ReadGlobal{O,C,2}) where {O,C}=MB.ReadGlobal{O,C,3}()
+        @test_throws ArgumentError MB.validate_pipeline_schedule(with(t;steady=map(further,collect(t.steady))))
+    end
+    @testset "generated loops without register prefetch" begin
+        BK=16
+        s=whole(); copies=s.copies_a+s.copies_b
+        f=lowered(s,BK)
+        for tiles in 0:5,start in (0,48)
+            events=Base.invokelatest(f,Int32(start),Int32(start+BK*tiles))
+            reads=filter(x->first(x)===:read,events)
+            @test [last(x) for x in reads]==repeat(start:BK:start+BK*tiles-1;inner=copies)
+            @test length(filter(x->first(x)===:barrier,events))==2tiles
+            @test length(filter(x->first(x)===:matrix,events))==8tiles
+        end
+        for expand in (true,false)
+            t=ahead(); g=lowered(t,BK;expand)
+            for tiles in 0:7,start in (0,48)
+                events=Base.invokelatest(g,Int32(start),Int32(start+BK*tiles))
+                tile(k)=(k-start)÷BK
+                reads=filter(x->first(x)===:read,events); writes=filter(x->first(x)===:write,events)
+                @test sort([last(x) for x in reads])==repeat(start:BK:start+BK*tiles-1;inner=copies)
+                @test sort([last(x) for x in writes])==sort([last(x) for x in reads])
+                @test all(x->x[4]==tile(x[5])%2,writes)
+                @test all(x->x[6]==tile(x[7])%2,filter(x->first(x)===:operand,events))
+                # The prologue's publication, then one rendezvous per tile but the last.
+                @test length(filter(x->first(x)===:barrier,events))==tiles
+                # Each tile's operand loads follow its stores and a barrier.
+                for u in 1:tiles-1
+                    stored=findlast(x->first(x)===:write && x[5]==start+BK*u,events)
+                    loaded=findfirst(x->first(x)===:operand && x[7]==start+BK*u,events)
+                    @test any(i->first(events[i])===:barrier,stored+1:loaded-1)
+                end
+            end
+        end
+        # Expanded buffers name every buffer as a constant.
+        body=MB.pipeline_body(ahead(),BK,Int32,event_emitters(BK);expand=true)
+        @test !occursin("pipeline_buffer",string(body))
+        @test occursin("pipeline_buffer",string(MB.pipeline_body(ahead(),BK,Int32,event_emitters(BK))))
+    end
+    @testset "guarded copies: whole tiles, then the residue tile" begin
+        BK=16
+        s=whole(); copies=s.copies_a+s.copies_b
+        f=lowered_guarded(s,BK)
+        for interior in (true,false),whole_tiles in 0:3,residue in (0,5),start in (0,32)
+            K=start+BK*whole_tiles+residue
+            events=Base.invokelatest(f,Int32(start),Int32(K),interior)
+            setups=[x[2] for x in events if first(x)===:setup]
+            @test setups==[(interior ? () : (MB.Shifted(),))...,(residue>0 ? (MB.Residue(),) : ())...]
+            reads=filter(x->first(x)===:read,events)
+            main=interior ? MB.Interior() : MB.Shifted()
+            @test [(x[4],last(x)) for x in reads]==[[(main,k) for k in start:BK:start+BK*whole_tiles-1 for _ in 1:copies];
+                                                   [(MB.Residue(),start+BK*whole_tiles) for _ in 1:(residue>0 ? copies : 0)]]
+            @test length(filter(x->first(x)===:barrier,events))==2*(whole_tiles+(residue>0))
+        end
+        @test_throws ArgumentError MB.guarded_pipeline_body(ahead(),BK,Int32,a->nothing)
     end
 end
 

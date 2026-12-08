@@ -520,7 +520,7 @@ end
 # 1024^3, with the subgroup tiles of `flexiblecandidates`. cuBLAS's 72 KB rings do not
 # fit a 48 KB workgroup: 256x128 fits three stages at K 16, 128x128x32 three only without
 # row padding (3 x 16 KB), 64x64 four at K 32. Two buffers are the solution-71 cadence,
-# not the two-buffer loop of `Pipeline{2,true,false}`. At most length(tiles) *
+# not `Pipeline{2,true,false}`'s registers two tiles ahead (`register_ahead_schedule`). At most length(tiles) *
 # length(depths) * length(stages) configurations, exact ones only: the guarded edge
 # staging has one buffer.
 # Tuned with two stages only: three and four measured slower than two at every shape on

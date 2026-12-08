@@ -14,7 +14,7 @@ a bounded reference pipeline of more phases than operand slots. Only
 `Shaders.compiler_phase_boundary` keeps those loads behind the earlier phase's matrix
 updates, so the plan's operand-slot budget needs a device that implements it. The
 copy-cadence boundaries every reference schedule places are hints that lower to
-nothing elsewhere, as in the Config prefetch loop.
+nothing elsewhere, as in a Config's prefetching schedule.
 """
 reuses_operand_slot(plan) = bounded_reference_pipeline(plan) &&
     (pp = pipeline_params(plan.pipeline); pp.phases > pp.operand_slots)
@@ -344,8 +344,6 @@ end
     nothing
 end
 
-include("reference_pipeline.jl")
-
 """The kernel body a plan generates, for the operand layouts and element types of one
 launch. `VC`: the host proved [`vector_output`](@ref) for the output it writes."""
 function planned_gemm_body(P,UA,UB,VC,AI,LA,LB,VA,VB,SO,TA,TB,SPLIT)
@@ -356,7 +354,8 @@ function planned_gemm_body(P,UA,UB,VC,AI,LA,LB,VA,VB,SO,TA,TB,SPLIT)
         epilogue_body=mapped_matrix(P) ? mapped_epilogue_body(P,AI,VC) : nothing,
         shared_lengths=(plan_smem_len(P,:A),plan_smem_len(P,:B)),scratch_size=plan_scratch_bytes(P),
         allocation_body=shared_allocation(plan_placement(P),cfg),
-        kloop_body=bounded_reference_pipeline(P) ? reference_pipeline_body(P,LA,LB,VA,VB,TA,TB,AA,AB,AI,:(Shaders.compiler_phase_boundary())) : nothing)
+        pipeline=P.pipeline,arena=shared_arena(plan_placement(P)),
+        source_k=k->traversal_source_k(P,k),traversal=traversal_setup(P))
 end
 
 # UniformA/UniformB: the host proved UniformBase copy addressing for that operand;

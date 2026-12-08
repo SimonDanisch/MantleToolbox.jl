@@ -10,9 +10,10 @@ struct GemmKernel{CFG,UniformA,UniformB,AddressIndex} <: Function end
 One K atom step `kt` of a tile multiply, as generation-time expressions reading shared
 memory at buffer offsets `oA`/`oB`: `a` loads logical A fragment `i`, `b` logical B
 fragment `j`, and `update` applies the matrix operation of A fragment `i` and B fragment
-`j` to the accumulator `c_i_j`. The plain multiply loads every fragment of the other
-operand first, then each fragment of the `streamed` operand (`:A` or `:B`) with its
-products; the prefetch loop places each load and update where its pipeline schedule says.
+`j` to the accumulator `c_i_j`. Schedules without register prefetch load every fragment
+of the other operand first, then each fragment of the `streamed` operand (`:A` or `:B`)
+with its products ([`interleaved_phase`](@ref)); the others place each load and update
+where their schedule says.
 """
 struct MultiplyBody
     a::Expr
@@ -27,15 +28,6 @@ instantiate(ex, bindings::Pair{Symbol}...) =
 operand_read(b::MultiplyBody, op, fragment, kt) =
     op === :A ? instantiate(b.a, :i => fragment, :kt => kt) : instantiate(b.b, :j => fragment, :kt => kt)
 matrix_update(b::MultiplyBody, i, j, kt) = instantiate(b.update, :i => i, :j => j, :kt => kt)
-function interleaved(b::MultiplyBody, rows, columns, kt)
-    (held, nheld), (streamed, nstreamed) = b.streamed === :B ? ((:A, rows), (:B, columns)) : ((:B, columns), (:A, rows))
-    ops = Any[operand_read(b, held, f, kt) for f in 1:nheld]
-    for f in 1:nstreamed
-        push!(ops, operand_read(b, streamed, f, kt))
-        append!(ops, (matrix_update(b, (streamed === :B ? (g, f) : (f, g))..., kt) for g in 1:nheld))
-    end
-    Expr(:block, ops...)
-end
 
 "The config's own atoms: the step's A fragments, then per B fragment its column of products."
 function MultiplyBody(cfg::Type{<:Config})
@@ -44,33 +36,53 @@ function MultiplyBody(cfg::Type{<:Config})
 end
 
 """
-    prefetch_loop(cfg, schedule, copies, body, shared_offset)
+    pipeline_schedule(pipeline; phases, rows, columns, copies_a, copies_b, streamed) -> (schedule, expand)
 
-The register-prefetch main loop through one shared buffer or a ring of them: the pipeline
-`schedule` lowered with the A and B copy programs `copies` and the [`MultiplyBody`](@ref)
-`body`. `shared_offset(op, buffer)` is the expression of the operand's offset in storage
-vectors in physical `buffer`, an integer or a uniform runtime expression.
+The schedule of a [`PipelinePlan`](@ref) and whether it lowers with expanded buffers, as
+CUTLASS dispatches one `CollectiveMma` on its pipeline policy (collective_mma_decl.hpp,
+dispatch_policy.hpp) and Tensile's one KernelWriter varies by PrefetchGlobalRead,
+1LDSBuffer and ExpandPointerSwap. One buffer without prefetch: [`whole_tile_schedule`](@ref)
+(PrefetchGlobalRead=0). Register prefetch through one buffer or a ring of them:
+[`reference_pipeline_schedule`](@ref) (CUTLASS's two-stage and multistage mainloops).
+Two buffers without register prefetch: [`register_ahead_schedule`](@ref) with expanded
+buffers (PrefetchGlobalRead=2, ExpandPointerSwap).
 """
-function prefetch_loop(cfg, schedule, (copiesA, copiesB), body::MultiplyBody, shared_offset)
+pipeline_schedule(::PipelinePlan{1,P,S,false}; streamed, shape...) where {P,S} =
+    (whole_tile_schedule(; streamed, shape...), false)
+pipeline_schedule(::PipelinePlan{2,P,S,false}; streamed, shape...) where {P,S} =
+    (register_ahead_schedule(; streamed, shape...), true)
+pipeline_schedule(::PipelinePlan{N,P,S,true}; streamed, shape...) where {N,P,S} =
+    (reference_pipeline_schedule(; buffers=N, shape...), false)
+pipeline_schedule(::PipelinePlan; kwargs...) =
+    throw(UnsupportedPlan("three or more shared buffers need register prefetch"))
+
+"""
+    pipeline_emitters(cfg, schedule, copies, body, shared_offset, source_k)
+
+The generation-time emitters of every schedule's operations: global copies of tile `t+T`
+read source K `source_k(k0 + T*BK)` (the plan's traversal), shared writes and operand
+loads address physical buffer `b` at `shared_offset(op, b)` storage vectors, and the
+[`MultiplyBody`](@ref) `body` loads fragments and updates accumulators. A phase whose
+successor reuses its operand slot ends at a compiler phase boundary.
+"""
+function pipeline_emitters(cfg, schedule, copies, body::MultiplyBody, shared_offset, source_k)
     I = params(cfg).I
-    program(op) = op === :A ? copiesA : copiesB
-    emitters = (
-        read_global = (op, copy, tile) -> quote
-            kf = k0 + $I($(tile * bk(cfg)))
-            $(program(op).fetches[copy + 1])
+    reuses_slots = schedule.operand_slots < schedule.phases
+    (; read_global = (op, copy, tile) -> quote
+            kf = $(source_k(:(k0 + $I($(tile * bk(cfg))))))
+            $(copies[op].fetches[copy + 1])
         end,
-        write_shared = (op, copy, buffer, tile) -> quote
+       write_shared = (op, copy, buffer, tile) -> quote
             off = $(shared_offset(op, buffer))
-            $(program(op).stores[copy + 1])
+            $(copies[op].stores[copy + 1])
         end,
-        load_operand = (op, phase, fragment, slot, buffer) -> quote
+       load_operand = (op, phase, fragment, slot, buffer) -> quote
             $(op === :A ? :oA : :oB) = $(shared_offset(op, buffer))
             $(operand_read(body, op, fragment + 1, phase + 1))
         end,
-        matrix_update = (phase, row, column, slot) -> matrix_update(body, row + 1, column + 1, phase + 1),
-        # As in the reference lowering: the next phase's loads reuse the operand slot.
-        phase_boundary = (phase, slot) -> phase + 1 < schedule.phases ? :(Shaders.compiler_phase_boundary()) : nothing)
-    pipeline_body(schedule, bk(cfg), I, emitters)
+       matrix_update = (phase, row, column, slot) -> matrix_update(body, row + 1, column + 1, phase + 1),
+       phase_boundary = (phase, slot) ->
+            reuses_slots && phase + 1 < schedule.phases ? :(Shaders.compiler_phase_boundary()) : nothing)
 end
 
 "Offset of physical shared `buffer` among buffers `stride` apart from `base`: a constant,
@@ -78,58 +90,17 @@ or one uniform multiply of a runtime buffer."
 ring_offset(base, stride, buffer::Integer, I) = :($I($(base + buffer * stride)))
 ring_offset(base, stride, buffer, I) = :($I($base) + $buffer * $I($stride))
 
-"""
-    single_buffer_kloop(bounds, I, BK, parts)
-
-The K loop through one shared buffer, by the copies' [`CopyBounds`](@ref). An unguarded
-copy runs every block alike. A guarded one makes one uniform choice per workgroup, not
-per block: a branch between two stagings inside the loop cost the cooperative-matrix
-kernel 40% on aligned shapes (70.7 -> 45 TFLOPS at 2304x4096x576 on a 7900 XTX). An
-interior workgroup runs whole K blocks unguarded, a workgroup at the edge of C runs them
-[`Shifted`](@ref); then every workgroup runs the [`Residue`](@ref) block, if K has one, as
-Tensile runs its tail loop after the unrolled one and CuTe its residue tile once
-(sm80_mma_multistage.hpp). Each edge staging's addresses are computed where it runs, not
-hoisted with the others.
-"""
-single_buffer_kloop(::Unguarded, I, BK, parts) = quote
-    k0 = kstart
-    while k0 < K
-        kf = k0; $(parts.fetchA); $(parts.fetchB)
-        $(parts.stage(0))
-        KI.barrier(KI.LOCAL_MEM_FENCE)
-        $(parts.multiply(0))
-        KI.barrier(KI.LOCAL_MEM_FENCE)
-        k0 += $I($BK)
-    end
-end
-function single_buffer_kloop(::Guarded, I, BK, parts)
-    shifted = parts.edge(Shifted()); residue = parts.edge(Residue())
-    quote
-        k0 = kstart
-        if interior
-            while k0 + $I($BK) <= K
-                kf = k0; off = $I(0)
-                $(parts.fetchA); $(parts.fetchB); $(parts.stage(0))
-                KI.barrier(KI.LOCAL_MEM_FENCE)
-                $(parts.multiply(0))
-                KI.barrier(KI.LOCAL_MEM_FENCE)
-                k0 += $I($BK)
-            end
-        else
-            $(shifted[1].setup); $(shifted[2].setup)
-            while k0 + $I($BK) <= K
-                $(parts.block(shifted))
-                k0 += $I($BK)
-            end
-        end
-        if k0 < K
-            $(residue[1].setup); $(residue[2].setup)
-            $(parts.block(residue))
-        end
-    end
+# The K loop of a schedule over unguarded or guarded copies.
+pipeline_loop(::Unguarded, schedule, BK, I, lowering; expand) =
+    pipeline_body(schedule, BK, I, lowering(Interior()).emitters; expand)
+function pipeline_loop(::Guarded, schedule, BK, I, lowering; expand)
+    expand && throw(ArgumentError("guarded copies have no expanded buffers"))
+    guarded_pipeline_body(schedule, BK, I, lowering)
 end
 
-function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, address_index, bounds=copy_bounds(params(cfg).EXACT), multiply_body=MultiplyBody(cfg), shared_lengths=nothing, scratch_size=scratch_bytes(cfg), kloop_body=nothing, epilogue_body=nothing, allocation_body=nothing)
+config_pipeline(cfg) = (p = params(cfg); PipelinePlan(buffers=p.ST, phases=p.KA, prefetch=prefetch_staging(cfg)))
+
+function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, address_index, bounds=copy_bounds(params(cfg).EXACT), multiply_body=MultiplyBody(cfg), shared_lengths=nothing, scratch_size=scratch_bytes(cfg), epilogue_body=nothing, allocation_body=nothing, pipeline=config_pipeline(cfg), arena=nothing, source_k=identity, traversal=nothing)
     p = params(cfg); AT = p.AT; I = p.I
     STM, STN, KA = p.STM, p.STN, p.KA
     BM, BN, BK = bm(cfg), bn(cfg), bk(cfg)
@@ -144,85 +115,24 @@ function gemm_body(cfg, LA, LB, VA, VB, SO, TA, TB, SPLIT; staging_emitter, addr
     # a guarded copy adds the [`Shifted`](@ref) blocks of tiles at the edges and the
     # [`Residue`](@ref) block at the end of K.
     modeA = VA ? :vec : :plain; modeB = VB ? :vec : :plain
-    copiesA = staging_emitter(cfg, :A, LA, modeA, TA, Interior())
-    copiesB = staging_emitter(cfg, :B, LB, modeB, TB, Interior())
-    blocks(c) = (c.setup, Expr(:block, c.fetches...), Expr(:block, c.stores...))
-    setupA, fetchA, storeA = blocks(copiesA)
-    setupB, fetchB, storeB = blocks(copiesB)
-    multiply(buf) = quote
-        oA = $I($(buf * LA_)); oB = $I($(BBASE + buf * LB_))
-        $((interleaved(multiply_body, STM, STN, kt) for kt in 1:KA)...)
-    end
-    stage(buf) = quote
-        off = $I($(buf * LA_)); $storeA
-        off = $I($(BBASE + buf * LB_)); $storeB
-    end
+    copies(access) = (A = staging_emitter(cfg, :A, LA, modeA, TA, access), B = staging_emitter(cfg, :B, LB, modeB, TB, access))
+    interior_copies = copies(Interior())
     @assert p.ST == 1 || p.EXACT "a double-buffered config must tile exactly"
-    kloop = if kloop_body!==nothing
-        kloop_body
-    elseif prefetch_staging(cfg)
-        # Fetch ahead while the current shared tile is multiplied. One buffer takes the
-        # reference cadence the bounded plans use: one global copy before each of the first
-        # matrix updates, the shared writes overlapping the last one. Left to the backend
-        # scheduler, the copies went wherever the register pressure of the rest of the kernel
-        # put them (before every update, or after 8, 10 or 14 of 16 on gfx1151), and the speed
-        # followed: a burst ahead of the first update stalls it, late copies stall the writes.
-        # A ring of ST buffers copies tile t+ST-1 (`reference_pipeline_schedule`).
-        schedule = reference_pipeline_schedule(; phases=KA, buffers=p.ST, rows=STM, columns=STN,
-            copies_a=length(copiesA.fetches), copies_b=length(copiesB.fetches))
-        prefetch_loop(cfg, schedule, (copiesA, copiesB), multiply_body,
-            (op, buffer) -> op === :A ? ring_offset(0, LA_, buffer, I) : ring_offset(BBASE, LB_, buffer, I))
-    elseif p.ST == 1
-        block(copies) = quote
-            kf = k0; off = $I(0)
-            $(copies[1].fetches...); $(copies[2].fetches...); $(copies[1].stores...); $(copies[2].stores...)
-            KI.barrier(KI.LOCAL_MEM_FENCE)
-            $(multiply(0))
-            KI.barrier(KI.LOCAL_MEM_FENCE)
-        end
-        edge(access) = (staging_emitter(cfg, :A, LA, modeA, TA, access), staging_emitter(cfg, :B, LB, modeB, TB, access))
-        single_buffer_kloop(bounds, I, BK, (; fetchA, fetchB, stage, multiply, block, edge))
-    else
-        # Two shared buffers, Tensile's schedule: each step stores the block fetched a
-        # step earlier into the buffer the previous barrier freed, fetches the next one,
-        # multiplies the current one, synchronises once. Two steps per iteration so both
-        # buffers' offsets are constants; the one or two blocks left after the loop run
-        # outside it. Exact configs only (K a multiple of BK).
-        quote
-            nb = K ÷ $I($BK)
-            kf = $I(0); $fetchA; $fetchB
-            $(stage(0))
-            kf = $I($BK)
-            if nb > $I(1)
-                $fetchA; $fetchB
-            end
-            KI.barrier(KI.LOCAL_MEM_FENCE)
-            b = $I(0)
-            while b + $I(2) < nb
-                $(stage(1))
-                kf = (b + $I(2)) * $I($BK)
-                $fetchA; $fetchB
-                $(multiply(0))
-                KI.barrier(KI.LOCAL_MEM_FENCE)
-                $(stage(0))
-                kf = (b + $I(3)) * $I($BK)
-                if b + $I(3) < nb
-                    $fetchA; $fetchB
-                end
-                $(multiply(1))
-                KI.barrier(KI.LOCAL_MEM_FENCE)
-                b += $I(2)
-            end
-            if b + $I(1) < nb
-                $(stage(1))
-                $(multiply(0))
-                KI.barrier(KI.LOCAL_MEM_FENCE)
-                $(multiply(1))
-            else
-                $(multiply(0))
-            end
-        end
+    schedule, expand = pipeline_schedule(pipeline; phases=KA, rows=STM, columns=STN,
+        copies_a=length(interior_copies.A.fetches), copies_b=length(interior_copies.B.fetches),
+        streamed=multiply_body.streamed)
+    # Separate allocations (or one when the output reuses them) place buffers a constant
+    # stride apart; an arena places each where it says.
+    shared_offset(op, buffer) = arena !== nothing ? shared_offset_code(arena, op, buffer, p.ST, I; unit=sharedwidth(cfg)) :
+        op === :A ? ring_offset(0, LA_, buffer, I) : ring_offset(BBASE, LB_, buffer, I)
+    lowering(access) = (c = access === Interior() ? interior_copies : copies(access);
+        (; setup = Expr(:block, c.A.setup, c.B.setup),
+           emitters = pipeline_emitters(cfg, schedule, c, multiply_body, shared_offset, source_k)))
+    kloop = quote
+        $traversal
+        $(pipeline_loop(bounds, schedule, BK, I, lowering; expand))
     end
+    setupA, setupB = interior_copies.A.setup, interior_copies.B.setup
     # A caller-supplied allocation (one explicit arena) binds sA and sB itself.
     allocation = allocation_body !== nothing ? allocation_body : quote
         sA = KI.localmemory($st, Val(($(p.ST * (LA_ + (SO ? LB_ : 0))),)))
