@@ -95,7 +95,7 @@ function gpu(d)
         @test selected == first(result.ranking)
         expected_bounds = MB.supports_workgroup_bound(d) ? Set((nothing,MB.wgsize(cfg))) : Set((nothing,))
         @test Set(c.workgroup_bound for c in result.ranking) == expected_bounds
-        P = MB.partials(d,512,512,2)
+        P = Mantle.splitscratch(C,512,512,2)
         main = MB.launch(cfg,C,A,B;splits=2,partials=P,workgroup_bound=MB.wgsize(cfg))
         reduction = MB.reduce_launch(C,P)
         @test main.workgroup_bound == main.group

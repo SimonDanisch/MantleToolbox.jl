@@ -3,6 +3,7 @@ import KernelInterface as KI
 using MantleBLAS: Config, FMA, Coop, launch, choose, bm, bn, bk, smem_bytes, wgsize, legal
 include(joinpath(@__DIR__, "execution_choices.jl"))
 ExecutionChoiceTests.cpu()
+include(joinpath(@__DIR__, "split_partials.jl"))
 include(joinpath(@__DIR__, "tuning_cache.jl"))
 TuningCacheTests.cpu()
 include(joinpath(@__DIR__, "tuning_candidates.jl"))
@@ -60,7 +61,7 @@ function gemmerr(d, cfg, M, K, N; tA = false, tB = false, α = 1f0, β = 0f0, Ta
     elseif splits == 1
         MantleBLAS.launch!(d, [launch(cfg, Cd, A, B; α, β, bias = bd, static, epi)])
     else
-        P = KI.allocate(d, Float32, (M, N, splits))
+        P = Mantle.splitscratch(Cd, M, N, splits)
         MantleBLAS.launch!(d, [launch(cfg, Cd, A, B; static, splits, partials = P),
             MantleBLAS.reduce_launch(Cd, P; α, β, bias = bd, epi)])
     end
@@ -256,6 +257,7 @@ function blastests(d)
     TuningCandidateTests.gpu(d)
     RingScheduleTests.gpu(d)
     ExecutionChoiceTests.gpu(d)
+    SplitPartialTests.gpu(d)
     TuningCacheTests.gpu(d)
     TuningMeasurementTests.gpu(d)
     if ReferencePipelineKernelTests.supported(d)

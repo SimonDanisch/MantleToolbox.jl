@@ -313,11 +313,6 @@ function splitsfor(cfg, caps, M, N, K)
     return clamp(min(cld(target, t), blocks ÷ 4), 1, 8)
 end
 
-"""The fp32 partial planes of a split product, one buffer per device and size, reused:
-GPU memory is not allocated per call."""
-const PARTIALS = Dict{Any,Any}()
-partials(dev, M, N, S) = get!(() -> KI.allocate(dev, Float32, (M, N, S)), PARTIALS, (objectid(dev), M, N, S))
-
 const CHOSEN = Dict{Any,Any}()
 
 function guardedconfig(cfg)
@@ -406,21 +401,29 @@ function gemm!(C, A, B; α = 1f0, β = 0f0, bias = nothing, epi = identity, rank
     (M == 0 || N == 0) && return C
     dev = Mantle.Device(Mantle.KernelAbstractions.get_backend(gemmstrides(C)[1]))
     if N == 1 && gemvok(A)
-        S = get!(() -> gemvpolicy(dev, M, K, eltype(A)), CHOSEN, (:gemv_policy, objectid(dev), M, K, eltype(A)))
-        P = S isa Int ? partials(dev, M, 1, S) : nothing
-        launch!(dev, gemv_launches(C, A, B, S, P; α, β, bias, epi))
+        launch!(dev, gemv_launches(C, A, B, gemvpolicy(dev, M, K, eltype(A)); α, β, bias, epi))
         return C
     end
     choice = selectexecution(dev,C,A,B,M,N,K; α,β,bias,epi,ranking)
-    cfg, splits = execution_recipe(choice), choice.splits
-    if splits > 1
-        P = partials(dev, M, N, splits)
-        launch!(dev, [launch(cfg, C, A, B; splits, partials = P, workgroup_bound=choice.workgroup_bound),
-                      reduce_launch(C, P; α, β, bias, epi)])
-        return C
-    end
-    launch!(dev, [launch(cfg, C, A, B; α, β, bias, epi, workgroup_bound=choice.workgroup_bound)])
+    launch!(dev, gemm_launches(choice, C, A, B; α, β, bias, epi))
     return C
+end
+
+"""
+    gemm_launches(choice, C, A, B; partials = nothing, α, β, bias, epi) -> Vector{KernelLaunch}
+
+The launches of `choice` for `C = epi.(α * A * B + β * C .+ bias)`. A split product writes
+the caller's `partials`, else fp32 planes it owns (`Mantle.splitscratch`): two programs
+never share them.
+"""
+function gemm_launches(choice::ExecutionChoice, C, A, B; partials = nothing,
+                       α = 1f0, β = 0f0, bias = nothing, epi = identity)
+    recipe, splits, bound = execution_recipe(choice), choice.splits, choice.workgroup_bound
+    splits == 1 && return [launch(recipe, C, A, B; α, β, bias, epi, workgroup_bound = bound)]
+    M, N = size(C)
+    P = partials === nothing ? Mantle.splitscratch(C, M, N, splits) : partials
+    return [launch(recipe, C, A, B; splits, partials = P, workgroup_bound = bound),
+            reduce_launch(C, P; α, β, bias, epi)]
 end
 
 function selectexecution(dev,C,A,B,M,N,K; α=1f0,β=0f0,bias=nothing,epi=identity,ranking=nothing)

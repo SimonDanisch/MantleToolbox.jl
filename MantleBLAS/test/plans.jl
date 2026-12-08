@@ -302,7 +302,7 @@ function checkcase(d,cfg,shape; input=Float16,output=Float32,ta=false,tb=false,
         launch=if splits==1
             MB.launch(candidate,C,A,B;α,β,bias=bias_d,epi,static=false)
         else
-            P=MB.partials(d,M,N,splits)
+            P=Mantle.splitscratch(C,M,N,splits)
             main=MB.launch(candidate,C,A,B;splits,partials=P,static=false)
             reduction=MB.reduce_launch(C,P;α,β,bias=bias_d,epi)
             MB.launch!(d,(main,reduction))

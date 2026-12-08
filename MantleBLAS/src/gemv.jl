@@ -139,15 +139,17 @@ struct LocalGemv{R,KP,U} end
 end
 
 """
-    gemv_launches(y, A, x, splits, partials; α, β, bias, epi) -> Vector{KernelLaunch}
+    gemv_launches(y, A, x, splits; α, β, bias, epi) -> Vector{KernelLaunch}
 
 `y = epi.(α * A * x + β * y .+ bias)` for a column-major `A` (unit row stride, 16-byte
-aligned columns): the split product into `partials` (M x 1 x splits, Float32), then the reduce.
+aligned columns): the split product into fp32 partials it owns (M x 1 x splits,
+`Mantle.splitscratch`), then the reduce.
 """
-function gemv_launches(y, A, x, splits::Int, P; α = 1f0, β = 0f0, bias = nothing, epi = identity, wg::Int = 256)
+function gemv_launches(y, A, x, splits::Int; α = 1f0, β = 0f0, bias = nothing, epi = identity, wg::Int = 256)
     a = gemmstrides(A); xs = gemmstrides(x)
     M, K = size(A, 1), size(A, 2)
     a[3] == 1 || throw(ArgumentError("gemv: A must have unit row stride"))
+    P = Mantle.splitscratch(y, M, 1, splits)
     V = gemv_rows(eltype(A))
     nrb = cld(cld(M, V), wg)
     kchunk = cld(K, splits)
@@ -166,7 +168,7 @@ function gemvok(A)
     a[3] == 1 && (a[2] - 1) % V == 0 && a[4] % V == 0 && Mantle.basealignment(a[1]) >= 16
 end
 
-function gemv_launches(y,A,x,policy::LocalGemv{R,KP,U},::Nothing;
+function gemv_launches(y,A,x,policy::LocalGemv{R,KP,U};
         α=1f0,β=0f0,bias=nothing,epi=identity) where {R,KP,U}
     a=gemmstrides(A);v=gemmstrides(x);c=gemmstrides(y)
     dev=Mantle.Device(Mantle.KernelAbstractions.get_backend(c[1])); caps=Mantle.caps(dev)

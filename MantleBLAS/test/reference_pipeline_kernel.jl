@@ -26,7 +26,7 @@ function check(d,plan,M,N,K;ta=false,tb=false,output=Float32,splits=1)
         main=MB.launch(plan,C,A,B;α,β,bias=bias_d,epi=abs,static=false,workgroup_bound=128)
         MB.launch!(d,(main,))
     else
-        partial=MB.partials(d,M,N,splits)
+        partial=Mantle.splitscratch(C,M,N,splits)
         main=MB.launch(plan,C,A,B;splits,partials=partial,static=false,workgroup_bound=128)
         reduction=MB.reduce_launch(C,partial;α,β,bias=bias_d,epi=abs)
         MB.launch!(d,(main,reduction))

@@ -237,7 +237,7 @@ function gpu_case(d,p,shape;output=Float32,ta=false,tb=false,β=.25f0,offset=tru
     launches=if splits==1
         (MB.launch(p,c,a,b;α,β,bias,epi,static=false),)
     else
-        partial=MB.partials(d,m,n,splits)
+        partial=Mantle.splitscratch(c,m,n,splits)
         (MB.launch(p,c,a,b;splits,partials=partial,static=false),MB.reduce_launch(c,partial;α,β,bias,epi))
     end
     vector===nothing || @test typeof(first(launches).kern).parameters[4]===vector

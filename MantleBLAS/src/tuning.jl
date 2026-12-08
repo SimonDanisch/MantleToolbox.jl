@@ -69,16 +69,15 @@ function tune(C, A, B; configs=nothing, rounds::Int=24, finalists::Int=6, target
     # Compile the whole search first. Interleaving compilation with measurement
     # repeatedly lets GPU clocks fall, which can select a slower configuration.
     trials = []
+    # Every timing waits for its trial's launches before the next trial runs, so the
+    # trials of one split count share partials for the duration of the search.
+    partials = Dict{Int,Any}()
     start = time()
     for (n, choice) in enumerate(pool)
         compiling = time()
-        cfg, splits = execution_recipe(choice), choice.splits
-        launches = if splits > 1
-            P = partials(dev, M, N, splits)
-            [launch(cfg, C, A, B; splits, partials=P, workgroup_bound=choice.workgroup_bound), reduce_launch(C, P)]
-        else
-            [launch(cfg, C, A, B; workgroup_bound=choice.workgroup_bound)]
-        end
+        splits = choice.splits
+        P = splits == 1 ? nothing : get!(() -> Mantle.splitscratch(C, M, N, splits), partials, splits)
+        launches = gemm_launches(choice, C, A, B; partials = P)
         # Both the GEMM and reduction put their output buffer first.
         lastlaunch = last(launches)
         launches[end] = KernelLaunch(lastlaunch.kern,
