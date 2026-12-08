@@ -269,7 +269,7 @@ lavaarr(T) = Mantle.Lava.LavaDeviceArray{T,2}
 "The argument types of a launch with these operand types and copy flags."
 kernelargs(; Ta=Float32, Tc=Float32, va=false, vb=false) =
     Tuple{lavaarr(Tc),lavaarr(Ta),lavaarr(Ta),Nothing,typeof(identity),Val{:r},Val{:k},Val{va},Val{vb},Val{false},Val{false},
-          ntuple(_ -> Int32, 14)...,MB.UnitScale,Float32}
+          NTuple{14,Int32},MB.UnitScale,Float32}
 
 """Lava's uncached compile of `kern`: its seconds and the CFG of `main` in the module Lava
 hands to its structurization (`LAVA_DEBUG_PASSES`'s `lava_ir_3_pre_structurize.ll`)."""

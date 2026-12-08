@@ -204,21 +204,26 @@ end
 # major), :k if its k is; LB = :k if B's k is contiguous (column major), :r if its n is.
 # VA/VB: whether that operand is staged with 16-byte loads.
 # SO: reuse shared staging for the output, selected by fragment size, K and alignment.
-# Shape and stride arguments arrive as values, or as `Val`s for a kernel compiled for one
-# shape: those are bound as constants at the top of the body, so the compiler folds every
-# address computation they enter.
 # A Config launch lowers its launch plan ([`config_launch_plan`](@ref)).
 config_gemm_body(cfg, UA, UB, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT) =
     gemm_body(config_launch_plan(cfg, Val(LA), Val(LB), Val(VA), Val(VB), TA, TB), UA, UB, false, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT)
 
-@generated function (::GemmKernel{CFG,UA,UB,AI})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB}, ::Val{SO}, ::Val{SPLIT},
-        M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps, α, β) where {CFG,UA,UB,AI,LA,LB,VA,VB,SO,SPLIT}
-    I = params(CFG).I
+# The body's bindings of the launch shape, the one argument `shape` of type `S`: `M, N, K`,
+# C's offset and row and column strides `co, cr, cc`, A's `ao, ar, ac`, B's `bo, br, bc`, the
+# split K range `ksplit` and plane stride `ps`. Each arrives as a value, or as a `Val` for a
+# kernel compiled for one shape: that binds as a constant of index type `I`, so the compiler
+# folds every address computation it enters. One argument rather than fourteen keeps a
+# generator's arguments, static parameters included, within the 32 Julia marks `@nospecialize`.
+function shape_bindings(::Type{S}, ::Type{I}) where {S<:Tuple,I}
     names = (:M, :N, :K, :co, :cr, :cc, :ao, :ar, :ac, :bo, :br, :bc, :ksplit, :ps)
-    types = (M, N, K, co, cr, cc, ao, ar, ac, bo, br, bc, ksplit, ps)
-    statics = [:($n = $(I(t.parameters[1]))) for (n, t) in zip(names, types) if t <: Val]
+    length(names) == fieldcount(S) || throw(ArgumentError("a GEMM launch shape has $(length(names)) entries, not $(fieldcount(S))"))
+    [t <: Val ? :($n = $(I(t.parameters[1]))) : :($n = shape[$i]) for (i, (n, t)) in enumerate(zip(names, fieldtypes(S)))]
+end
+
+@generated function (::GemmKernel{CFG,UA,UB,AI})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB}, ::Val{SO}, ::Val{SPLIT},
+        shape, α, β) where {CFG,UA,UB,AI,LA,LB,VA,VB,SO,SPLIT}
     quote
-        $(statics...)
+        $(shape_bindings(shape, params(CFG).I)...)
         $(config_gemm_body(CFG, UA, UB, AI, LA, LB, VA, VB, SO, eltype(A), eltype(B), SPLIT))
     end
 end

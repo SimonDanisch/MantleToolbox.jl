@@ -147,7 +147,7 @@ function cpu(;artifact_dir=nothing)
         cfg=MB.Config{MB.Coop,4,4,2,2,1,(0,1),true,2,Int32,MB.Pipeline{1,true,true}}
         matrix=amd.ROCDeviceArray{Float16,2,amd.AS.Global}
         tt=Tuple{matrix,matrix,matrix,Nothing,typeof(identity),Val{:r},Val{:k},Val{true},Val{true},Val{false},Val{false},
-                 ntuple(_->Int32,14)...,Float32,Float32}
+                 NTuple{14,Int32},Float32,Float32}
         for uniform in (true,false)
             world=Base.get_world_counter()
             job=gc.CompilerJob(gc.methodinstance(MB.GemmKernel{cfg,uniform,uniform,Int64},tt,world),config,world)
@@ -159,7 +159,7 @@ function cpu(;artifact_dir=nothing)
     end
     matrix=amd.ROCDeviceArray{Float16,2,amd.AS.Global}
     gemm_tt=Tuple{matrix,matrix,matrix,Nothing,typeof(identity),Val{:r},Val{:k},Val{true},Val{true},Val{false},Val{false},
-                  ntuple(_->Int32,14)...,Float32,Float32}
+                  NTuple{14,Int32},Float32,Float32}
     function gemm_asm(kernel,name;tt=gemm_tt)
         world=Base.get_world_counter()
         job=gc.CompilerJob(gc.methodinstance(typeof(kernel),tt,world),config,world)

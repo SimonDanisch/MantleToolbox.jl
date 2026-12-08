@@ -88,7 +88,8 @@ end
 function finish_plan_launch(::Val{P},l,::Val{VA},::Val{VB},::Val{UA},::Val{UB},::Type{AI}) where {P,VA,VB,UA,UB,AI}
     args=Base.setindex(Base.setindex(l.args,Val(VA),8),Val(VB),9)
     mapped_matrix(P) && (args=Base.setindex(args,Val(false),10))
-    co,cr,cc,ps=map(launch_value,(args[15],args[16],args[17],args[25]))
+    shape=args[12]
+    co,cr,cc,ps=map(launch_value,(shape[4],shape[5],shape[6],shape[14]))
     kern=vector_output(P,args[1],co,cr,cc,ps) ? PlannedGemmKernel{P,UA,UB,true,AI}() : PlannedGemmKernel{P,UA,UB,false,AI}()
     KernelLaunch(kern,args,l.ndrange,l.group;workgroup_bound=l.workgroup_bound)
 end

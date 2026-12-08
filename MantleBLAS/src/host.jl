@@ -104,11 +104,11 @@ function launch_configuration(cfg::Type{<:Config}, C, A, B, ::Val{Mapped}, share
     static === nothing && (static = va && vb && specializeshape(cfg, caps, eltype(C), (la,lb)))
     so = !Mapped && shared_output(cfg, eltype(C), wideok(c, (c[3], c[4])), K)
     # gemmstrides' offsets are 1-based: element (i, j), from 0, at base[o + i*rs + j*cs]
-    # `static`: the shape and strides as `Val`s, one kernel per shape (see the kernel)
+    # `static`: the shape and strides as `Val`s, one kernel per shape (`shape_bindings`)
     shape = (M, N, K, c[2], c[3], c[4], a[2], a[3], a[4], b[2], b[3], b[4],
              ksplit, splits == 1 ? 0 : M * N)
     args = (c[1], a[1], b[1], bias, epi, Val(la), Val(lb), Val(va), Val(vb), Val(so), Val(splits > 1),
-            (static ? map(x -> Val(I(x)), shape) : map(I, shape))...,
+            static ? map(x -> Val(I(x)), shape) : map(I, shape),
             epilogue_scale(Float32(α)), Float32(β))
     kern = config_kernel(cfg, ua, ub, address_index_type(dev))
     return KernelLaunch(kern, args, splits * nblk * wgsize(cfg), wgsize(cfg); workgroup_bound)

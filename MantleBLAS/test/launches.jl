@@ -61,6 +61,22 @@ function cpu()
         @test length(bounded.launches) == 3
         @test MB.KernelLaunch(identity, args, Int32(256), UInt(128)).group === 128
     end
+    # A kernel generator's slots are the method's static parameters and arguments, and Julia
+    # marks only the first 32 `@nospecialize`: with fourteen shape arguments the GEMM
+    # kernels had 38 and 39, and every precompile printed a warning per slot past 32.
+    @testset "kernel generators within 32 nospecialize slots" begin
+        cfg = MB.Config{MB.FMA{2,2},2,2,2,2,4,(1,1),true,8,Int32,1}
+        plan = MB.GemmPlan(cfg; input_types = (Float32, Float32))
+        for kern in (MB.GemmKernel{cfg,true,true,Int64}(), MB.PlannedGemmKernel{plan,true,true,false,Int64}())
+            m = only(methods(kern))
+            sparams = 0; sig = m.sig
+            while sig isa UnionAll
+                sparams += 1; sig = sig.body
+            end
+            @test m.generator !== nothing
+            @test sparams + m.nargs <= 32
+        end
+    end
     @testset "backend answers by device type" begin
         if isdefined(Mantle, :LavaDevice)
             @test MB.address_index_type(Mantle.LavaDevice) === Int64

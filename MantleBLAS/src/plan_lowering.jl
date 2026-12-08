@@ -414,14 +414,10 @@ end
 # VectorC: it proved vector_output for the output the launch writes.
 struct PlannedGemmKernel{Plan,UniformA,UniformB,VectorC,AddressIndex} <: Function end
 @generated function (::PlannedGemmKernel{P,UA,UB,VC,AI})(C,A,B,bias,epi,::Val{LA},::Val{LB},::Val{VA},::Val{VB},::Val{SO},::Val{SPLIT},
-        M,N,K,co,cr,cc,ao,ar,ac,bo,br,bc,ksplit,ps,α,β) where {P,UA,UB,VC,AI,LA,LB,VA,VB,SO,SPLIT}
-    cfg=plan_config(P); I=params(cfg).I
-    names=(:M,:N,:K,:co,:cr,:cc,:ao,:ar,:ac,:bo,:br,:bc,:ksplit,:ps)
-    types=(M,N,K,co,cr,cc,ao,ar,ac,bo,br,bc,ksplit,ps)
-    statics=[:($n=$(I(t.parameters[1]))) for (n,t) in zip(names,types) if t<:Val]
+        shape,α,β) where {P,UA,UB,VC,AI,LA,LB,VA,VB,SO,SPLIT}
     body=gemm_body(P,UA,UB,VC,AI,LA,LB,VA,VB,SO,eltype(A),eltype(B),SPLIT)
     quote
-        $(statics...)
+        $(shape_bindings(shape,params(plan_config(P)).I)...)
         $body
     end
 end
