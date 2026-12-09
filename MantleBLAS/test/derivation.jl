@@ -5,8 +5,9 @@ import MantleBLAS as MB
 using Mantle: DeviceCaps
 using ..TestSupport
 
+# The derived choice: a tuned one of the package's table would take its place in selection.
 selected(caps, M, N, K; Ta=Float16, Tc=Float32, a=RecordedMatrix{Ta}((M, K)), b=RecordedMatrix{Ta}((K, N))) =
-    MB.selectexecution(RecordedDevice(caps), RecordedMatrix{Tc}((M, N)), a, b, M, N, K)
+    MB.derivedexecution(RecordedDevice(caps), RecordedMatrix{Tc}((M, N)), a, b)
 
 function cpu()
     caps = recordedcaps()

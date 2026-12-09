@@ -102,7 +102,8 @@ end
     gemm!(C, A, B; α = 1, β = 0, bias = nothing, epi = identity, ranking = nothing) -> C
 
 `C = epi.(α * A * B + β * C .+ bias)` on `C`'s device: the first entry of `ranking` that
-runs the operation, else a choice installed by `tune`, else the first derived plan
+runs the operation, else a tuned choice for the device's facts (installed by `tune`, or
+read from the package's table, [`load_tuning!`](@ref)), else the first derived plan
 ([`derive`](@ref)), K split ([`splitsfor`](@ref)) when the output has too few tiles to fill
 the device. The output must not alias either input, which remains read-only during the
 product.
@@ -140,7 +141,7 @@ end
 function selectexecution(dev,C,A,B,M,N,K; α=1f0,β=0f0,bias=nothing,epi=identity,ranking=nothing)
     ranking === nothing || return rankedexecution(dev,C,A,B,ranking;β)
     if defaultoperation(α,β,bias,epi)
-        measured = measuredchoice(dev,C,A,B,M,N,K)
+        measured = measuredchoice(dev,C,A,B)
         measured === nothing || return measured
     end
     derivedexecution(dev,C,A,B;β)

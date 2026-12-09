@@ -7,6 +7,7 @@
 module MantleBLAS
 
 import KernelInterface as KI
+import TOML
 # The device vocabulary: matrices, mapped loads and stores, phase boundaries.
 import Shaders
 using Mantle
@@ -40,5 +41,8 @@ include("tuning_cache.jl")
 include("tuning.jl")
 
 export gemm!, tune, clear_tuning!, ExecutionChoice
+
+# The package's table of tuned choices ([`load_tuning!`](@ref)).
+__init__() = (load_tuning!(); nothing)
 
 end # module

@@ -97,25 +97,28 @@ function cpu()
     end
     @testset "installed plan proofs and capability signatures" begin
         clear_tuning!()
-        B.installchoice!(d,c,a,b,128,128,64,choice)
-        installed=B.measuredchoice(d,c,a,b,128,128,64)
+        B.installchoice!(d,c,a,b,choice)
+        installed=B.measuredchoice(d,c,a,b)
         @test installed==choice && installed.prepared isa B.PreparedPlan
         d.size_reads=0
         @test B.selectexecution(d,c,a,b,128,128,64)==choice
         @test B.selectexecution(d,c,a,b,128,128,64;ranking=(fallback,))==fallback
-        @test B.measuredchoice(d,c,probe(Float16,(128,64),d;alignment=4),b,128,128,64)===nothing
-        @test B.measuredchoice(d,probe(Float32,(128,128),d;offset=2),a,b,128,128,64)===nothing
+        # The same operation on an operand of another alignment: proved for it.
+        unaligned=B.measuredchoice(d,c,probe(Float16,(128,64),d;alignment=4),b)
+        @test unaligned==choice && typeof(unaligned.prepared)!==typeof(installed.prepared)
+        # An output with edge stores is another operation.
+        @test B.measuredchoice(d,probe(Float32,(128,128),d;offset=2),a,b)===nothing
         # Every fact keys the installed choice.
         for changed in (facts(address=Int32),facts(barrier=false),facts(mapped=false),Mantle.DeviceCaps(facts();buffer_loads=true))
             d.limits=changed
-            @test B.measuredchoice(d,c,a,b,128,128,64)===nothing
+            @test B.measuredchoice(d,c,a,b)===nothing
         end
         d.limits=facts(mapped=false)
-        @test_throws ArgumentError B.installchoice!(d,c,a,b,128,128,64,choice)
+        @test_throws ArgumentError B.installchoice!(d,c,a,b,choice)
         d.limits=facts()
-        @test B.measuredchoice(d,c,a,b,128,128,64)==choice
+        @test B.measuredchoice(d,c,a,b)==choice
         clear_tuning!(d)
-        @test B.measuredchoice(d,c,a,b,128,128,64)===nothing
+        @test B.measuredchoice(d,c,a,b)===nothing
         clear_tuning!()
     end
     # The default is the first derived plan that runs the operation: Tensile's K32 plan

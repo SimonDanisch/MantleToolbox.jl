@@ -44,10 +44,11 @@ collection of GemmPlans or explicit execution choices. Plans are preserved uncha
 tested against the actual operation and the device's facts; a bare plan is measured
 unsplit and split.
 
-With `cache=true`, install the pick for ordinary `gemm!` calls on the same
-device, shape, types, strides, offsets and alignment class. It applies only to
-the measured default operation; explicit rankings take precedence. No ordinary
-call benchmarks implicitly. Use [`clear_tuning!`](@ref) to discard installed choices.
+With `cache=true`, install the pick for ordinary `gemm!` calls of the same operation
+(shape, types, input layouts, output edge class) on every device with the same facts;
+[`save_tuning`](@ref) stores the installed choices in a table. It applies only to the
+measured default operation; explicit rankings take precedence. No ordinary call benchmarks
+implicitly. Use [`clear_tuning!`](@ref) to discard tuned choices.
 """
 function tune(C, A, B; configs=nothing, rounds::Int=24, finalists::Int=6, target_seconds::Real=0.01,
               rest_seconds::Real=5, cache::Bool=false, verbose::Bool=true)
@@ -89,7 +90,7 @@ function tune(C, A, B; configs=nothing, rounds::Int=24, finalists::Int=6, target
     measured = rankmeasured((i, n) -> timedlaunches(dev, trials[i], n), length(trials), reference;
                             prefer_reference=pool[reference] == untuned, rounds, finalists, target_seconds,
                             rest_seconds)
-    cache && installchoice!(dev,C,A,B,M,N,K,pool[first(measured.order)])
+    cache && installchoice!(dev,C,A,B,pool[first(measured.order)])
     return (ranking=Tuple(pool[measured.order]), seconds=measured.seconds)
 end
 
