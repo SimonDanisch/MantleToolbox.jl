@@ -1,2 +1,103 @@
 # Tuned GEMM choices by device facts and operation (MantleBLAS.save_tuning, read by
-# MantleBLAS.load_tuning! when the package loads).
+# MantleBLAS.load_tuning! when the package loads). HP gfx1151 through RADV, fp16 in and out:
+# tune(C, A, B; cache = true) over the derived plans at MantleToolbox 10f206ae, 2026-12-09.
+[[choice]]
+K = 1024
+M = 1024
+N = 1024
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [1, 0, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [2, 2, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+[[choice]]
+K = 4096
+M = 1024
+N = 1024
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [1, 0, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [2, 2, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+[[choice]]
+K = 2048
+M = 2048
+N = 2048
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+[[choice]]
+K = 256
+M = 4096
+N = 4096
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [2, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+[[choice]]
+K = 4096
+M = 4096
+N = 4096
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
