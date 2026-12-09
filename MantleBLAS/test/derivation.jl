@@ -14,15 +14,12 @@ function cpu()
 
     # Before the derivation, a Vulkan device with opaque cooperative matrices ran Config
     # kernels: defaultplans refused it Tensile's K32 plan (no mapped loads, no scheduling
-    # barrier). It now gets the K32 tile with shared tiles an opaque fragment loads: K minor
-    # for both operands, rows padded by 128 bits (IREE), no swizzle. With A's rows minor (its
-    # input's), RADV read each A fragment as 16 single 16-bit loads (128 `ds_load_u16_d16`
-    # per 128x128x32 step on gfx1151, 2026-12-09). A's copy loads along its input's rows and
-    # gathers eight K values per row, so each thread stores whole 16-byte shared vectors.
+    # barrier). It now gets the K32 tile with shared tiles an opaque fragment loads: each
+    # operand's minor dimension its input's, rows padded by 128 bits (IREE), no swizzle.
     # Its operand fragments load at their phase into one slot: a slot per phase kept two
     # phases' fragments live, 311 VGPRs before scheduling and 57 spilled on RADV, at 47-72%
     # of rocBLAS (2026-12-09, before ae0710b1).
-    @testset "opaque matrices without a scheduling barrier: K-minor padded tiles, one slot" begin
+    @testset "opaque matrices without a scheduling barrier: padded affine tiles, one slot" begin
         for name in (:hp, :legion), shape in shapes
             plan = selected(caps[name], shape...).config
             @test plan isa MB.GemmPlan
@@ -30,19 +27,20 @@ function cpu()
             @test MB.atom_contract(MB.mma_atom(plan.matrix)) === MB.StridedOperands()
             p = MB.params(MB.plan_tile(plan))
             @test (p.AT, p.STM, p.STN, p.WM, p.WN, p.KA, p.L, p.EXACT) == (MB.Coop, 4, 4, 2, 2, 2, 32, true)
-            @test plan.copy_a.destination === plan.copy_b.destination === MB.Layout((128, 32), (32 + 8, 1))
-            @test MB.copy_access_metadata(plan.copy_a).direction === :r && MB.copy_width(plan.copy_a) == 4
-            @test MB.copy_access_metadata(plan.copy_b).direction === :k && MB.copy_width(plan.copy_b) == 8
-            @test MB.shared_stores(plan.copy_a, 8)[2] == MB.shared_stores(plan.copy_b, 8)[2] == 8
+            @test plan.copy_a.destination === MB.Layout((128, 32), (1, 128 + 8))
+            @test plan.copy_b.destination === MB.Layout((128, 32), (32 + 8, 1))
             @test MB.pipeline_params(plan.pipeline) == (depth = 1, store_stage = 1, phases = 2, operand_slots = 1)
         end
-        # Transposed inputs: the copies load along them, B's gathering.
+        # Transposed inputs: the minor dimensions follow them, so the copies stay 16 bytes wide.
         plan = selected(caps.hp, 1024, 1024, 1024; a = rowmajor(Float16, (1024, 1024)), b = rowmajor(Float16, (1024, 1024))).config
-        @test plan.copy_a.destination === plan.copy_b.destination === MB.Layout((128, 32), (32 + 8, 1))
-        @test MB.copy_access_metadata(plan.copy_a).direction === :k && MB.copy_access_metadata(plan.copy_b).direction === :r
+        @test plan.copy_a.destination === MB.Layout((128, 32), (32 + 8, 1))
+        @test plan.copy_b.destination === MB.Layout((128, 32), (1, 128 + 8))
+        @test MB.copy_width(plan.copy_a) == MB.copy_width(plan.copy_b) == 8
         # The padded rows read one 16x16 fragment's 16-byte rows without bank conflicts.
-        stride = 2 * maximum(MB.layout_stride(plan.copy_a.destination))
-        @test MB.bank_conflicts([stride * r for r in 0:15], 16) == 1
+        for (layout, rows) in ((plan.copy_a.destination, 16), (plan.copy_b.destination, 16))
+            stride = 2 * maximum(MB.layout_stride(layout))
+            @test MB.bank_conflicts([stride * r for r in 0:rows-1], 16) == 1
+        end
     end
 
     # Tensile's K32 solution with one operand slot behind its scheduling barrier: the plan

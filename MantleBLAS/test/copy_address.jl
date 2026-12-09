@@ -153,8 +153,7 @@ function gpu(d)
             l = MB.launch(p, c, ta ? transpose(ar) : ar, tb ? transpose(br) : br; static=false)
             # Operands contiguous along their copy vectors take 16-byte copies from one
             # uniform base (A as is and B transposed, for this atom's M- and N-major tiles).
-            va = (ta ? :k : :r) === MB.copy_access_metadata(p.copy_a).direction
-            vb = (tb ? :r : :k) === MB.copy_access_metadata(p.copy_b).direction
+            va = (ta ? :k : :r) === MB.vecdim(p, :A); vb = (tb ? :r : :k) === MB.vecdim(p, :B)
             @test typeof(l.kern) === MB.GemmKernel{p,va,vb,false,caps.address_index,Tuple{UInt32,UInt32,UInt32}}
             @test l.args[8] === Val(va) && l.args[9] === Val(vb)
             (ta, tb) == (false, true) && @test va && vb

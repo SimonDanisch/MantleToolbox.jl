@@ -194,7 +194,7 @@ function localgemvtests(d)
     end
 end
 
-# An opaque matrix tile's shared minor dimension is K for every input layout.
+# An opaque matrix tile's shared minor dimensions follow its inputs' contiguous ones.
 function operandlayouttests(d)
     caps = Mantle.caps(d)
     matrices(caps, Coop) || return
@@ -203,7 +203,7 @@ function operandlayouttests(d)
             layouts = (ta ? :k : :r, tb ? :r : :k)
             c = plan(d, Coop, 4, 4, 2, 2, 2; layouts, stages)
             fits(c, caps) || continue
-            @test (MantleBLAS.vecdim(c,:A),MantleBLAS.vecdim(c,:B)) == (:k,:k)
+            @test (MantleBLAS.vecdim(c,:A),MantleBLAS.vecdim(c,:B)) == layouts
             t = MantleBLAS.plan_tile(c)
             m,n,k = bm(t),bn(t),3bk(t)
             @test gemmerr(d,c,m,k,n;Ta=Float16,Tc=Float16,tA=ta,tB=tb,α=0.7f0,bias=true,epi=abs)<2e-3

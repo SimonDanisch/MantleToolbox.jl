@@ -47,28 +47,31 @@ padding_elements(::Type{T}) where {T} = 128 ÷ (8 * sizeof(T))
     shared_tile(contract, extent, depth, contiguous, T) -> Layout
 
 The shared tile, in elements of its (row, K) coordinates, of an operand with `extent` rows
-(M or N) and `depth` K, selected from the copy atoms on both of its sides as CuTe selects a
-shared layout atom for the operand's consumer (`ss_smem_selector`, builders/sm90_common.inl):
+(M or N) and `depth` K, derived from the copy atoms on both of its sides, as CuTe selects
+a shared layout atom by the operand's major mode (`ss_smem_selector`,
+builders/sm90_common.inl):
 
-- shared to operand, by the operand atom's contract: [`StridedOperands`](@ref) load one row-
-  or column-major block with one stride (no swizzle: an opaque load has no per-element
-  address). Their minor dimension is K, the dimension every matrix instruction's operand
-  registers run along (a lane holds consecutive K of one row of A or one column of B: WMMA,
-  `mma.sync`, XMX), so a fragment's registers fill from consecutive shared elements; with
-  the rows' minor dimension RADV gathered each A fragment from 16 single 16-bit reads on
-  gfx1151 (`ds_load_u16_d16`, 128 per 128x128x32 step). [`ScalarOperands`](@ref) read
-  vectors along M and N, so their minor dimension is the rows' (CUTLASS SIMT's MN-major
-  tiles). The other stride is the minor extent plus [`padding_elements`](@ref);
 - global to shared: 16-byte vectors along the input's contiguous dimension `contiguous`
-  (`:r` or `:k`) whatever the shared minor dimension: where they differ, each thread
-  gathers vectors to store along the shared tile's minor dimension ([`operand_copy`](@ref)).
+  (`:r` or `:k`) stay whole only along the shared tile's minor dimension;
+- shared to operand, by the operand atom's contract: [`StridedOperands`](@ref) load one
+  row- or column-major block with one stride, so the minor dimension is the input's and
+  the other stride is the minor extent plus [`padding_elements`](@ref) (no swizzle: an
+  opaque load has no per-element address); [`ScalarOperands`](@ref) read vectors along M
+  and N, so the minor dimension is the rows' (CUTLASS SIMT's MN-major tiles), padded alike.
+
+A K-minor A tile for an M-contiguous input (8-byte vectors along M, eight gathered into
+each 16-byte K vector) turned RADV's 16 single 16-bit reads per A fragment into four 8-byte
+ones, and ran 9-13% slower on gfx1151 (1024^3 20.9 against 22.9 TFLOPS, 1024x1024x4096
+22.5 against 24.9; 2026-12-09): those reads do not limit that loop.
 """
-shared_tile(::StridedOperands, extent, depth, contiguous, ::Type{T}) where {T} =
-    Layout((extent, depth), (depth + padding_elements(T), 1))
+function shared_tile(::StridedOperands, extent, depth, contiguous, ::Type{T}) where {T}
+    pad = padding_elements(T)
+    contiguous === :r ? Layout((extent, depth), (1, extent + pad)) : Layout((extent, depth), (depth + pad, 1))
+end
 shared_tile(::ScalarOperands, extent, depth, contiguous, ::Type{T}) where {T} =
     Layout((extent, depth), (1, extent + padding_elements(T)))
 """The shared tile's minor dimension for an input whose contiguous dimension is `contiguous`."""
-shared_minor(::StridedOperands, contiguous) = :k
+shared_minor(::StridedOperands, contiguous) = contiguous
 shared_minor(::ScalarOperands, contiguous) = :r
 
 """Elements the shared tile of [`shared_tile`](@ref) spans, its cosize: rows of the minor
@@ -429,7 +432,7 @@ schedule_tile(s::MMASchedule, ::Type{AT}, L, exact::Bool) where {AT} =
 """Whether a schedule is one MantleBLAS lowers on these facts (IREE's `isValidMMASchedule`,
 GPUHeuristics.cpp 204-233, with this generator's distribution, and the shared limit of
 `deduceMMASchedule`, 1023-1042): aligned to the problem where `aligned`, each operand's
-copy ([`copy_shape`](@ref)) spread over the workgroup's threads, the workgroup within
+16-byte copies or storage vectors spread over the workgroup's threads, the workgroup within
 the device's limit, the operands and a guarded matrix tile's epilogue scratch within
 `sharedbudget`. `T` is the staging type, `scratch` the scratch bytes per subgroup."""
 function valid_schedule(s::MMASchedule, problem, L, contract, layouts, inputs, ::Type{T}, scratch, facts, aligned::Bool) where {T}
@@ -439,7 +442,7 @@ function valid_schedule(s::MMASchedule, problem, L, contract, layouts, inputs, :
     WG <= facts.workgrouplimit || return false
     rows = (schedule_m(s), schedule_n(s))
     for (R, contiguous, Tg) in zip(rows, layouts, inputs)
-        first(copy_shape(R, BK, Tg, contiguous, shared_minor(contract, contiguous), WG, sw)) > 0 || return false
+        copy_width(R, BK, Tg, shared_minor(contract, contiguous), WG, sw) > 0 || return false
     end
     bytes = sum(map((R, contiguous) -> shared_tile_elements(contract, R, BK, contiguous, T), rows, layouts)) * sizeof(T)
     bytes + s.m_subgroups * s.n_subgroups * scratch <= facts.sharedbudget
