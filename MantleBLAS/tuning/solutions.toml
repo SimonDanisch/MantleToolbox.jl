@@ -1,0 +1,22 @@
+# Tuned GEMM choices by device facts and operation (MantleBLAS.save_tuning, read by
+# MantleBLAS.load_tuning! when the package loads). RTX 3070 Laptop GPU through Vulkan
+# (legion-boi), fp16 1024x1024x4096 to fp32, tune() on 2026-12-09:
+# 23.44 TFLOPS against cuBLAS 28.04.
+[[choice]]
+K = 4096
+M = 1024
+N = 1024
+atom = "Cooperative"
+atom_params = [64, 64, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;40;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [1, 1, 2, 2, 2, 32]
+traversal = [2, 0, 0]
+types = ["Float16", "Float16", "Float32"]
