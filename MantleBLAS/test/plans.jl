@@ -178,10 +178,10 @@ function host_launch()
         for na in (false,true),nb in (false,true),offset in (1,2)
             aa=PlanHostArray(Float16,(128,64),d;steps=(1,na ? 128 : 1<<30),offset)
             bb=PlanHostArray(Float16,(64,128),d;steps=(1,nb ? 64 : 1<<30),offset)
-            old=B.launch(cfg,c,aa,bb;static=false,workgroup_bound=256)
-            planned=B.launch(p,c,aa,bb;static=false,workgroup_bound=256)
+            old=B.launch(cfg,c,aa,bb;static=false)
+            planned=B.launch(p,c,aa,bb;static=false)
             @test planned.args===old.args
-            @test (planned.ndrange,planned.group,planned.workgroup_bound)==(old.ndrange,old.group,old.workgroup_bound)
+            @test (planned.ndrange,planned.group)==(old.ndrange,old.group)
             @test typeof(planned.kern)===B.PlannedGemmKernel{p,na && offset==1,nb && offset==1,false,Int64,Tuple{UInt32,UInt32,UInt32}}
             @test typeof(old.kern)===B.GemmKernel{cfg,na && offset==1,nb && offset==1,Int64,Tuple{UInt32,UInt32,UInt32}}
         end

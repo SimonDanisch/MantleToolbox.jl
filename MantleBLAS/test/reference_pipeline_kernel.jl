@@ -23,11 +23,11 @@ function check(d,plan,M,N,K;ta=false,tb=false,output=Float32,splits=1)
     bias_d=devicecopy(d,bias)
     α=.75f0;β=.25f0
     if splits==1
-        main=MB.launch(plan,C,A,B;α,β,bias=bias_d,epi=abs,static=false,workgroup_bound=128)
+        main=MB.launch(plan,C,A,B;α,β,bias=bias_d,epi=abs,static=false)
         MB.launch!(d,(main,))
     else
         partial=Mantle.splitscratch(C,M,N,splits)
-        main=MB.launch(plan,C,A,B;splits,partials=partial,static=false,workgroup_bound=128)
+        main=MB.launch(plan,C,A,B;splits,partials=partial,static=false)
         reduction=MB.reduce_launch(C,partial;α,β,bias=bias_d,epi=abs)
         MB.launch!(d,(main,reduction))
     end
@@ -47,7 +47,6 @@ function supported(d)
     MB.supported(MB.Coop,caps,Float16,Float16) &&
         Shaders.supports_coopmat_mapped(d,shape) &&
         Shaders.supports_compiler_phase_boundary(d) &&
-        MB.supports_workgroup_bound(d) &&
         MB.wgsize(cfg)<=128<=caps.workgrouplimit && caps.workgrouplimit>=256 &&
         MB.recipe_shared_bytes(plan)<=caps.sharedbudget
 end

@@ -48,28 +48,6 @@ function cpu()
         @test isempty(MB.tuningchoices((one,),caps,512,512,512,Float16,Float16;guarded_output=true))
         @test length(MB.tuningchoices((cfg,),caps,2048,2048,512,Float16,Float16)) == 1
     end
-    @testset "execution choice compiler bound" begin
-        bounded = ExecutionChoice(cfg,1;workgroup_bound=128)
-        @test_throws ArgumentError ExecutionChoice(cfg,1;workgroup_bound=0)
-        @test one.workgroup_bound === nothing
-        @test bounded != one
-        @test !MB.executionlegal(bounded,caps,512,512,512,Float16,Float16,false)
-        @test MB.executionlegal(bounded,caps,512,512,512,Float16,Float16,false;workgroup_bound_supported=true)
-        @test !MB.executionlegal(ExecutionChoice(cfg,1;workgroup_bound=64),caps,512,512,512,Float16,Float16,false;
-                                 workgroup_bound_supported=true)
-        @test !MB.executionlegal(ExecutionChoice(cfg,1;workgroup_bound=2048),caps,512,512,512,Float16,Float16,false;
-                                 workgroup_bound_supported=true)
-        @test select((bounded,one)) == one
-        @test select((bounded,one);workgroup_bound_supported=true) == bounded
-        choices = MB.tuningchoices((cfg,),caps,512,512,512,Float16,Float16;workgroup_bound_supported=true)
-        @test Set((c.splits,c.workgroup_bound) for c in choices) == Set(((1,nothing),(2,nothing),(1,128),(2,128)))
-        @test MB.tuningchoices((bounded,),caps,512,512,512,Float16,Float16;workgroup_bound_supported=true) == [bounded]
-        @test isempty(MB.tuningchoices((bounded,),caps,512,512,512,Float16,Float16))
-        intermediate = ExecutionChoice(cfg,1;workgroup_bound=896)
-        @test select((intermediate,);workgroup_bound_supported=true) == intermediate
-        @test MB.tuningchoices((intermediate,),caps,512,512,512,Float16,Float16;
-                              workgroup_bound_supported=true) == [intermediate]
-    end
 end
 
 function gpu(d)
@@ -90,16 +68,12 @@ function gpu(d)
         @test Array(A) == ah && Array(B) == bh
         @test Set(c.splits for c in result.ranking) == Set((1,2,MB.splitsfor(cfg,caps,512,512,512)))
         @test issorted(result.seconds[2:end]) && all(>(0),result.seconds)
-        selected = MB.chooseexecution(caps,512,512,512,T,T;Tc=Float32,ranking=result.ranking,
-            workgroup_bound_supported=MB.supports_workgroup_bound(d))
+        selected = MB.chooseexecution(caps,512,512,512,T,T;Tc=Float32,ranking=result.ranking)
         @test selected == first(result.ranking)
-        expected_bounds = MB.supports_workgroup_bound(d) ? Set((nothing,MB.wgsize(cfg))) : Set((nothing,))
-        @test Set(c.workgroup_bound for c in result.ranking) == expected_bounds
         P = Mantle.splitscratch(C,512,512,2)
-        main = MB.launch(cfg,C,A,B;splits=2,partials=P,workgroup_bound=MB.wgsize(cfg))
+        main = MB.launch(cfg,C,A,B;splits=2,partials=P)
         reduction = MB.reduce_launch(C,P)
-        @test main.workgroup_bound == main.group
-        @test reduction.workgroup_bound === nothing
+        @test main.group == MB.wgsize(cfg)
         @test reduction.group == 256
         ref = Float32.(ah)*Float32.(bh)
         for choice in result.ranking
@@ -124,8 +98,7 @@ function gpu(d)
         pool = (cfg,MB.guardedconfig(cfg))
         result = tune(C,A,B;configs=pool,rounds=1,target_seconds=.001,verbose=false)
         @test all(==(7f0),Array(parentC))
-        @test all(c -> MB.executionlegal(c,caps,128,128,128,T,T,true;
-            workgroup_bound_supported=MB.supports_workgroup_bound(d)),result.ranking)
+        @test all(c -> MB.executionlegal(c,caps,128,128,128,T,T,true),result.ranking)
         @test any(c -> !MB.isexact(c.config),result.ranking)
         gemm!(C,A,B;ranking=result.ranking);KI.synchronize(d)
         got = Array(parentC)

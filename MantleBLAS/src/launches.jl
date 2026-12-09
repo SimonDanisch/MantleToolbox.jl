@@ -5,27 +5,19 @@
 # A split-K product is two such launches, the GEMM and its reduction.
 
 """
-    KernelLaunch(kern, args, ndrange, group; workgroup_bound = nothing)
+    KernelLaunch(kern, args, ndrange, group)
 
 One kernel launch, chosen but not yet submitted: `kern(args...)` over `ndrange`
-work-items in workgroups of `group`. `workgroup_bound` is an optional compiler
-maximum for this kernel only; it must be at least `group` and needs a backend that
-[`supports_workgroup_bound`](@ref). `nothing` keeps the backend compiler defaults.
+work-items in workgroups of `group`.
 """
 struct KernelLaunch{K,A}
     kern::K
     args::A
     ndrange::Int
     group::Int
-    workgroup_bound::Union{Nothing,Int}
 end
-KernelLaunch(kern, args, ndrange::Integer, group::Integer; workgroup_bound::Union{Nothing,Integer} = nothing) =
-    KernelLaunch(kern, args, Int(ndrange), Int(group), workgroup_bound === nothing ? nothing : Int(workgroup_bound))
-
-"""Whether the device's kernel compiler takes a maximum workgroup size (`maxthreads`).
-The ROCm and CUDA extensions answer `true` for Mantle's devices of those backends."""
-supports_workgroup_bound(::Type{<:Mantle.Device}) = false
-supports_workgroup_bound(dev::Mantle.Device) = supports_workgroup_bound(typeof(dev))
+KernelLaunch(kern, args, ndrange::Integer, group::Integer) =
+    KernelLaunch(kern, args, Int(ndrange), Int(group))
 
 """Integer type for full-array address arithmetic in the device's kernels, independent
 of workgroup indices and tile-local lane offsets. Backends with pointer-width integer
@@ -37,17 +29,6 @@ address_index_type(dev::Mantle.Device) = address_index_type(typeof(dev))
 # creation requires `shaderInt64`, physical storage-buffer address arithmetic included.
 @static if isdefined(Mantle, :LavaDevice)
     address_index_type(::Type{Mantle.LavaDevice}) = Int64
-end
-
-"The backend compiler options for a launch's workgroup bound."
-compile_options(dev, ::Nothing, group) = (;)
-function compile_options(dev, bound::Int, group)
-    supports_workgroup_bound(dev) || throw(ArgumentError(
-        "$(typeof(dev)) does not implement compiler workgroup bounds"))
-    limit = Mantle.caps(dev).workgrouplimit
-    group <= bound <= limit || throw(ArgumentError(
-        "workgroup_bound must be between the workgroup size $group and device limit $limit, got $bound"))
-    return (; maxthreads = bound)
 end
 
 """
@@ -62,7 +43,12 @@ function launch!(dev, launches::Union{Tuple,AbstractVector})
 end
 function launch!(dev, l::KernelLaunch)
     tt = Tuple{map(a -> Core.Typeof(KI.argconvert(dev, a)), l.args)...}
-    k = KI.kernel_function(dev, l.kern, tt; compile_options(dev, l.workgroup_bound, l.group)...)
+    # Every kernel is compiled for the workgroup it launches with, as Tensile's kernels
+    # (`.max_flat_workgroup_size`, Signature.py) and CUTLASS's (`__launch_bounds__`,
+    # device_kernel.h) are: ROCm's compiler otherwise assumes 1024 work-items and caps
+    # registers to fit them (the K32 reference plan ran at 4 TFLOPS on gfx1151 without).
+    # A Vulkan or WebGPU shader declares its workgroup size anyway and ignores the option.
+    k = KI.kernel_function(dev, l.kern, tt; maxthreads = l.group)
     k(l.args...; ndrange = l.ndrange, workgroupsize = l.group)
     return nothing
 end

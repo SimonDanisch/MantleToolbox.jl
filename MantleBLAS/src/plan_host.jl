@@ -95,7 +95,7 @@ function finish_plan_launch(::Val{P},l,::Val{VA},::Val{VB},::Val{UA},::Val{UB},:
     co,cr,cc,ps=map(launch_value,(shape[4],shape[5],shape[6],shape[14]))
     BO=bounded_offsets(l.kern)
     kern=vector_output(P,args[1],co,cr,cc,ps) ? PlannedGemmKernel{P,UA,UB,true,AI,BO}() : PlannedGemmKernel{P,UA,UB,false,AI,BO}()
-    KernelLaunch(kern,args,l.ndrange,l.group;workgroup_bound=l.workgroup_bound)
+    KernelLaunch(kern,args,l.ndrange,l.group)
 end
 
 function prepare_plan(plan::GemmPlan,C,A,B; splits::Int=1,

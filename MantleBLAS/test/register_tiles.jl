@@ -75,7 +75,7 @@ function gpu(d)
             A = KI.allocate(d, Float32, (M, K)); B = KI.allocate(d, Float32, (K, N)); C = KI.allocate(d, Float32, (M, N))
             l = MB.launch(c, C, A, B)
             tt = Tuple{map(a -> Core.Typeof(KI.argconvert(d, a)), l.args)...}
-            k = KI.kernel_function(d, l.kern, tt; MB.compile_options(d, l.workgroup_bound, l.group)...)
+            k = KI.kernel_function(d, l.kern, tt; maxthreads = l.group)
             @test (c, privatebytes(k)) == (c, 0)
         end
     end

@@ -17,9 +17,8 @@ reusable_ranking(ranking)=Tuple(ranking)
 rankedconfig(::GemmPlan,caps,M,N,K,Ta,Tb)=nothing
 
 function executionlegal(choice::ExecutionChoice{<:GemmPlan},caps,M,N,K,Ta,Tb,guarded_output;
-                        workgroup_bound_supported=false,mapped_supported=false,phase_supported=false,Tc=nothing)
-    plan=choice.config;cfg=plan_config(plan);p=params(cfg);bound=choice.workgroup_bound
-    bound===nothing || (workgroup_bound_supported && wgsize(cfg)<=bound<=caps.workgrouplimit) || return false
+                        mapped_supported=false,phase_supported=false,Tc=nothing)
+    plan=choice.config;cfg=plan_config(plan);p=params(cfg)
     recipe_shared_bytes(plan)<=caps.sharedbudget && wgsize(cfg)<=caps.workgrouplimit || return false
     supported(atomof(cfg),caps,Ta,Tb) || return false
     isexact(cfg) && !(M%bm(cfg)==N%bn(cfg)==K%bk(cfg)==0) && return false
@@ -35,13 +34,12 @@ function executionlegal(choice::ExecutionChoice{<:GemmPlan},caps,M,N,K,Ta,Tb,gua
 end
 
 function prepare_execution(choice::ExecutionChoice{<:Type{<:Config}},dev,C,A,B,M,N,K;β=0f0)
-    executionlegal(choice,Mantle.caps(dev),M,N,K,eltype(A),eltype(B),guardedoutput(gemmstrides(C),β);
-        workgroup_bound_supported=supports_workgroup_bound(dev)) ? choice : nothing
+    executionlegal(choice,Mantle.caps(dev),M,N,K,eltype(A),eltype(B),guardedoutput(gemmstrides(C),β)) ? choice : nothing
 end
 function prepare_execution(choice::ExecutionChoice{R},dev,C,A,B,M,N,K;β=0f0) where {R<:GemmPlan}
     executionlegal(choice,Mantle.caps(dev),M,N,K,eltype(A),eltype(B),guardedoutput(gemmstrides(C),β);
-        Tc=eltype(C),workgroup_bound_supported=supports_workgroup_bound(dev),
-        mapped_supported=mapped_capability(dev),phase_supported=Shaders.supports_compiler_phase_boundary(dev)) || return nothing
+        Tc=eltype(C),mapped_supported=mapped_capability(dev),
+        phase_supported=Shaders.supports_compiler_phase_boundary(dev)) || return nothing
     proof=try
         prepare_plan(choice.config,C,A,B;splits=choice.splits,device=dev)
     catch err
@@ -50,7 +48,7 @@ function prepare_execution(choice::ExecutionChoice{R},dev,C,A,B,M,N,K;β=0f0) wh
         (err isa UnsupportedPlan || err isa ArgumentError) || rethrow()
         return nothing
     end
-    ExecutionChoice{R,typeof(proof)}(choice.config,choice.splits,choice.workgroup_bound,proof)
+    ExecutionChoice{R,typeof(proof)}(choice.config,choice.splits,proof)
 end
 
 # Uses TUNED.lock. Kept apart from Config selection so exact proofs are never reused
@@ -77,47 +75,36 @@ function select_plan_ranking(dev,C,A,B,M,N,K,ranking;α=1f0,β=0f0,bias=nothing,
                 selected===nothing || return selected
             end
             chooseexecution(caps,M,N,K,eltype(A),eltype(B);Tc=eltype(C),layouts,
-                guarded_output=guardedoutput(gemmstrides(C),β),
-                workgroup_bound_supported=supports_workgroup_bound(dev))
+                guarded_output=guardedoutput(gemmstrides(C),β))
         end
     end
 end
 
-# The K32 one-buffer reference plan with tile order 2 and no K stagger, bounded to its
-# workgroup, ran 17-54% above the Config policy on gfx1151 at all 13 fp16 shapes
-# measured from 512^3 to 4096^3, rectangles included, and within 3% of the fastest
-# measured kernel at 8 of them. select_plan_ranking proves it per operation and keeps
-# the Config policy where it does not apply (ragged shapes, unaligned operands).
-# Without a compiler bound the plan ran at 4 TFLOPS there.
+# The K32 one-buffer reference plan with tile order 2 and no K stagger ran 17-54% above
+# the Config policy on gfx1151 at all 13 fp16 shapes measured from 512^3 to 4096^3,
+# rectangles included, and within 3% of the fastest measured kernel at 8 of them.
+# select_plan_ranking proves it per operation and keeps the Config policy where it does
+# not apply (ragged shapes, unaligned operands).
 function defaultplans(dev,::Type{Ta},::Type{Tb},::Type{Tc},layouts) where {Ta,Tb,Tc}
     Ta===Tb===Float16 && Tc in (Float16,Float32) && layouts==(:r,:k) &&
-        supports_workgroup_bound(dev) && mapped_capability(dev) &&
-        Shaders.supports_compiler_phase_boundary(dev) || return nothing
-    plan=reference_plan(depth=32,group=2,stagger=0)
-    (ExecutionChoice(plan,1;workgroup_bound=wgsize(plan_config(plan))),)
+        mapped_capability(dev) && Shaders.supports_compiler_phase_boundary(dev) || return nothing
+    (ExecutionChoice(reference_plan(depth=32,group=2,stagger=0),1),)
 end
 
-"Like a configuration, a bare plan is measured unsplit and with its heuristic split
-count, under compiler defaults and, where supported, a bound matching its workgroup."
-function plan_tuningchoices(plan,caps,M,N,K;workgroup_bound_supported=false)
-    cfg=plan_config(plan)
-    [ExecutionChoice(plan,splits;workgroup_bound=bound)
-     for splits in unique((splitsfor(cfg,caps,M,N,K),1))
-     for bound in (workgroup_bound_supported ? (nothing,wgsize(cfg)) : (nothing,))]
-end
+"Like a configuration, a bare plan is measured unsplit and with its heuristic split count."
+plan_tuningchoices(plan,caps,M,N,K)=
+    [ExecutionChoice(plan,splits) for splits in unique((splitsfor(plan_config(plan),caps,M,N,K),1))]
 
 function operation_tuningchoices(available,dev,C,A,B,M,N,K)
     caps=Mantle.caps(dev);layouts=inputlayouts(A,B);guarded=guardedoutput(gemmstrides(C))
-    bounds=supports_workgroup_bound(dev)
     choices=ExecutionChoice[]
     for entry in available
         pool=if entry isa GemmPlan
-            plan_tuningchoices(entry,caps,M,N,K;workgroup_bound_supported=bounds)
+            plan_tuningchoices(entry,caps,M,N,K)
         elseif is_plan_entry(entry)
             (entry,)
         else
-            tuningchoices((entry,),caps,M,N,K,eltype(A),eltype(B);layouts,
-                guarded_output=guarded,workgroup_bound_supported=bounds)
+            tuningchoices((entry,),caps,M,N,K,eltype(A),eltype(B);layouts,guarded_output=guarded)
         end
         for choice in pool
             selected=prepare_execution(choice,dev,C,A,B,M,N,K)

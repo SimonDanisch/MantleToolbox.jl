@@ -1,36 +1,31 @@
 # ── selection ────────────────────────────────────────────────────────────────
 
 """
-    ExecutionChoice(config, splits; workgroup_bound=nothing)
+    ExecutionChoice(config, splits)
 
 A Config type or immutable GemmPlan and its measured split-K count. Entries of this type in
 `gemm!(...; ranking=...)` keep both choices exactly; an entry that is illegal for
 the current operation is skipped. Plain `Config` entries retain heuristic
-splitting and layout adaptation. `workgroup_bound` is an optional compiler maximum,
-separate from the actual launch size; `nothing` preserves compiler defaults.
-Timing rankings apply to the operation measured. The `.config` field preserves
-the supplied recipe; internal preparation metadata is not part of choice identity.
+splitting and layout adaptation. Timing rankings apply to the operation measured.
+The `.config` field preserves the supplied recipe; internal preparation metadata is
+not part of choice identity.
 """
 struct ExecutionChoice{Recipe,Proof}
     config::Recipe
     splits::Int
-    workgroup_bound::Union{Nothing,Int}
     prepared::Proof
-    function ExecutionChoice{R,P}(recipe,splits,bound,proof) where {R,P}
+    function ExecutionChoice{R,P}(recipe,splits,proof) where {R,P}
         splits >= 1 || throw(ArgumentError("splits must be positive"))
-        bound === nothing || bound > 0 || throw(ArgumentError("workgroup_bound must be positive"))
-        new{R,P}(recipe,Int(splits),bound===nothing ? nothing : Int(bound),proof)
+        new{R,P}(recipe,Int(splits),proof)
     end
 end
-ExecutionChoice(config::Type{C},splits::Integer;workgroup_bound::Union{Nothing,Integer}=nothing) where {C<:Config} =
-    ExecutionChoice{Type{C},Nothing}(config,splits,workgroup_bound,nothing)
-ExecutionChoice(plan::GemmPlan,splits::Integer;workgroup_bound::Union{Nothing,Integer}=nothing) =
-    ExecutionChoice{typeof(plan),Nothing}(plan,splits,workgroup_bound,nothing)
-Base.:(==)(a::ExecutionChoice,b::ExecutionChoice) =
-    a.config==b.config && a.splits==b.splits && a.workgroup_bound==b.workgroup_bound
-Base.isequal(a::ExecutionChoice,b::ExecutionChoice) =
-    isequal(a.config,b.config) && a.splits==b.splits && isequal(a.workgroup_bound,b.workgroup_bound)
-Base.hash(c::ExecutionChoice,h::UInt) = hash((c.config,c.splits,c.workgroup_bound),h)
+ExecutionChoice(config::Type{C},splits::Integer) where {C<:Config} =
+    ExecutionChoice{Type{C},Nothing}(config,splits,nothing)
+ExecutionChoice(plan::GemmPlan,splits::Integer) =
+    ExecutionChoice{typeof(plan),Nothing}(plan,splits,nothing)
+Base.:(==)(a::ExecutionChoice,b::ExecutionChoice) = a.config==b.config && a.splits==b.splits
+Base.isequal(a::ExecutionChoice,b::ExecutionChoice) = isequal(a.config,b.config) && a.splits==b.splits
+Base.hash(c::ExecutionChoice,h::UInt) = hash((c.config,c.splits),h)
 execution_recipe(choice::ExecutionChoice)=choice.prepared===nothing ? choice.config : choice.prepared
 recipe_config(c::Type{<:Config})=c
 recipe_config(p::GemmPlan)=plan_config(p)
@@ -252,7 +247,7 @@ exactfit(c::Type{C}, caps, M, N, K, ::Type{Ta}, ::Type{Tb}) where {C<:Config,Ta,
 The config for an `M x N x K` product: the first legal configuration in `ranking`,
 when supplied, then a measured capability/shape choice when one applies.
 For `ExecutionChoice` entries this returns only their configuration; `gemm!`
-also validates and preserves their split count and compiler bound.
+also validates and preserves their split count.
 Otherwise choose exact tilings when available, and the largest tile
 that still gives every core a workgroup, preferring K blocks up to 32 elements.
 With no reported core count, use a conservative 64 x 64 tile before measured tuning.
@@ -274,8 +269,7 @@ function rankedconfig(c::Type{C}, caps, M, N, K, ::Type{Ta}, ::Type{Tb}) where {
     return fitsinputs(c, caps, Ta, Tb) ? c : nothing
 end
 rankedconfig(c::ExecutionChoice, caps, M, N, K, Ta, Tb) =
-    # Config-only inspection has no backend to query for compiler-option support.
-    executionlegal(c, caps, M, N, K, Ta, Tb, false; workgroup_bound_supported=true) ? c : nothing
+    executionlegal(c, caps, M, N, K, Ta, Tb, false) ? c : nothing
 
 function chooseconfig(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc, ranking, layouts) where {Ta,Tb}
     if ranking !== nothing
@@ -459,11 +453,8 @@ function executionchoice(cfg::Type{C}, caps, M, N, K, ::Type{Ta}, ::Type{Tb}, la
 end
 
 "Whether an explicit execution choice can run unchanged for this operation."
-function executionlegal(choice::ExecutionChoice{<:Type{<:Config}}, caps, M, N, K, ::Type{Ta}, ::Type{Tb}, guarded_output;
-                        workgroup_bound_supported=false) where {Ta,Tb}
+function executionlegal(choice::ExecutionChoice{<:Type{<:Config}}, caps, M, N, K, ::Type{Ta}, ::Type{Tb}, guarded_output) where {Ta,Tb}
     cfg, splits = choice.config, choice.splits
-    bound = choice.workgroup_bound
-    bound === nothing || (workgroup_bound_supported && wgsize(cfg) <= bound <= caps.workgrouplimit) || return false
     fitsinputs(cfg, caps, Ta, Tb) || return false
     isexact(cfg) && !(M % bm(cfg) == N % bn(cfg) == K % bk(cfg) == 0) && return false
     splits > 1 && params(cfg).ST != 1 && return false
@@ -472,12 +463,11 @@ function executionlegal(choice::ExecutionChoice{<:Type{<:Config}}, caps, M, N, K
 end
 
 function chooseexecution(caps, M, N, K, ::Type{Ta}, ::Type{Tb}; Tc=nothing, ranking=nothing,
-                         layouts=(:r,:k), guarded_output=false, workgroup_bound_supported=false) where {Ta,Tb}
+                         layouts=(:r,:k), guarded_output=false) where {Ta,Tb}
     if ranking !== nothing
         for entry in ranking
             if entry isa ExecutionChoice
-                executionlegal(entry, caps, M, N, K, Ta, Tb, guarded_output;
-                               workgroup_bound_supported) && return entry
+                executionlegal(entry, caps, M, N, K, Ta, Tb, guarded_output) && return entry
             else
                 cfg = rankedconfig(entry, caps, M, N, K, Ta, Tb)
                 cfg === nothing && continue
@@ -521,11 +511,11 @@ never share them.
 """
 function gemm_launches(choice::ExecutionChoice, C, A, B; partials = nothing,
                        α = 1f0, β = 0f0, bias = nothing, epi = identity)
-    recipe, splits, bound = execution_recipe(choice), choice.splits, choice.workgroup_bound
-    splits == 1 && return [launch(recipe, C, A, B; α, β, bias, epi, workgroup_bound = bound)]
+    recipe, splits = execution_recipe(choice), choice.splits
+    splits == 1 && return [launch(recipe, C, A, B; α, β, bias, epi)]
     M, N = size(C)
     P = partials === nothing ? Mantle.splitscratch(C, M, N, splits) : partials
-    return [launch(recipe, C, A, B; splits, partials = P, workgroup_bound = bound),
+    return [launch(recipe, C, A, B; splits, partials = P),
             reduce_launch(C, P; α, β, bias, epi)]
 end
 
@@ -555,7 +545,7 @@ function defaultexecution(dev,C,A,B,M,N,K; α=1f0,β=0f0,bias=nothing,epi=identi
     # Selection costs under 2 µs (candidate tables derived once per signature), so every
     # call selects; nothing is cached per device.
     return chooseexecution(Mantle.caps(dev), M, N, K, eltype(A), eltype(B); Tc=eltype(C), ranking, layouts,
-                           guarded_output, workgroup_bound_supported=supports_workgroup_bound(dev))
+                           guarded_output)
 end
 
 """

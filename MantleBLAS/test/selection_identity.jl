@@ -87,12 +87,42 @@ recordedchoices() = [
 select(caps, (M, N, K), ::Type{T}, guarded, layouts) where {T} =
     MB.chooseexecution(caps, M, N, K, T, T; Tc=T, layouts, guarded_output=guarded)
 
+# A device of recorded caps that implements the reference plan's matrix and scheduling
+# vocabulary (mapped matrix memory, compiler phase boundaries) and answers nothing else of
+# MantleBLAS's: no compiler option, no address type.
+mutable struct RecordedDevice <: Mantle.Device
+    caps::DeviceCaps
+end
+Mantle.caps(d::RecordedDevice) = d.caps
+Shaders.supports_coopmat_mapped(d::RecordedDevice, shape::MatrixShape) = any(==(shape), d.caps.shapes)
+Shaders.supports_compiler_phase_boundary(::RecordedDevice) = true
+struct RecordedMatrix{T} <: AbstractMatrix{T}
+    dims::Tuple{Int,Int}
+end
+Base.size(a::RecordedMatrix) = a.dims
+Base.getindex(::RecordedMatrix, i...) = error("host selection reads no operand data")
+Mantle.gemmstrides(a::RecordedMatrix) = (a, 1, 1, a.dims[1])
+Mantle.basealignment(::RecordedMatrix) = 16
+
 function cpu()
     caps = recordedcaps()
     @testset "selection identity" begin
         for ((name, T, shape, guarded, layouts), (config, splits)) in recordedchoices()
             @test select(caps[name], shape, T, guarded, layouts) == ExecutionChoice(config, splits)
         end
+    end
+    # Until the launch bound became every kernel's workgroup size, defaultplans also asked the
+    # device for a compiler bound, which only Mantle's ROCm and CUDA devices answered: a
+    # Vulkan device that proved the plan's matrices and scheduling ran Config kernels.
+    @testset "fp16 default plan from the matrix and scheduling vocabulary alone" begin
+        reference = ExecutionChoice(MB.reference_plan(depth=32, group=2, stagger=0), 1)
+        for name in (:hp, :legion)
+            d = RecordedDevice(caps[name])
+            @test MB.defaultplans(d, Float16, Float16, Float32, (:r, :k)) == (reference,)
+            C = RecordedMatrix{Float32}((4096, 4096)); A = RecordedMatrix{Float16}((4096, 4096))
+            @test MB.selectexecution(d, C, A, A, 4096, 4096, 4096) == reference
+        end
+        MB.clear_tuning!()
     end
     # 4d1afe02 walked each configuration's parameters dynamically and rebuilt the candidate
     # lists per call: on gfx1151 19 to 29 us per selection, 0.8 to 2.8 ms where the general

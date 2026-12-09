@@ -7,7 +7,6 @@ mutable struct ProbeDevice <: Mantle.Device
     caps::Mantle.DeviceCaps
 end
 Mantle.caps(d::ProbeDevice) = d.caps
-MB.supports_workgroup_bound(::Type{ProbeDevice}) = true
 struct ProbeMatrix{T} <: AbstractMatrix{T}
     dims::Tuple{Int,Int}
     offset::Int
@@ -23,12 +22,12 @@ function cpu()
     other = ProbeDevice(d.caps)
     a = ProbeMatrix{Float32}((128,128),1,(1,128),16)
     cfg = MB.Config{MB.FMA{2,2},2,2,2,2,4,(1,1),true,8,Int32,1}
-    winner = ExecutionChoice(cfg,2;workgroup_bound=256)
+    winner = ExecutionChoice(cfg,2)
     key = MB.measuredkey(d,a,a,a,128,128,128)
     @testset "installed measured choices" begin
         clear_tuning!()
         fallback = MB.selectexecution(d,a,a,a,128,128,128)
-        @test fallback.workgroup_bound === nothing
+        @test fallback != winner
         @test MB.measuredchoice(d,a,a,a,128,128,128) === nothing
         MB.installchoice!(d,a,a,a,128,128,128,winner)
         @test MB.selectexecution(d,a,a,a,128,128,128) === winner
@@ -39,7 +38,7 @@ function cpu()
         @test MB.TUNED.devices isa WeakKeyDict
         @test MB.selectexecution(d,a,a,a,128,128,128;ranking=(fallback,)) == fallback
         for kwargs in ((;α=2f0),(;β=1f0),(;bias=zeros(Float32,128)),(;epi=abs))
-            @test MB.selectexecution(d,a,a,a,128,128,128;kwargs...).workgroup_bound === nothing
+            @test MB.selectexecution(d,a,a,a,128,128,128;kwargs...) != winner
         end
         for changed in (ProbeMatrix{Float32}((128,128),2,(1,128),16),
                         ProbeMatrix{Float32}((128,128),1,(1,256),16),
@@ -54,7 +53,7 @@ function cpu()
         @test MB.measuredchoice(d,a,a,a,128,128,128) === winner
         # Invalid choices cannot replace the immutable validated entry.
         @test_throws ArgumentError MB.installchoice!(d,a,a,a,128,128,128,
-            ExecutionChoice(cfg,2;workgroup_bound=1))
+            ExecutionChoice(MB.Config{MB.FMA{2,2},2,2,2,2,4,(1,1),true,8,Int32,2},2))
         @test MB.measuredchoice(d,a,a,a,128,128,128) === winner
         clear_tuning!(other)
         @test MB.measuredchoice(d,a,a,a,128,128,128) === winner
@@ -75,8 +74,7 @@ function gpu(d)
     A=KI.allocate(d,T,size(ah));copyto!(A,ah)
     B=KI.allocate(d,T,size(bh));copyto!(B,bh)
     C=KI.allocate(d,Float32,(128,128));fill!(C,7f0)
-    bound = MB.supports_workgroup_bound(d) ? MB.wgsize(cfg) : nothing
-    exact = ExecutionChoice(cfg,2;workgroup_bound=bound)
+    exact = ExecutionChoice(cfg,2)
     @testset "explicit tune installation and public reuse" begin
         clear_tuning!(d)
         prior=MB.selectexecution(d,C,A,B,128,128,128)

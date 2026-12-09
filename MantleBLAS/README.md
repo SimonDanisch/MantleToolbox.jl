@@ -37,11 +37,10 @@ function tune_copy_plan!(C, A, B)
 end
 ```
 
-`ExecutionChoice(recipe, splits; workgroup_bound=nothing)` retains the complete
-configuration or plan, split count and optional compiler bound. An explicit
-`ranking=measured.ranking` takes priority over installed choices. Compiler bounds
-are capability-gated and must cover the actual workgroup; `nothing` keeps compiler
-defaults. Split reduction has its own independent launch geometry.
+`ExecutionChoice(recipe, splits)` retains the complete configuration or plan and
+split count. An explicit `ranking=measured.ranking` takes priority over installed
+choices. Every kernel is compiled for the workgroup size it launches with. Split
+reduction has its own independent launch geometry.
 
 Preparation validates storage, copy coverage/alignment, address range, device
 capabilities and operation constraints. Exact signature hits reuse that proof.
@@ -52,9 +51,9 @@ and capabilities. Other operations retain normal selection. Call `clear_tuning!(
 installed measurements and prepared ranking entries.
 
 The plan constructors and layout algebra are experimental and currently qualified
-through `MantleBLAS`. On devices with mapped matrices, compiler phase boundaries and
-compiler workgroup bounds, the default for half-precision column-major inputs is the
-K32 one-buffer reference plan where it applies; elsewhere default selection uses the
+through `MantleBLAS`. On devices with mapped matrices and compiler phase boundaries,
+the default for half-precision column-major inputs is the K32 one-buffer reference
+plan where it applies; elsewhere default selection uses the
 established configurations. `tune` measures the reference plans for half-precision
 inputs alongside the configurations. Mapped matrix support
 is queried through KI, and the bounded reference pipeline additionally requires

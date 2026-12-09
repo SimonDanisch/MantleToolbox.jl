@@ -3,11 +3,10 @@
          cache=false, verbose=true)
 
 Measure legal configurations for this device, shape, input types and output type,
-each unsplit and with its heuristic split count. Where supported, compare compiler
-defaults with a maximum matching the actual workgroup. Return `(ranking, seconds)`
+each unsplit and with its heuristic split count. Return `(ranking, seconds)`
 with [`ExecutionChoice`](@ref) values in `ranking`: the pick first, then the others
 sorted by their estimated seconds per product.
-Their `.config`, `.splits` and `.workgroup_bound` describe the actual launches measured. Reuse with
+Their `.config` and `.splits` describe the actual launches measured. Reuse with
 `gemm!(C, A, B; ranking=result.ranking)`. Compilation is excluded from measurements.
 
 GPU clocks drift during a long search (power limits, temperature) by more than the
@@ -45,8 +44,7 @@ for half-precision inputs, and leaves out guarded tiles whose blocks divide the 
 their exact twins compute the same without the edge code. `configs` restricts the
 search to a supplied collection of configurations, GemmPlans or explicit execution
 choices. Plans are preserved unchanged and tested against the actual operation and
-backend capabilities; like configurations, a bare plan is measured with and without a
-compiler bound and split. Legal guarded and exact supplied candidates are both measured.
+backend capabilities; like configurations, a bare plan is measured unsplit and split. Legal guarded and exact supplied candidates are both measured.
 
 With `cache=true`, install the pick for ordinary `gemm!` calls on the same
 device, shape, types, strides, offsets and alignment class. It applies only to
@@ -81,8 +79,7 @@ function tune(C, A, B; configs=nothing, rounds::Int=24, finalists::Int=6, target
         # Both the GEMM and reduction put their output buffer first.
         lastlaunch = last(launches)
         launches[end] = KernelLaunch(lastlaunch.kern,
-            (storage, Base.tail(lastlaunch.args)...), lastlaunch.ndrange, lastlaunch.group;
-            workgroup_bound=lastlaunch.workgroup_bound)
+            (storage, Base.tail(lastlaunch.args)...), lastlaunch.ndrange, lastlaunch.group)
         # Compiles the kernels and the host code that times them; the latter would
         # otherwise land in the candidate's first sample.
         timedlaunches(dev, launches, 1)
@@ -429,13 +426,11 @@ end
 medianof(x) = (s = sort(x); n = length(s); isodd(n) ? s[cld(n, 2)] : (s[n ÷ 2] + s[n ÷ 2 + 1]) / 2)
 
 "Normalize and deduplicate the actual executions to measure, without fallback tiles."
-function tuningchoices(available, caps, M, N, K, Ta, Tb;
-                       layouts=(:r,:k), guarded_output=false, workgroup_bound_supported=false)
+function tuningchoices(available, caps, M, N, K, Ta, Tb; layouts=(:r,:k), guarded_output=false)
     choices = ExecutionChoice[]
     for entry in available
         if entry isa ExecutionChoice
-            executionlegal(entry, caps, M, N, K, Ta, Tb, guarded_output;
-                           workgroup_bound_supported) && push!(choices, entry)
+            executionlegal(entry, caps, M, N, K, Ta, Tb, guarded_output) && push!(choices, entry)
             continue
         end
         cfg = operandconfig(entry, caps, Ta, Tb, layouts)
@@ -443,11 +438,8 @@ function tuningchoices(available, caps, M, N, K, Ta, Tb;
         for splits in unique((splitsfor(cfg, caps, M, N, K), 1))
             c = splits == 1 && atomof(cfg) <: Cooperative && isexact(cfg) && guarded_output ?
                 guardedconfig(cfg) : cfg
-            for bound in (workgroup_bound_supported ? (nothing, wgsize(c)) : (nothing,))
-                choice = ExecutionChoice(c, splits; workgroup_bound=bound)
-                executionlegal(choice, caps, M, N, K, Ta, Tb, guarded_output;
-                               workgroup_bound_supported) && push!(choices, choice)
-            end
+            choice = ExecutionChoice(c, splits)
+            executionlegal(choice, caps, M, N, K, Ta, Tb, guarded_output) && push!(choices, choice)
         end
     end
     return unique(choices)

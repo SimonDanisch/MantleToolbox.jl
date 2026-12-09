@@ -124,8 +124,7 @@ function tuningtests(d)
             original = Array(C)
             result = tune(output, A, B; configs=pool, rounds=1, target_seconds=0.001, verbose=false)
             expected = MantleBLAS.tuningchoices(pool,caps,128,128,128,T,T;
-                guarded_output=MantleBLAS.guardedoutput(Mantle.gemmstrides(output)),
-                workgroup_bound_supported=MantleBLAS.supports_workgroup_bound(d))
+                guarded_output=MantleBLAS.guardedoutput(Mantle.gemmstrides(output)))
             @test Array(C) == original
             @test length(result.ranking) == length(expected) && issorted(result.seconds[2:end]) && all(>(0), result.seconds)
             @test Set(result.ranking) == Set(expected)

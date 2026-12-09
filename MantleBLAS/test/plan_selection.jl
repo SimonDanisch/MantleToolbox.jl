@@ -14,7 +14,6 @@ mutable struct ProbeDevice <: Mantle.Device
 end
 Mantle.caps(d::ProbeDevice)=d.limits
 B.address_index_type(d::ProbeDevice)=d.address
-B.supports_workgroup_bound(::Type{ProbeDevice})=true
 Shaders.supports_coopmat_mapped(d::ProbeDevice,::Shaders.MatrixShape)=d.mapped
 Shaders.supports_compiler_phase_boundary(d::ProbeDevice)=d.phase
 struct ProbeArray{T,N} <: AbstractArray{T,N}
@@ -40,26 +39,26 @@ function cpu()
     d=ProbeDevice(caps,true,true,Int64,0,nothing)
     a=probe(Float16,(128,64),d);b=probe(Float16,(64,128),d);c=probe(Float32,(128,128),d)
     p=B.reference_plan(depth=16,stagger=0)
-    choice=ExecutionChoice(p,1;workgroup_bound=128)
+    choice=ExecutionChoice(p,1)
     cfg=B.plan_config(p);fallback=ExecutionChoice(cfg,1)
     @testset "explicit compiler plans in public selection" begin
         clear_tuning!()
         selected=B.selectexecution(d,c,a,b,128,128,64;ranking=(choice,))
         @test selected.config===p
         @test selected==choice && isequal(selected,choice) && hash(selected)==hash(choice)
-        @test selected.splits==1 && selected.workgroup_bound==128
+        @test selected.splits==1
         @test selected.prepared isa B.PreparedPlan
         @test isbitstype(typeof(selected.prepared))
         d.size_reads=0
         again=B.selectexecution(d,c,a,b,128,128,64;ranking=(choice,))
         @test again==selected && typeof(again.prepared)===typeof(selected.prepared)
         @test d.size_reads==0 # Exact hits do not reconstruct address/span proofs.
-        expected=B.launch(p,c,a,b;α=.75f0,β=.25f0,epi=abs,workgroup_bound=128)
+        expected=B.launch(p,c,a,b;α=.75f0,β=.25f0,epi=abs)
         gemm!(c,a,b;α=.75f0,β=.25f0,epi=abs,ranking=(choice,))
         actual=only(d.launches)
         @test typeof(actual.kern)===typeof(expected.kern)
         @test actual.args===expected.args
-        @test (actual.ndrange,actual.group,actual.workgroup_bound)==(expected.ndrange,expected.group,expected.workgroup_bound)
+        @test (actual.ndrange,actual.group)==(expected.ndrange,expected.group)
         @test B.selectexecution(d,c,a,b,128,128,64;ranking=(fallback,choice))===fallback
         @test B.selectexecution(d,c,a,b,128,128,64;ranking=(p,)).config===p
         @test B.selectexecution(d,c,a,b,128,128,64;ranking=Iterators.Stateful((choice,)))==choice
@@ -83,11 +82,10 @@ function cpu()
         @test B.prepare_execution(bounded,d,c,a,b,128,128,64)!==nothing
         staggered=ExecutionChoice(B.reference_plan(depth=32),2)
         @test B.prepare_execution(staggered,d,c,a,b,128,128,64)===nothing
-        split=ExecutionChoice(p,2;workgroup_bound=128)
+        split=ExecutionChoice(p,2)
         gemm!(c,a,b;ranking=(split,))
         @test length(d.launches)==2
-        @test first(d.launches).workgroup_bound==128
-        @test last(d.launches).workgroup_bound===nothing && last(d.launches).group==256
+        @test first(d.launches).group==128 && last(d.launches).group==256
         @test first(d.launches).args[11]===Val(true)
         @test Set(B.operation_tuningchoices((fallback,choice),d,c,a,b,128,128,64))==Set((fallback,choice))
         d.mapped=false
@@ -131,14 +129,13 @@ function cpu()
         clear_tuning!()
     end
     # On gfx1151 the Config policy ran at 58-87% of the fastest measured kernel at all
-    # 13 fp16 shapes from 512^3 to 4096^3; the bounded K32 reference plan at 85-100%.
+    # 13 fp16 shapes from 512^3 to 4096^3; the K32 reference plan at 85-100%.
     @testset "default plan where the device proves it" begin
         clear_tuning!()
         selected=B.selectexecution(d,c,a,b,128,128,64)
         @test selected==default_choice() && selected.prepared isa B.PreparedPlan
         gemm!(c,a,b;α=.5f0,β=.25f0,epi=abs)
         @test typeof(only(d.launches).kern)<:B.PlannedGemmKernel
-        @test only(d.launches).workgroup_bound==128
         # Ragged shapes, transposed or single-precision inputs and devices without
         # mapped matrices or phase boundaries keep the Config policy.
         ra=probe(Float16,(127,64),d);rc=probe(Float32,(127,128),d)
@@ -176,18 +173,17 @@ function cpu()
         @test B.reference_plan(depth=32) in available && B.reference_plan(depth=32,buffers=2) in available
         @test B.reference_plan(depth=16) in available && default_choice().config in available
         @test !any(x->x isa B.GemmPlan,B.tuningcandidates(caps,128,128,64,Float32,Float32,Float32))
-        # A bare plan is measured like a Config: with and without a matching bound.
-        # Unbounded, the reference plans ran at 4 TFLOPS on gfx1151.
+        # A bare plan is measured like a Config: unsplit and split (here unsplit only).
         k16=B.reference_plan(depth=16,stagger=0)
         @test Set(B.operation_tuningchoices((k16,),d,c,a,b,128,128,64))==
-            Set((ExecutionChoice(k16,1),ExecutionChoice(k16,1;workgroup_bound=128)))
+            Set((ExecutionChoice(k16,1),))
         @test B.operation_tuningchoices((choice,),d,c,a,b,128,128,64)==[choice]
         d.mapped=false
         @test isempty(B.operation_tuningchoices((k16,),d,c,a,b,128,128,64))
         d.mapped=true
     end
 end
-default_choice()=ExecutionChoice(B.reference_plan(depth=32,group=2,stagger=0),1;workgroup_bound=128)
+default_choice()=ExecutionChoice(B.reference_plan(depth=32,group=2,stagger=0),1)
 
 function gpu(d)
     mapped=Shaders.supports_coopmat_mapped(d,Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope()))
@@ -214,9 +210,8 @@ function gpu(d)
         b=KI.allocate(d,Float16,size(bh));copyto!(b,bh)
         c=KI.allocate(d,Float32,(128,128));fill!(c,7f0)
         p=B.reference_plan(depth=16,stagger=0)
-        bound=B.supports_workgroup_bound(d) ? 128 : nothing
-        choice=ExecutionChoice(p,1;workgroup_bound=bound)
-        split=ExecutionChoice(p,2;workgroup_bound=bound)
+        choice=ExecutionChoice(p,1)
+        split=ExecutionChoice(p,2)
         expected=Float32.(ah)*Float32.(bh)
         for entry in (choice,split)
             fill!(c,7f0)
@@ -225,7 +220,7 @@ function gpu(d)
             @test Array(a)==ah && Array(b)==bh
         end
         fill!(c,7f0);clear_tuning!(d)
-        legacy=ExecutionChoice(B.plan_config(p),1;workgroup_bound=bound)
+        legacy=ExecutionChoice(B.plan_config(p),1)
         mixed=tune(c,a,b;configs=(legacy,choice),rounds=1,target_seconds=.001,verbose=false)
         @test Set(mixed.ranking)==Set((legacy,choice))
         @test all(==(7f0),Array(c)) && Array(a)==ah && Array(b)==bh
