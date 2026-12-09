@@ -63,9 +63,10 @@ function cpu()
             @test MB.traversal_params(plan.traversal) == (group = 8, stagger = 32, stagger_stride = 256)
             @test MB.plan_storage(plan) == (4096, 4608)
         end
-        two = filter(p -> MB.mapped_matrix(p) && MB.plan_buffers(p) == 2,
-                     MB.derive(MB.GemmOperation(4096, 4096, 4096, Float16, Float16, Float32, (:r, :k), false), caps.rocm))
-        @test MB.traversal_params(only(two).traversal) == (group = 1, stagger = 0, stagger_stride = 0)
+        op = MB.GemmOperation(4096, 4096, 4096, Float16, Float16, Float32, (:r, :k), false)
+        two = MB.other_stage(first(MB.plan_specs(op, caps.rocm)), op, caps.rocm)
+        @test MB.shared_buffers(two.pipeline) == 2
+        @test MB.traversal_params(two.traversal) == (group = 1, stagger = 0, stagger_stride = 0)
         # Without the barrier the same layouts load one phase ahead (Tensile's PrefetchLocalRead=1).
         unbarred = DeviceCaps(caps.rocm; scheduling_barrier = false)
         plan = selected(unbarred, 4096, 4096, 4096).config

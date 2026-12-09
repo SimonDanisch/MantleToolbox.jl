@@ -662,11 +662,17 @@ The plans of `operation` (a [`GemmOperation`](@ref)) on a device with `facts`
 (`Mantle.caps(dev)`), each valid by construction, the first the default:
 - half inputs on a device with matrix atoms: where the facts know the register layout and
   the problem is Tensile's, Tensile's WMMA solution ([`known_layout_tile`](@ref)); the
-  opaque tile of IREE's cooperative-matrix config ([`strided_tile`](@ref)); that tile
-  with half and a quarter of the tiles per subgroup; the flexible-dimension atom covering its subgroup
-  tiles ([`flexible_tile`](@ref)); and each with the other store stage;
-- otherwise the register tile of Tensile's SGEMM parameters ([`register_tile`](@ref)) and
-  its other store stage.
+  opaque tile of IREE's cooperative-matrix config ([`strided_tile`](@ref));
+- otherwise the register tile of Tensile's SGEMM parameters ([`register_tile`](@ref)).
+The others are the tuning space [`tune`](@ref) measures, spanned as Tensile's tuning spans
+its solution parameters (Common.py 1059-1068, `WorkGroupMapping` "should be tuned together"
+with StaggerU, 1008-1010):
+- the opaque tile for each of IREE's size-class seeds and their halvings (16, 8, 4, 2 and 1
+  M x N tiles per subgroup, [`matrix_seeds`](@ref)), and the flexible-dimension atom
+  covering the default's subgroup tiles ([`flexible_tile`](@ref));
+- each with the other store stage ([`other_stage`](@ref)): one buffer and two;
+- each in the workgroup orders 1, 2, 4 and 8 (Tensile's WorkGroupMapping, its K stagger
+  kept).
 """
 function derive(op::GemmOperation, facts)
     [build(spec, op) for spec in plan_specs(op, facts)]
@@ -683,12 +689,11 @@ function plan_specs(op::GemmOperation, facts; alternatives::Bool=true)
     if strided !== nothing
         add(tile_spec(strided, StridedOperands(), op, facts))
         alternatives || return specs
-        # IREE's seed adjustment halves the tiles per subgroup (GPUHeuristics.cpp 895-906): the
-        # tile at one and two halvings below the derived one.
-        seeds = matrix_seeds((op.M, op.N, op.K)); p = params(strided)
-        for fewer in (2, 4)
-            smaller = strided_tile(op, facts; seeds=MMASeeds(seeds.subgroups, max(1, p.STM * p.STN ÷ fewer), seeds.k_tiles, seeds.k_elements))
-            smaller === nothing || add(tile_spec(smaller, StridedOperands(), op, facts))
+        # IREE's size-class seeds (2, 8 and 16 tiles per subgroup) and their halvings.
+        seeds = matrix_seeds((op.M, op.N, op.K))
+        for tiles in (16, 8, 4, 2, 1)
+            tile = strided_tile(op, facts; seeds=MMASeeds(seeds.subgroups, tiles, seeds.k_tiles, seeds.k_elements))
+            tile === nothing || add(tile_spec(tile, StridedOperands(), op, facts))
         end
         flexible = flexible_tile(strided, facts)
         flexible === nothing || add(tile_spec(flexible, StridedOperands(), op, facts))
@@ -697,5 +702,14 @@ function plan_specs(op::GemmOperation, facts; alternatives::Bool=true)
         alternatives || return specs
     end
     foreach(spec -> add(other_stage(spec, op, facts)), copy(specs))
+    foreach(spec -> foreach(group -> add(with_group(spec, group)), (1, 2, 4, 8)), copy(specs))
     specs
+end
+
+"""The specification with workgroup order `group` (Tensile's WorkGroupMapping), its K
+stagger kept."""
+function with_group(spec::PlanSpec, group)
+    t = traversal_params(spec.traversal)
+    PlanSpec(spec.tile, spec.contract, spec.layouts, spec.pipeline,
+             TraversalPlan(; group, stagger=t.stagger, stagger_stride=t.stagger_stride), spec.padded)
 end
