@@ -1,16 +1,40 @@
-# BLAS-specific static plans. Memory coordinates are scalar elements; cooperative
-# fragments remain opaque unless an atom explicitly implements a mapped loader.
-struct PipelinePlan{Buffers,Phases,OperandSlots,Prefetch} end
-function PipelinePlan(; buffers=1, phases=1, operand_slots=phases, prefetch=false)
-    buffers > 0 && phases > 0 && 0 < operand_slots <= phases ||
-        throw(ArgumentError("invalid pipeline buffers, phases or operand slots"))
-    PipelinePlan{buffers,phases,operand_slots,prefetch}()
+# The plan of a GEMM kernel: its tile, copies with their shared layouts, tiled MMA,
+# pipeline and traversal. Every kernel is a plan, derived from the operation and the device
+# facts (derive.jl). Memory coordinates are scalar elements; cooperative fragments remain
+# opaque unless the atom's contract is mapped.
+
+"""
+    PipelinePlan(; depth, store_stage, phases, operand_slots)
+
+A K loop in the terms of IREE's software pipelining (SPIRV/KernelConfig.cpp 492-498,
+SPIRV/Passes.cpp 424-426 and 473-482): global loads run `depth` tiles ahead of the multiply;
+`store_stage` 0 writes shared memory in the load's stage, so `depth + 1` shared buffers
+rotate, and 1 writes it a stage later, so `depth` buffers hold the tiles and registers
+carry the rest. `depth` 0 copies each tile before multiplying it, through one buffer. Each
+tile multiplies in `phases` K steps whose operand fragments occupy `operand_slots` register
+slots, phase `p` slot `p % operand_slots`.
+
+Lowered schedules (`pipeline_schedule`): depth 0 is Tensile's PrefetchGlobalRead=0; depth
+1 with store stage 1 its PrefetchGlobalRead=1 with 1LDSBuffer (CUTLASS's two-stage mainloop);
+depth `d` with store stage 0 a ring of `d+1` buffers (Tensile's two LDS buffers, CUTLASS's
+multistage mainloop); depth 2 with store stage 1 PrefetchGlobalRead=2 through two buffers.
+"""
+struct PipelinePlan{Depth,StoreStage,Phases,OperandSlots} end
+function PipelinePlan(; depth::Integer, store_stage::Integer, phases::Integer, operand_slots::Integer=phases)
+    depth >= 0 && store_stage in (0, 1) && phases > 0 && 0 < operand_slots <= phases ||
+        throw(ArgumentError("invalid pipeline depth, store stage, phases or operand slots"))
+    # One buffer copies each tile before it multiplies it, whatever the store stage says.
+    PipelinePlan{Int(depth),depth == 0 ? 1 : Int(store_stage),Int(phases),Int(operand_slots)}()
 end
-pipeline_params(::PipelinePlan{B,P,S,F}) where {B,P,S,F} =
-    (; buffers=B, phases=P, operand_slots=S, prefetch=F)
+pipeline_params(::PipelinePlan{D,S,P,O}) where {D,S,P,O} =
+    (; depth=D, store_stage=S, phases=P, operand_slots=O)
+"Shared buffers of a pipeline: IREE's `getMultiBufferMemoryUsage` factor (KernelConfig.cpp 492-498)."
+shared_buffers(p::PipelinePlan) = (q = pipeline_params(p); q.depth == 0 ? 1 : q.store_stage == 1 ? q.depth : q.depth + 1)
+"Whether a pipeline fetches tiles ahead of the multiply into registers."
+prefetches(p::PipelinePlan) = pipeline_params(p).depth > 0
+
 struct TraversalPlan{Group,Stagger,StaggerStride} end
 TraversalPlan(; group=1, stagger=0, stagger_stride=0) = TraversalPlan{group,stagger,stagger_stride}()
-
 traversal_params(::TraversalPlan{G,S,D}) where {G,S,D} = (;group=G,stagger=S,stagger_stride=D)
 
 """One shared allocation holding every operand buffer at explicit ELEMENT offsets.
@@ -68,50 +92,72 @@ shared_offset_code(storage,op,buffer::Union{Symbol,Expr},buffers,I;unit=1) =
 # Separate operand allocations are gemm_body's default; an arena replaces them.
 shared_arena(::Tuple) = nothing
 shared_arena(arena::SharedArena) = arena
-shared_allocation(::Tuple,cfg) = nothing
-shared_allocation(arena::SharedArena,cfg) = quote
-    sA=KI.localmemory($(smemtype(cfg)),Val(($(arena_elements(arena)÷sharedwidth(cfg)),)))
+shared_allocation(::Tuple,tile) = nothing
+shared_allocation(arena::SharedArena,tile) = quote
+    sA=KI.localmemory($(smemtype(tile)),Val(($(arena_elements(arena)÷sharedwidth(tile)),)))
     sB=sA
 end
 
-struct GemmPlan{Config,A,B,Matrix,Pipeline,Traversal,Storage}
+"""
+    GemmPlan{Tile,A,B,Matrix,Pipeline,Traversal,Storage}
+
+The one plan type every GEMM kernel lowers: the [`GemmTile`](@ref), the copies of A and B
+(their [`CopyPlan`](@ref)s, shared layouts included), the tiled MMA, the
+[`PipelinePlan`](@ref), the [`TraversalPlan`](@ref) and the shared storage (per-buffer
+extents, or a [`SharedArena`](@ref)). [`derive`](@ref) builds them.
+"""
+struct GemmPlan{Tile,A,B,Matrix,Pipeline,Traversal,Storage}
     copy_a::A
     copy_b::B
     matrix::Matrix
     pipeline::Pipeline
     traversal::Traversal
 end
-plan_config(::GemmPlan{C}) where C = C
-plan_placement(::GemmPlan{C,A,B,M,P,T,S}) where {C,A,B,M,P,T,S} = S
-plan_storage(plan) = storage_extents(plan_placement(plan))
-plan_smem_len(plan,op) = plan_storage(plan)[op===:A ? 1 : 2]÷sharedwidth(plan_config(plan))
-function GemmPlan(cfg::Type{<:Config}, a::CopyPlan, b::CopyPlan;
-                  matrix=config_mma(cfg),
-                  pipeline=PipelinePlan(buffers=params(cfg).ST,phases=params(cfg).KA,
-                      prefetch=prefetch_staging(cfg)), traversal=TraversalPlan(group=params(cfg).G),
-                  storage_elements=(smem_len(cfg,:A)*sharedwidth(cfg),smem_len(cfg,:B)*sharedwidth(cfg)))
-    GemmPlan{cfg,typeof(a),typeof(b),typeof(matrix),typeof(pipeline),typeof(traversal),storage_elements}(
+function GemmPlan(tile::Type{<:GemmTile}, a::CopyPlan, b::CopyPlan; matrix, pipeline::PipelinePlan,
+                  traversal::TraversalPlan, storage_elements=(storage_extent(a.destination),storage_extent(b.destination)))
+    GemmPlan{tile,typeof(a),typeof(b),typeof(matrix),typeof(pipeline),typeof(traversal),storage_elements}(
         a,b,matrix,pipeline,traversal)
 end
+plan_tile(::GemmPlan{T}) where T = T
+plan_placement(::GemmPlan{T,A,B,M,P,R,S}) where {T,A,B,M,P,R,S} = S
+plan_storage(plan) = storage_extents(plan_placement(plan))
+plan_buffers(plan) = shared_buffers(plan.pipeline)
+plan_smem_len(plan,op) = plan_storage(plan)[operand_index(op)]÷sharedwidth(plan_tile(plan))
+plan_copy(plan,op) = op===:A ? plan.copy_a : plan.copy_b
+"Operand `op`'s shared tile, in elements of its (row, K) coordinates: its copy's destination."
+shared_layout(plan,op) = plan_copy(plan,op).destination
 
-"The tiled MMA of a configuration: its atom tiled in order, physical operands as logical."
-config_mma(cfg) = (p = params(cfg);
-    TiledMMA(MatrixAtom(p.AT); subgroups=(p.WM,p.WN), atoms=(p.STM,p.STN,p.KA)))
+"""The minor dimension of an affine shared tile, `:r` (its rows of M or N) or `:k`, and its
+one other stride in elements: the layout an opaque fragment or a register tile reads."""
+function shared_major(layout::Layout)
+    d=layout_stride(layout)
+    length(d)==2 && all(x->x isa Integer,d) && count(==(1),d)==1 ||
+        throw(UnsupportedPlan("an opaque or register-tile operand needs an affine shared tile with one unit stride"))
+    d[1]==1 ? (:r,d[2]) : (:k,d[1])
+end
+shared_major(layout) = throw(UnsupportedPlan("an opaque or register-tile operand needs an affine shared tile"))
+vecdim(plan::GemmPlan,op::Symbol)=first(shared_major(shared_layout(plan,op)))
+"""Storage vectors between rows of operand `op`'s affine shared tile."""
+function smem_ld(plan::GemmPlan,op::Symbol)
+    ld=last(shared_major(shared_layout(plan,op))); sw=sharedwidth(plan_tile(plan))
+    ld%sw==0 || throw(UnsupportedPlan("shared rows must start at whole storage vectors"))
+    ld÷sw
+end
 
 """
-    config_copy_ownership(cfg, op, V; order) -> LogicalMap
+    tile_copy_ownership(tile, op, V, vd; order) -> LogicalMap
 
-Who copies what of a configuration's operand `op` tile (R x K): blocks of `V` elements
-along its shared vector dimension, numbered along `order` (`:r` or `:k`) first; pass `q`
-of thread `t` copies block `t + q*WG`. That is Tensile's global read tile and unroll
-assignment (KernelWriter.py 4509-4565) as CuTe's composition of the block walk with the
-threads' and passes' layout; the composition coalesces the walk, so a pass need not cover
-whole rows of blocks.
+Who copies what of a tile's operand `op` (R x K): blocks of `V` elements along the shared
+tile's minor dimension `vd` (`:r` or `:k`), numbered along `order` first; pass `q` of thread
+`t` copies block `t + q*WG`. That is Tensile's global read tile and unroll assignment
+(KernelWriter.py 4509-4565) as CuTe's composition of the block walk with the threads' and
+passes' layout; the composition coalesces the walk, so a pass need not cover whole rows of
+blocks.
 """
-function config_copy_ownership(cfg, op, V; order=vecdim(cfg,Val(op)))
-    order in (:r,:k) || throw(ArgumentError("copy order must be :r or :k"))
-    R = op === :A ? bm(cfg) : bn(cfg); K = bk(cfg); WG = wgsize(cfg)
-    vd = vecdim(cfg,Val(op)); block = vd === :r ? (V,1) : (1,V)
+function tile_copy_ownership(tile, op, V, vd; order=vd)
+    order in (:r,:k) && vd in (:r,:k) || throw(ArgumentError("copy order and vector dimension must be :r or :k"))
+    R = op === :A ? bm(tile) : bn(tile); K = bk(tile); WG = wgsize(tile)
+    block = vd === :r ? (V,1) : (1,V)
     R % block[1] == 0 && K % block[2] == 0 || throw(ArgumentError("copy vectors do not divide the tile"))
     grid = (R ÷ block[1], K ÷ block[2])             # blocks along r and k
     step = (block[1], R * block[2])                  # a block's step in the column-major tile
@@ -123,44 +169,42 @@ function config_copy_ownership(cfg, op, V; order=vecdim(cfg,Val(op)))
     LogicalMap(make_layout(layout_mode(tq, 1), Layout(V, vd === :r ? 1 : R), repeats), (R, K))
 end
 
-"""Build a copy ownership map independently of its source and shared memory maps: `width`
-elements per thread and pass, by default 16 bytes where the tile's staging takes them."""
-function operand_copy_plan(cfg, op, Tg; order=vecdim(cfg,Val(op)),
-                           width=staginglegal(cfg,op,16÷sizeof(Tg)) ? 16÷sizeof(Tg) : sharedwidth(cfg))
-    R = op === :A ? bm(cfg) : bn(cfg); K = bk(cfg)
-    coverage=config_copy_ownership(cfg,op,width;order)
-    source=operand_source((R,K))
-    # The configuration's shared tile in elements; its vectors are the only stride-one mode.
-    vectors=shared_layout(cfg,Val(op))
-    count(==(1),layout_stride(affine_layout(vectors)))==1 || throw(UnsupportedPlan("shared rows one vector apart are no element layout"))
-    destination=downcast(vectors,sharedwidth(cfg))
-    CopyPlan(coverage,source,destination,GlobalLoad(width;alignment_bytes=16,bounds=copy_bounds(params(cfg).EXACT)))
+"""Whether blocks of `V` elements along `vd` spread evenly over the tile's threads."""
+function copy_divides(tile, op, V, vd)
+    R = op === :A ? bm(tile) : bn(tile); K = bk(tile)
+    (vd === :k ? K % V == 0 : R % V == 0) && (R * K) % V == 0 && (R * K ÷ V) % wgsize(tile) == 0
 end
 
 """
-    config_launch_plan(cfg, Val(LA), Val(LB), Val(VA), Val(VB), Ta, Tb) -> GemmPlan
+    copy_width(tile, op, Tg, vd) -> Int
 
-The plan a Config launch lowers: its canonical plan with each operand's copy walking the
-operand's contiguous dimension (`LA`, `LB`) first, `16 ÷ sizeof(T)` elements per thread and
-pass where the launch reads 16-byte vectors (`VA`, `VB`), one shared vector otherwise, as
-CUTLASS's builders derive a copy's value layout from the operand's alignment. Derived once
-per signature.
+The elements one thread copies per pass: 16 bytes of the input type `Tg` (IREE's
+`kMaxVectorNumBits`; CUTLASS's builders size a copy's value layout by the operand's 128-bit
+alignment) where they spread evenly over the threads, else one storage vector; 0 where
+neither does.
 """
-@generated function config_launch_plan(::Type{C},::Val{LA},::Val{LB},::Val{VA},::Val{VB},::Type{Ta},::Type{Tb}) where {C<:Config,LA,LB,VA,VB,Ta,Tb}
-    width(wide,T)=wide ? 16÷sizeof(T) : sharedwidth(C)
-    copies=(operand_copy_plan(C,:A,Ta;order=LA,width=width(VA,Ta)),operand_copy_plan(C,:B,Tb;order=LB,width=width(VB,Tb)))
-    GemmPlan(C,global_read_offsets(copies,sharedwidth(C);wide=(VA,VB))...)
+function copy_width(tile, op, ::Type{Tg}, vd) where {Tg}
+    for V in (16 ÷ sizeof(Tg), sharedwidth(tile))
+        copy_divides(tile, op, V, vd) && return V
+    end
+    0
 end
 
-"""A runnable plan for the existing matrix atom, with independently chosen copy ownership.
-`input_types` determine global copy width, not shared storage or accumulator type.
 """
-GemmPlan(cfg::Type{<:Config}; input_types=(Float16,Float16), copy_order=(:r,:k)) =
-    GemmPlan(cfg,input_types...,Val(copy_order))
-# The layout algebra derives the plan once per signature, when this method specializes;
-# calls return it as a constant.
-@generated GemmPlan(::Type{C},::Type{Ta},::Type{Tb},::Val{O}) where {C<:Config,Ta,Tb,O} =
-    GemmPlan(C,global_read_offsets((operand_copy_plan(C,:A,Ta;order=O[1]),operand_copy_plan(C,:B,Tb;order=O[2])),sharedwidth(C))...)
+    operand_copy(tile, op, Tg, destination; order) -> CopyPlan
+
+The copy of a tile's operand `op` into the shared tile `destination` (elements of its (row,
+K) coordinates, affine with one unit stride): blocks of [`copy_width`](@ref) elements along
+the destination's minor dimension, walking the input's contiguous dimension `order` first.
+"""
+function operand_copy(tile, op, ::Type{Tg}, destination; order) where {Tg}
+    R = op === :A ? bm(tile) : bn(tile); K = bk(tile)
+    vd = first(shared_major(destination))
+    width = copy_width(tile, op, Tg, vd)
+    width == 0 && throw(UnsupportedPlan("the operand tile's copies do not spread over the workgroup"))
+    CopyPlan(tile_copy_ownership(tile, op, width, vd; order), operand_source((R,K)), destination,
+        GlobalLoad(width; alignment_bytes=16, bounds=copy_bounds(isexact(tile))))
+end
 
 """
     global_read_offsets(copies, sw; wide) -> copies
@@ -170,8 +214,8 @@ lane offset per copy and a uniform offset per repetition (Tensile's SGPR offsets
 GlobalReadOffset+0, Common.py 833-840) where [`uniform_read_offsets`](@ref) says so, else a
 lane offset per repetition (its VGPR offsets). A repetition is one load where `wide` says
 the copy reads whole vectors, else one per element. A copy whose threads disagree on a
-repetition's delta (a swizzled destination) has no uniform offsets and keeps lane offsets,
-as Tensile keeps VGPR offsets where its pointer shift must move them (4597-4600).
+repetition's delta has no uniform offsets and keeps lane offsets, as Tensile keeps VGPR
+offsets where its pointer shift must move them (4597-4600).
 """
 function global_read_offsets(copies::Tuple,sw;wide=map(c->true,copies))
     uniform=uniform_read_offsets(all(buffer_loads,copies),sum(map(copy_loads,copies,wide)))
@@ -186,7 +230,8 @@ uniform_read_offsets(buffer_loads::Bool,loads)=buffer_loads && loads<=35
 """Whether a copy reads its interior blocks, those of every K loop iteration, through buffer
 loads. A [`GlobalLoad`](@ref) reads them through global loads on every backend: Vulkan's
 physical storage buffer loads, ROCm's and CUDA's global loads. Only a guarded copy's edge
-blocks go through `Shaders.bounded_load`, a buffer load on ROCm."""
+blocks go through `Shaders.bounded_load`, a buffer load where the device facts say
+`buffer_loads`."""
 buffer_loads(copy::CopyPlan)=buffer_loads(copy_load(copy))
 buffer_loads(::GlobalLoad)=false
 with_repetitions(copy,repetitions::RepetitionAddress)=CopyPlan(copy.map,copy.source,copy.destination,
@@ -196,98 +241,3 @@ struct UnsupportedPlan <: Exception
     reason::String
 end
 Base.showerror(io::IO,e::UnsupportedPlan)=print(io,"unsupported GEMM plan: ",e.reason)
-
-"""Exact reference memory maps and matrix/pipeline requirements; not an approximation.
-
-Recipes: K16 one buffer (rocBLAS solution 55), K32 one buffer (99) and K32 two
-buffers (71). Defaults for tile order and K stagger follow the same solutions;
-the two-buffer recipe places both buffers in Tensile's shared arena. `swizzled_b`
-replaces shared B's padding by the narrowest swizzle under which its fragment row reads
-and copy stores are free of bank conflicts ([`conflict_free_swizzle`](@ref))."""
-reference_plan(; depth=32, buffers=1, group=buffers==2 ? 1 : 8,
-               stagger=(depth,buffers)==(32,1) ? 32 : 0, exact=true, swizzled_b=false) =
-    reference_plan(Val((depth,buffers,group,stagger,exact,swizzled_b)))
-# The derivation, which the generated `reference_plan(::Val)` runs once per recipe.
-function reference_plan(depth,buffers,group,stagger,exact,swizzled_b)
-    depth in (16,32) || throw(ArgumentError("reference depth must be 16 or 32"))
-    buffers==1 || (buffers,depth)==(2,32) ||
-        throw(UnsupportedPlan("reference shared double buffering exists only for the K32 recipe"))
-    buffers==1 || exact || throw(UnsupportedPlan("reference shared double buffering requires exact tiles"))
-    cfg=Config{Coop,4,4,2,2,depth÷16,(0,1),exact,group,Int32,Pipeline{buffers,true,true}}
-    base=GemmPlan(cfg)
-    width=depth÷4
-    # The tiled MMA computes C^T = B^T A^T. A subgroup interleaves its four fragments'
-    # rows (tiled row c + 16f + 64w is row 4c + f + 64w) and pairs its columns (tiled
-    # column c + 16f + 64w is column 2c + f%2 + 64(f÷2) + 32w).
-    rows=Layout((16,4,2),(4,1,64)); columns=Layout((16,(2,2),2),(2,(1,64),32))
-    mma=TiledMMA(MatrixAtom(Coop;transposed=true);subgroups=(2,2),atoms=(4,4,depth÷16),permutation=(rows,columns))
-    # The copies: 128 threads in 32-lane subgroups, each copying `width` consecutive
-    # elements along the operand's contiguous dimension (rows of A, K of B).
-    subgroup=lanes(Coop)
-    # A: lanes and subgroups take K columns 4 apart (K16), or 2 and 8 apart (K32); the
-    # repetitions take the others: every thread copies the two K values of a pair in
-    # consecutive repetitions, so it can store whole shared vectors of the paired A
-    # layout below (K32; K16 stores them one element at a time, see its store atom).
-    athreads=Layout(depth==16 ? (32,4) : (16,8))
-    acopy=tiled_copy((128,depth==16 ? Layout(4,4) : Layout((2,4),(2,8))),athreads,Layout(width,1),subgroup_shape(athreads,subgroup))
-    # B: a subgroup's lanes take a row's K vectors first, then 8 consecutive rows; the
-    # subgroups take rows 32 apart and the repetitions the rows between.
-    bthreads=Layout((32,4),(4,1))
-    bcopy=tiled_copy((Layout((8,4),(1,32)),depth),bthreads,Layout(width,32),subgroup_shape(bthreads,subgroup))
-    # A matrix fragment register holds two consecutive K values of one row. Shared A
-    # keeps them together, so one 32-bit shared read fills a register: rocBLAS keeps A
-    # row-contiguous and fills the halves with two 16-bit reads that complete in order
-    # without a wait, but a compiler that tracks registers, not halves, waits between
-    # them (LLVM on gfx1151: 32 waits per K16 step). Each fragment's 32 rows (row
-    # 64w + 4c + f: wave w, lane c, fragment f) get their own block of 32·depth
-    # elements, K pairs 64 apart inside it, so the reads of one fragment's registers
-    # are the nearest ones to merge: element (r, k) at 32·depth·f + 2c + 32w + k%2 +
-    # 64(k÷2). With row-adjacent fragments LLVM merged the four fragments' registers
-    # into one 128-bit read per lane and moved them apart, spilling the K32 loop.
-    # Rows in storage order (f, c, w) are the modes of the row permutation's inverse;
-    # the storage order is (K pair half, c, w, K pair, f).
-    shared_a=make_ordered_layout((layout_shape(right_inverse(rows)),(2,depth÷2)),((5,2,3),(1,4)))
-    # Shared B holds rows of K; fragment rows are read 16 bytes at a time, rows 2
-    # apart. Padding every 128 bytes by 16 bytes, or a swizzle, spreads them over the banks.
-    rows_b=Layout((128,depth),(depth,1)); bownership=copy_ownership(bcopy,(128,depth))
-    shared_b=swizzled_b ? composition(reference_b_swizzle(mma,shared_a,rows_b,bownership,width),rows_b) :
-        compose_layout(BlockPad(64,8),rows_b)
-    bounds=copy_bounds(exact)
-    load=GlobalLoad(width;alignment_bytes=2width,bounds)
-    # Shared memory, not registers, interleaves the K16 tile's A pairs: 16 single-element
-    # stores replaced 12 v_mov_b16 and 5 stores per tile, +1.6% at 1024x1024x4096 and +1.9%
-    # at 1024^3 on gfx1151, where the loop runs at the speed of its VALU work (16 extra
-    # FMAs per tile cost 2.5%). K32 keeps the register pairs: its 32 element stores per
-    # tile ran 1.2% below 24 moves and 7 stores at 4096x4096x256.
-    a=CopyPlan(copy_ownership(acopy,(128,depth)),base.copy_a.source,shared_a,load,SharedStore(depth==16 ? 1 : nothing))
-    b=CopyPlan(bownership,base.copy_b.source,shared_b,load)
-    # Four 8- or 16-byte loads per operand, addressed by Tensile's rule: global loads take
-    # a lane offset per repetition. (Uniform bases, which Tensile takes only for buffer
-    # loads, saved 6 vector address operations per K16 tile, +0.7% at 1024x1024x4096 on
-    # gfx1151, and moved eight address reloads into the K32 loop, within 0.3% at
-    # 4096x4096x256.)
-    a,b=global_read_offsets((a,b),sharedwidth(cfg))
-    extents=(storage_extent(shared_a),storage_extent(shared_b))
-    GemmPlan(cfg,a,b;matrix=mma,
-        pipeline=PipelinePlan(buffers=buffers,phases=depth÷16,operand_slots=1,prefetch=exact),
-        traversal=TraversalPlan(group=group,stagger=stagger,stagger_stride=stagger==0 ? 0 : 256),
-        storage_elements=buffers==1 ? extents : pointer_swap_arena(extents))
-end
-
-"""The swizzle of reference shared B's rows: the narrowest under which a subgroup's
-fragment row reads (16 bytes per row, rows in lane order) and the copy's stores are free
-of bank conflicts."""
-function reference_b_swizzle(mma,shared_a,rows,ownership,width)
-    p=mma_params(mma)
-    accesses(memory)=begin
-        operand=operand_memory_layout(mma,:B,shared_a,memory)
-        reads=[(2 .* [operand((r,8c,w,f,k)) for r in 0:15],16)
-               for c in 0:1,w in 0:p.subgroups[2]-1,f in 0:p.atoms[2]-1,k in 0:p.atoms[3]-1]
-        threads,values,repeats=map(shape_size,layout_shape(ownership.layout))
-        writes=[(2 .* [memory(ownership(t,0,q)) for t in 0:threads-1],2width) for q in 0:repeats-1]
-        [vec(reads);writes]
-    end
-    swizzle=conflict_free_swizzle(rows,8,accesses)
-    swizzle===nothing && throw(UnsupportedPlan("no swizzle frees shared B's reads and writes of bank conflicts"))
-    swizzle
-end
