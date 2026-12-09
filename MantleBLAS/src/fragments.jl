@@ -4,69 +4,56 @@
 # atom step within the K block, `oA`/`oB` the shared buffer's offset. Names: fragments
 # `a_i`, `b_j`, accumulator `c_i_j`. Tuples are spelled out: a generated body may not
 # hold closures.
-function zero_expr(::Type{<:RegisterTile{TM,TN}}, cfg) where {TM,TN}
+# `P` is the plan: an opaque fragment or a register tile reads its operand's affine
+# shared tile ([`smem_ld`](@ref), [`vecdim`](@ref)).
+function zero_expr(::Type{<:OuterProduct{TM,TN}}, tile) where {TM,TN}
     :(c_i_j = $(Expr(:tuple, ntuple(_ -> 0f0, TM * TN)...)))
 end
-function load_a_expr(::Type{FMA{TM,TN}}, cfg) where {TM,TN}
-    LD = smem_ld(cfg, :A); I = params(cfg).I; l = shared_layout(cfg, Val(:A))
-    rows = [:(@inbounds sA[$(shared_index(l, (:oA, :($I(1))),
-                (:((am + $I((i - 1) * $(8TM)) + lr + $I($(8 * (t - 1)))) * $I($LD)), :($I(kt - 1)))))])
-            for t in 1:TM]
-    :(a_i = $(Expr(:tuple, rows...)))
-end
-function load_b_expr(::Type{FMA{TM,TN}}, cfg) where {TM,TN}
-    LD = smem_ld(cfg, :B); I = params(cfg).I; l = shared_layout(cfg, Val(:B))
-    cols = [:(@inbounds sB[$(shared_index(l, (:oB, :($I(1))),
-                (:((an + $I((j - 1) * $(8TN)) + lc * $I($TN) + $I($(u - 1))) * $I($LD)), :($I(kt - 1)))))])
-            for u in 1:TN]
-    :(b_j = $(Expr(:tuple, cols...)))
-end
-@inline dot4(a::V4f, b::V4f, c::Float32) =
-    muladd(a[1].value, b[1].value, muladd(a[2].value, b[2].value,
-           muladd(a[3].value, b[3].value, muladd(a[4].value, b[4].value, c))))
 
 # A register tile's update, one expression per accumulator element `(t, u)` (A's row `t`,
 # B's column `u`). An `ntuple` closure would leave inlining it, and with it whether the
 # fragments stay in registers, to the backend's inline cost model: CUDA.jl's foreign-call
 # `muladd` put the FMA closure over Julia's threshold (test/register_tiles.jl).
-register_update(::Type{<:RegisterTile{TM,TN}}, element) where {TM,TN} =
+register_update(::Type{<:OuterProduct{TM,TN}}, element) where {TM,TN} =
     :(c_i_j = $(Expr(:tuple, [element(t, u, (u - 1) * TM + t) for u in 1:TN for t in 1:TM]...)))
-mma_expr(::Type{AT}) where {AT<:FMA} =
-    register_update(AT, (t, u, q) -> :(dot4(a_i[$t], b_j[$u], c_i_j[$q])))
 
-function load_a_expr(::Type{AT}, cfg) where {TM,TN,AT<:OuterProduct{TM,TN}}
-    LD = smem_ld(cfg, :A); I = params(cfg).I; l = shared_layout(cfg, Val(:A))
-    rows = [:((@inbounds sA[$(shared_index(l, (:oA, :($I(1))), (:((am + $I((i - 1) * $(atom_m(AT))) + lr * $I($TM)) ÷ $I(4)),
-                          :($I($(div(t - 1, 4)))), :($I(kt - 1) * $I($LD)))))])[$(mod(t - 1, 4) + 1)]) for t in 1:TM]
+function load_a_expr(::Type{AT}, P) where {TM,TN,AT<:OuterProduct{TM,TN}}
+    vecdim(P, :A) === :r || throw(UnsupportedPlan("a register tile reads shared vectors along its rows"))
+    LD = smem_ld(P, :A); I = params(plan_tile(P)).I
+    rows = [:((@inbounds sA[oA + $I(1) + (am + $I((i - 1) * $(atom_m(AT))) + lr * $I($TM)) ÷ $I(4) +
+                          $I($(div(t - 1, 4))) + $I(kt - 1) * $I($LD)])[$(mod(t - 1, 4) + 1)]) for t in 1:TM]
     :(a_i = $(Expr(:tuple, rows...)))
 end
-function load_b_expr(::Type{AT}, cfg) where {TM,TN,AT<:OuterProduct{TM,TN}}
-    LD = smem_ld(cfg, :B); I = params(cfg).I; l = shared_layout(cfg, Val(:B))
-    cols = [:((@inbounds sB[$(shared_index(l, (:oB, :($I(1))), (:((an + $I((j - 1) * $(atom_n(AT))) + lc * $I($TN)) ÷ $I(4)),
-                          :($I($(div(u - 1, 4)))), :($I(kt - 1) * $I($LD)))))])[$(mod(u - 1, 4) + 1)]) for u in 1:TN]
+function load_b_expr(::Type{AT}, P) where {TM,TN,AT<:OuterProduct{TM,TN}}
+    vecdim(P, :B) === :r || throw(UnsupportedPlan("a register tile reads shared vectors along its columns"))
+    LD = smem_ld(P, :B); I = params(plan_tile(P)).I
+    cols = [:((@inbounds sB[oB + $I(1) + (an + $I((j - 1) * $(atom_n(AT))) + lc * $I($TN)) ÷ $I(4) +
+                          $I($(div(u - 1, 4))) + $I(kt - 1) * $I($LD)])[$(mod(u - 1, 4) + 1)]) for u in 1:TN]
     :(b_j = $(Expr(:tuple, cols...)))
 end
 mma_expr(::Type{AT}) where {AT<:OuterProduct} =
     register_update(AT, (t, u, q) -> :(muladd(a_i[$t].value, b_j[$u].value, c_i_j[$q])))
 
-function zero_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
+function zero_expr(::Type{Cooperative{M,N,K}}, tile) where {M,N,K}
     :(c_i_j = zero(AcceleratedMatrix{Float32,$M,$N,Accumulator}))
 end
-function load_a_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
-    LD = smem_ld(cfg, :A); I = params(cfg).I
-    vecdim(cfg, Val(:A)) === :k && return :(a_i = AcceleratedMatrix{Float16,$M,$K,MatrixA}(
+# An opaque fragment of an affine shared tile: column-major where the tile's minor
+# dimension is the fragment's rows, row-major (`Val(true)`) where it is K.
+function load_a_expr(::Type{Cooperative{M,N,K}}, P) where {M,N,K}
+    LD = smem_ld(P, :A); tile = plan_tile(P); I = params(tile).I; sw = sharedwidth(tile)
+    vecdim(P, :A) === :k && return :(a_i = AcceleratedMatrix{Float16,$M,$K,MatrixA}(
         sA, oA + $I(1) + (am + $I((i - 1) * $M)) * $I($LD) +
-        $I((kt - 1) * $(K ÷ sharedwidth(cfg))), $I($LD), Val(true)))
+        $I((kt - 1) * $(K ÷ sw)), $I($LD), Val(true)))
     :(a_i = AcceleratedMatrix{Float16,$M,$K,MatrixA}(
-        sA, oA + $I(1) + (am + $I((i - 1) * $M)) ÷ $I($(sharedwidth(cfg))) + $I((kt - 1) * $(K * LD)), $I($LD)))
+        sA, oA + $I(1) + (am + $I((i - 1) * $M)) ÷ $I($sw) + $I((kt - 1) * $(K * LD)), $I($LD)))
 end
-function load_b_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
-    LD = smem_ld(cfg, :B); I = params(cfg).I
-    vecdim(cfg, Val(:B)) === :r && return :(b_j = AcceleratedMatrix{Float16,$K,$N,MatrixB}(
-        sB, oB + $I(1) + (an + $I((j - 1) * $N)) ÷ $I($(sharedwidth(cfg))) +
+function load_b_expr(::Type{Cooperative{M,N,K}}, P) where {M,N,K}
+    LD = smem_ld(P, :B); tile = plan_tile(P); I = params(tile).I; sw = sharedwidth(tile)
+    vecdim(P, :B) === :r && return :(b_j = AcceleratedMatrix{Float16,$K,$N,MatrixB}(
+        sB, oB + $I(1) + (an + $I((j - 1) * $N)) ÷ $I($sw) +
         $I((kt - 1) * $(K * LD)), $I($LD), Val(true)))
     :(b_j = AcceleratedMatrix{Float16,$K,$N,MatrixB}(
-        sB, oB + $I(1) + $I((kt - 1) * $(K ÷ sharedwidth(cfg))) + (an + $I((j - 1) * $N)) * $I($LD), $I($LD)))
+        sB, oB + $I(1) + $I((kt - 1) * $(K ÷ sw)) + (an + $I((j - 1) * $N)) * $I($LD), $I($LD)))
 end
 mma_expr(::Type{<:Cooperative}) = :(c_i_j = muladd(a_i, b_j, c_i_j))
 
@@ -104,26 +91,26 @@ end
 end
 
 """
-    epilogue_expr(cfg, SO, AI, U)
+    epilogue_expr(P, SO, AI, U)
 
 The tile's output: each accumulator fragment `c_i_j` stored by its atom's `store_expr`, or
 through the shared staging tiles (`SO`, [`shared_store_expr`](@ref)), as the output's
 [`GlobalStore`](@ref) atom ([`output_store`](@ref)) says. `AI` is the type of full-array
 address arithmetic, `U` the [`bounded_offset_type`](@ref) of an edge tile's stores.
 """
-function epilogue_expr(cfg, SO, AI, U)
-    p = params(cfg)
+function epilogue_expr(P, SO, AI, U)
+    tile = plan_tile(P); p = params(tile)
     fragments(ex) = quote
         Base.Cartesian.@nexprs $(p.STN) j -> Base.Cartesian.@nexprs $(p.STM) i -> begin
             $ex
         end
     end
-    SO && return fragments(shared_store_expr(cfg))
-    output_epilogue(atom_bounds(output_store(cfg)), p.AT, cfg, AI, U, fragments)
+    SO && return fragments(shared_store_expr(P))
+    output_epilogue(atom_bounds(output_store(tile)), p.AT, tile, AI, U, fragments)
 end
 
-"The epilogue's store atom: one output element per store, guarded where the config is inexact."
-output_store(cfg) = GlobalStore(1; bounds = copy_bounds(params(cfg).EXACT))
+"The epilogue's store atom: one output element per store, guarded where the tile is inexact."
+output_store(tile) = GlobalStore(1; bounds = copy_bounds(isexact(tile)))
 
 output_epilogue(::Unguarded, AT, cfg, AI, U, fragments) = fragments(store_expr(AT, cfg))
 # One uniform choice per tile, as Tensile's `checkIsEdge` branches once between its full
@@ -174,7 +161,7 @@ where the element is outside, `edgeProtectCode`/`emitLdChange`), unrolled like b
 function edge_store_expr end
 
 # The fragment's lane rows (`fragment_row`, from 0) and columns, one access each.
-function edge_store_expr(::Type{AT}, cfg, AI, U, fragments) where {TM,TN,AT<:RegisterTile{TM,TN}}
+function edge_store_expr(::Type{AT}, cfg, AI, U, fragments) where {TM,TN,AT<:OuterProduct{TM,TN}}
     p = params(cfg); I = p.I
     stores(prior) = fragments(quote
         Base.Cartesian.@nexprs $TN u -> Base.Cartesian.@nexprs $TM t -> begin
@@ -197,12 +184,11 @@ end
 
 # The tile row of element `t` (from 0) of a register-tile fragment's lane rows.
 fragment_row(::Type{<:OuterProduct{TM}}, I, t) where {TM} = :(lr * $I($TM) + $t)
-fragment_row(::Type{<:FMA}, I, t) = :(lr + $I(8) * $t)
 
 "Whether a tile stores its fragments without guards: one whose output lies inside C."
-direct_store(::Type{<:RegisterTile}, cfg) = :interior
+direct_store(::Type{<:OuterProduct}, cfg) = :interior
 
-function store_expr(::Type{AT}, cfg) where {TM,TN,AT<:RegisterTile{TM,TN}}
+function store_expr(::Type{AT}, cfg) where {TM,TN,AT<:OuterProduct{TM,TN}}
     p = params(cfg); I = p.I
     quote
         Base.Cartesian.@nexprs $TN u -> Base.Cartesian.@nexprs $TM t -> begin
@@ -236,16 +222,17 @@ direct_store(::Type{<:Cooperative}, cfg) = (I = params(cfg).I; quote
 end)
 
 # Each fragment through its subgroup's M x N scratch (the warp tile CUTLASS's epilogue
-# stages through shared memory), then the lane's elements `lane + 32q`, consecutive lanes
+# stages through shared memory), then the lane's elements `lane + Lq`, consecutive lanes
 # down a column: a lane's row is the same in every access, so its row predicate is one per
 # fragment and its column predicate one per access.
 function edge_store_expr(::Type{Cooperative{M,N,K}}, cfg, AI, U, fragments) where {M,N,K}
-    p = params(cfg); I = p.I
+    p = params(cfg); I = p.I; L = p.L
+    M * N % L == 0 || throw(UnsupportedPlan("an edge fragment's elements must spread over the subgroup's lanes"))
     stores(prior) = fragments(quote
         copyto!(sC, Int(s * $I($(M * N))) + 1, $M, c_i_j)
         KI.barrier(KI.LOCAL_MEM_FENCE)
-        Base.Cartesian.@nexprs $(M * N ÷ 32) q -> begin
-            e = lane + $I(32) * $I(q - 1)
+        Base.Cartesian.@nexprs $(M * N ÷ L) q -> begin
+            e = lane + $I($L) * $I(q - 1)
             er, ec = splitidx(e, Val($M))
             r = am + $I((i - 1) * $M) + er; c = an + $I((j - 1) * $N) + ec
             o = ifelse(elem_less((tm + r, tn + c), (M, N)), output_offset(r, c, cr, cc, eltype(C), $U), $(outside(U)))
@@ -265,21 +252,23 @@ function edge_store_expr(::Type{Cooperative{M,N,K}}, cfg, AI, U, fragments) wher
 end
 
 """Fp32 scratch the epilogue needs, in bytes: one accumulator tile per subgroup for an
-inexact cooperative-matrix config, nothing otherwise."""
-scratch_bytes(cfg) = (p = params(cfg); p.AT <: Cooperative && !p.EXACT ? p.WM * p.WN * atom_m(p.AT) * atom_n(p.AT) * 4 : 0)
+inexact cooperative-matrix tile, nothing otherwise."""
+scratch_bytes(tile) = (p = params(tile); p.AT <: Cooperative && !p.EXACT ? p.WM * p.WN * atom_m(p.AT) * atom_n(p.AT) * 4 : 0)
 
 # Large matrix fragments cost many registers to address their scattered global
 # stores. Once the main loop finishes, reuse the input tiles for dense fragments
 # and let the whole workgroup copy contiguous vectors. No extra shared memory.
-function shared_output(cfg, ::Type{T}, wide, K) where {T}
-    p = params(cfg); AT = p.AT
+function shared_output(P, ::Type{T}, wide, K) where {T}
+    tile = plan_tile(P); p = params(tile); AT = p.AT
     AT <: Cooperative || return false
     M, N = atom_m(AT), atom_n(AT)
     T === Float16 && wide && p.EXACT && p.STM == p.STN == 1 &&
         M * N >= 2048 && (M * N >= 4096 || K <= 1024) &&
-        M % 8 == 0 && M * N % (8 * wgsize(cfg)) == 0 &&
-        p.ST * (smem_len(cfg, :A) + smem_len(cfg, :B)) >= M * N ÷ sharedwidth(cfg)
+        M % 8 == 0 && M * N % (8 * wgsize(tile)) == 0 &&
+        shared_output_capacity(P) >= M * N ÷ sharedwidth(tile)
 end
+"Storage vectors every buffer of both operands holds, which the shared output may reuse."
+shared_output_capacity(P) = plan_buffers(P) * (plan_smem_len(P, :A) + plan_smem_len(P, :B))
 
 @inline store16!(p::Ptr, v::U4) = Core.Intrinsics.pointerset(reinterpret(Ptr{U4}, p), v, 1, 16)
 @inline store16!(p::Core.LLVMPtr, v::U4) = unsafe_store!(Mantle.retype_pointer(U4, p), v, 1, Val(16))
@@ -297,12 +286,12 @@ end
     return nothing
 end
 
-function shared_store_expr(cfg)
-    p = params(cfg); I = p.I
+function shared_store_expr(P)
+    tile = plan_tile(P); p = params(tile); I = p.I
     M, N = atom_m(p.AT), atom_n(p.AT)
-    nt, ns = wgsize(cfg), p.WM * p.WN
-    capacity = p.ST * (smem_len(cfg, :A) + smem_len(cfg, :B))
-    width = sharedwidth(cfg)
+    nt, ns = wgsize(tile), p.WM * p.WN
+    capacity = shared_output_capacity(P)
+    width = sharedwidth(tile)
     batch = maximum(b for b in 1:ns if ns % b == 0 && b * (M * N ÷ width) <= capacity)
     store = width == 8 ? quote
         @inbounds halves = vectors(Float16, sA[v + $I(1)])

@@ -138,64 +138,10 @@ there, so origin plus limit stays the operand's end (8603-8608) wherever no cut 
 @inline tosmem(::Type{T}, v::NTuple{4,VecElement{S}}) where {T,S} =
     (VecElement(T(v[1].value)), VecElement(T(v[2].value)), VecElement(T(v[3].value)), VecElement(T(v[4].value)))
 
-@inline function stagevectors(cfg, ::Type{T}, v::U4) where {T}
-    smemtype(cfg) === U4 && return (v,)
-    map(x -> tosmem(stagingtype(cfg), x), vectors(T, v))
+@inline function stagevectors(tile, ::Type{T}, v::U4) where {T}
+    smemtype(tile) === U4 && return (v,)
+    map(x -> tosmem(stagingtype(tile), x), vectors(T, v))
 end
 
 @inline packhalves(a, b) = VecElement(UInt32(reinterpret(UInt16, a)) |
                                      (UInt32(reinterpret(UInt16, b)) << 16))
-
-"""
-    legal(cfg, Tg) -> Bool
-
-Whether `cfg`'s copies spread evenly over its lanes for operands of element type `Tg`,
-with element loads and with 16-byte ones ([`config_copy_ownership`](@ref)), asked up front.
-Derived once per signature.
-"""
-legal(cfg, ::Type{Tg}; wide=true) where {Tg} = legal(cfg, Tg, Val(wide))
-# The derivation, which the generated `legal(::Type, ::Type, ::Val)` runs once per signature.
-function legal(cfg, Tg, wide::Bool)
-    p = params(cfg)
-    (p.ST == 1 || (p.EXACT && (p.ST == 2 || prefetch_staging(cfg)))) || return false
-    packed_staging(cfg) && !(p.AT <: Cooperative) && return false
-    # Register tiles have a fixed fragment layout; only matrix loads can select
-    # either row- or column-major shared operands.
-    if !(p.AT <: Cooperative)
-        all(op -> vecdim(cfg, op) === vecdim(p.AT, op), (Val(:A), Val(:B))) || return false
-    end
-    if p.AT <: Cooperative
-        # VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986 applies to shared
-        # memory too. An eight-byte stride happened to work on RADV but read
-        # incorrect fragments on NVIDIA; it is not a portable tuning option.
-        for (op, rows) in ((:A, atom_m(p.AT)), (:B, atom_k(p.AT)))
-            alignment = min(16, rows * sizeof(Float16))
-            smem_ld(cfg, op) * sizeof(smemtype(cfg)) % alignment == 0 || return false
-        end
-    end
-    for op in (:A, :B), V in (wide ? (sharedwidth(cfg), 16 ÷ sizeof(Tg)) : (sharedwidth(cfg),))
-        staginglegal(cfg, op, V) || return false
-    end
-    return true
-end
-
-# A padded tile is legal as its staging is. A swizzled one needs register tiles (strided
-# matrix loads cannot swizzle), a power-of-two tile holding every swizzled bit, and units
-# of whole staged vector groups (a staging store writes V÷sw consecutive vectors).
-layoutlegal(::Layout, cfg, op, V) = true
-function layoutlegal(::ComposedLayout{Swizzle{B,M,S}}, cfg, op, V) where {B,M,S}
-    n = smem_len(cfg, op)
-    !(atomof(cfg) <: Cooperative) && S >= 0 && ispow2(n) && M + S + B <= trailing_zeros(n) &&
-        trailing_zeros(max(1, V ÷ sharedwidth(cfg))) <= M
-end
-
-@inline function staginglegal(cfg, op, V)
-    R = op === :A ? bm(cfg) : bn(cfg)
-    BK = bk(cfg); vd = vecdim(cfg, Val(op))
-    (vd === :k ? BK % V == 0 : R % V == 0) && (R * BK ÷ V) % wgsize(cfg) == 0 &&
-        layoutlegal(shared_layout(cfg, Val(op)), cfg, op, V)
-end
-
-# A launch or selection with a constant configuration reads the answer as a constant.
-# Defined after every function the derivation calls.
-@generated legal(::Type{C}, ::Type{Tg}, ::Val{wide}) where {C<:Config,Tg,wide} = legal(C, Tg, wide)

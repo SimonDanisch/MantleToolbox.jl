@@ -2,8 +2,8 @@
     tune(C, A, B; configs=nothing, rounds=24, finalists=6, target_seconds=0.01, rest_seconds=5,
          cache=false, verbose=true)
 
-Measure legal configurations for this device, shape, input types and output type,
-each unsplit and with its heuristic split count. Return `(ranking, seconds)`
+Measure the derived plans ([`derive`](@ref)) for this device, shape, input types and
+output type, each unsplit and with its heuristic split count. Return `(ranking, seconds)`
 with [`ExecutionChoice`](@ref) values in `ranking`: the pick first, then the others
 sorted by their estimated seconds per product.
 Their `.config` and `.splits` describe the actual launches measured. Reuse with
@@ -39,12 +39,10 @@ Tuning writes to a separate output with the same strides as `C`; it preserves `C
 `A`, and `B`. It measures the complete default operation (α=1, β=0, no epilogue),
 including any split-K reduction. Matrix-vector tuning is not supported. It can
 compile many kernels, so call it explicitly when a shape will be reused; with `verbose`,
-it prints a line per candidate compiled. The default search includes the reference plans
-for half-precision inputs, and leaves out guarded tiles whose blocks divide the problem:
-their exact twins compute the same without the edge code. `configs` restricts the
-search to a supplied collection of configurations, GemmPlans or explicit execution
-choices. Plans are preserved unchanged and tested against the actual operation and
-backend capabilities; like configurations, a bare plan is measured unsplit and split. Legal guarded and exact supplied candidates are both measured.
+it prints a line per candidate compiled. `configs` replaces the derived plans by a supplied
+collection of GemmPlans or explicit execution choices. Plans are preserved unchanged and
+tested against the actual operation and the device's facts; a bare plan is measured
+unsplit and split.
 
 With `cache=true`, install the pick for ordinary `gemm!` calls on the same
 device, shape, types, strides, offsets and alignment class. It applies only to
@@ -99,17 +97,31 @@ end
     tuningpool(dev, C, A, B, M, N, K; configs=nothing) -> (pool, untuned)
 
 The executions [`tune`](@ref) measures and the untuned choice: the legal ones of `configs`,
-or the default search's candidates for this operation, the untuned choice among them.
+or of the derived plans, each unsplit and with its split count, the untuned choice among
+them.
 """
 function tuningpool(dev, C, A, B, M, N, K; configs=nothing)
-    available = configs === nothing ?
-        tuningcandidates(Mantle.caps(dev), M, N, K, eltype(A), eltype(B), eltype(C); layouts=inputlayouts(A, B)) :
-        collect(configs)
-    pool = operation_tuningchoices(available,dev,C,A,B,M,N,K)
-    untuned = defaultexecution(dev,C,A,B,M,N,K)
+    available = configs === nothing ? derive(GemmOperation(C, A, B), Mantle.caps(dev)) : collect(configs)
+    pool = tuningchoices(available, dev, C, A, B, M, N, K)
+    untuned = derivedexecution(dev, C, A, B)
     configs === nothing && !(untuned in pool) && pushfirst!(pool, untuned)
-    isempty(pool) && throw(ArgumentError("no supplied GEMM configurations fit this operation"))
+    isempty(pool) && throw(ArgumentError("no supplied GEMM plans fit this operation"))
     return pool, untuned
+end
+
+"The prepared executions of `available`: a bare plan unsplit and with its split count."
+function tuningchoices(available, dev, C, A, B, M, N, K)
+    facts = Mantle.caps(dev)
+    choices = ExecutionChoice[]
+    for entry in available
+        pool = entry isa GemmPlan ? [(entry, s) for s in unique((splitsfor(entry, facts, M, N, K), 1))] :
+            [(entry.config, entry.splits)]
+        for (plan, splits) in pool
+            selected = prepare_execution(plan, splits, dev, C, A, B)
+            selected === nothing || push!(choices, selected)
+        end
+    end
+    unique(choices)
 end
 
 # Absolute times of a long sequential search are not comparable. On a gfx1151 APU the
@@ -424,165 +436,6 @@ function counted!(t::RatioTiming, members)
 end
 
 medianof(x) = (s = sort(x); n = length(s); isodd(n) ? s[cld(n, 2)] : (s[n ÷ 2] + s[n ÷ 2 + 1]) / 2)
-
-"Normalize and deduplicate the actual executions to measure, without fallback tiles."
-function tuningchoices(available, caps, M, N, K, Ta, Tb; layouts=(:r,:k), guarded_output=false)
-    choices = ExecutionChoice[]
-    for entry in available
-        if entry isa ExecutionChoice
-            executionlegal(entry, caps, M, N, K, Ta, Tb, guarded_output) && push!(choices, entry)
-            continue
-        end
-        cfg = operandconfig(entry, caps, Ta, Tb, layouts)
-        executionlegal(ExecutionChoice(cfg, 1), caps, M, N, K, Ta, Tb, false) || continue
-        for splits in unique((splitsfor(cfg, caps, M, N, K), 1))
-            c = splits == 1 && atomof(cfg) <: Cooperative && isexact(cfg) && guarded_output ?
-                guardedconfig(cfg) : cfg
-            choice = ExecutionChoice(c, splits)
-            executionlegal(choice, caps, M, N, K, Ta, Tb, guarded_output) && push!(choices, choice)
-        end
-    end
-    return unique(choices)
-end
-
-function tuningcandidates(caps, M, N, K, Ta, Tb, Tc; layouts=(:r,:k))
-    # Measured starting points can use padding, tile order or pipelines that the
-    # general search does not enumerate. Always measure the untuned choice too.
-    base = tuningcandidates(caps, Ta, Tb)
-    pushfirst!(base, choose(caps, M, N, K, Ta, Tb; Tc, layouts))
-    append!(base, flexiblecandidates(caps, M, N, K, Ta, Tb))
-    append!(base, ringcandidates(caps, M, N, K, Ta, Tb))
-    # A guarded tile whose blocks divide the problem computes what its exact twin computes,
-    # which the search measures, plus the edge code. Where an exact tile cannot store the
-    # output (an unaligned C), tuningchoices runs its guarded twin instead.
-    filter!(c -> isexact(c) || !(M % bm(c) == N % bn(c) == K % bk(c) == 0), base)
-    # Reference plans need mapped matrix memory and a compiler phase boundary;
-    # operation_tuningchoices keeps only those the device and operation prove.
-    Ta === Tb === Float16 && supported(Coop, caps, Ta, Tb) || return base
-    return vcat(base, reference_candidates())
-end
-
-# Tile order and K stagger change the reference recipes by 3-7% on gfx1151 at
-# 2048-4096 (group 1 or 2 ahead of the recipes' 8), so all of them are measured.
-# Tuned with padded shared B only: on gfx1151 (measured 2026-12-07) at
-# 1024^3, 1024x1024x4096 and 4096^3, swizzled B ran at 0.98-1.02x padded in the K16
-# recipe and 0.83-1.01x in the K32 one-buffer recipe (256 VGPRs, scratch), and lifted
-# the two-buffer recipe to at most 25.1 TFLOPS, below the best padded recipe (26.8-30.3).
-# Swizzled B stays available through `reference_plan(; swizzled_b=true)`.
-reference_candidates() = [reference_plan(; depth, buffers, group, stagger)
-    for (depth, buffers, staggers) in ((16, 1, (0,)), (32, 1, (0, 32)), (32, 2, (0,)))
-    for group in (1, 2, 4, 8) for stagger in staggers]
-
-# Flexible matrix dimensions (VK_NV_cooperative_matrix2) make every multiple of the
-# granularity up to its maximum legal; tiling each of 27 such shapes like a table shape
-# gave 7281 tuning choices at 1024^3 on an RTX 3070 Laptop, aborted after 80 minutes.
-# Here one instruction per subgroup covers that subgroup's whole output tile, and the
-# search is the block tiles a vendor library uses on such devices: at most
-# length(tiles) * length(depths) * length(policies) configurations for any range.
-# `tiles` (rows, columns, subgroups along rows, along columns) are the block tiles that
-# cuBLASLt 13.8 ranked first for 107 of 108 fp16 products with fp32 accumulation
-# (256 to 8192 per dimension, RTX 3070 Laptop), with CUTLASS's subgroup arrangements;
-# subgroup tiles stay within 64x64 (128 fp32 accumulators per lane). cuBLAS's K blocks
-# are 32 and 64 deep; 16 fits two shared buffers of the larger tiles in 48 KB. The
-# policies overlap the next block's loads with the multiply through registers or a
-# second shared buffer; without either, 256x128 and 128x256 ran 10-20% slower at 1024^3.
-function flexiblecandidates(caps, M, N, K, ::Type{Ta}, ::Type{Tb};
-        tiles=((256,128,4,2), (128,256,2,4), (128,128,2,2), (128,64,2,2), (64,128,2,2), (64,64,2,2)),
-        depths=(16,32,64), policies=(Pipeline{1,true,true}, Pipeline{2,true,false})) where {Ta,Tb}
-    found = []
-    for (BM, BN, WM, WN) in tiles
-        AT = flexibleatom(caps, BM ÷ WM, BN ÷ WN, Ta)
-        AT === nothing && continue
-        for BK in depths, policy in policies
-            BK % atom_k(AT) == 0 || continue
-            # Skip blocks padding any dimension by half a block or more.
-            any(((E, B),) -> 2 * (cld(E, B) * B - E) >= B, ((M, BM), (N, BN), (K, BK))) && continue
-            c = Config{AT,1,1,WM,WN,BK ÷ atom_k(AT),(1,1),true,8,Int32,policy}
-            M % BM == N % BN == K % BK == 0 || (c = guardedconfig(c))
-            fitsdevice(c, caps, Ta) && legal(c, Tb) && !(c in found) && push!(found, c)
-        end
-    end
-    return found
-end
-
-# Rings of shared buffers lowered from the pipeline schedule (`reference_pipeline_schedule`:
-# tile t copies tile t+N-1) for the block tiles cuBLAS runs with three stages on an RTX
-# 3070 Laptop GPU, 256x128x32 and 128x128x32, and the 64x64 tile the tuner picks at
-# 1024^3, with the subgroup tiles of `flexiblecandidates`. cuBLAS's 72 KB rings do not
-# fit a 48 KB workgroup: 256x128 fits three stages at K 16, 128x128x32 three only without
-# row padding (3 x 16 KB), 64x64 four at K 32. Two buffers are the solution-71 cadence,
-# not `Pipeline{2,true,false}`'s registers two tiles ahead (`register_ahead_schedule`). At most length(tiles) *
-# length(depths) * length(stages) configurations, exact ones only: the guarded edge
-# staging has one buffer.
-# Tuned with two stages only: three and four measured slower than two at every shape on
-# the RTX 3070 Laptop GPU through Vulkan, where without asynchronous copies more buffers
-# hide no latency and the shared-memory-to-matrix path is the limit. Deeper rings stay
-# available through `stages`.
-function ringcandidates(caps, M, N, K, ::Type{Ta}, ::Type{Tb};
-        tiles=((256,128,4,2), (128,128,2,2), (64,64,2,2)), depths=(16,32,64), stages=(2,)) where {Ta,Tb}
-    found = []
-    for (BM, BN, WM, WN) in tiles
-        AT = flexibleatom(caps, BM ÷ WM, BN ÷ WN, Ta)
-        AT === nothing && continue
-        for BK in depths, n in stages
-            BK % atom_k(AT) == 0 && M % BM == N % BN == K % BK == 0 || continue
-            # Padded shared rows where they fit, else unpadded ones.
-            for pad in ((1,1), (0,0))
-                c = Config{AT,1,1,WM,WN,BK ÷ atom_k(AT),pad,true,8,Int32,Pipeline{n,true,true}}
-                fitsdevice(c, caps, Ta) && legal(c, Tb) || continue
-                c in found || push!(found, c)
-                break
-            end
-        end
-    end
-    return found
-end
-
-"The subgroup instruction of an `m x n` output tile from a flexible-dimension range, if any."
-function flexibleatom(caps, m, n, ::Type{T}) where {T}
-    for r in caps.shape_ranges
-        s = Mantle.MatrixShape(T, Float32, m, n, r.granularity.K, Mantle.SubgroupScope())
-        Mantle.supports(r, s) && return Cooperative{m,n,s.K}
-    end
-    return nothing
-end
-
-# Register tiles are tuned with padded shared rows only: on gfx1151 (measured
-# 2026-12-07) the best swizzled Float32 tile ran 1-4% below the
-# best padded one from 512^3 to 4096^3, its XORs costing 30-75 more VGPRs in the
-# outer-product tiles. Swizzled rows stay available through `swizzled_rows`.
-function tuningcandidates(caps, Ta, Tb)
-    base = candidates(caps, Ta, Tb)
-    buffered = [Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,p.PAD,true,p.G,p.I,2}
-                for c in base if isexact(c) for p in (params(c),)]
-    # Keep padding in bytes constant while testing vector width and scheduling.
-    packed = [Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,pad,true,p.G,p.I,policy}
-              for c in base if isexact(c) && atomof(c) <: Cooperative
-              for p in (params(c),)
-              for pad in ((p.PAD[1] * sizeof(smemtype(c)) ÷ 16,
-                           p.PAD[2] * sizeof(smemtype(c)) ÷ 16),)
-              for policy in (Pipeline{1,true,false}, Pipeline{1,true,true}, Pipeline{2,true,false})]
-    append!(base, filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), buffered))
-    append!(base, filter(c -> fitsdevice(c, caps, Ta) && legal(c, Tb), packed))
-    # A measured 128x128x16 prefetched tile uses no A padding. The general
-    # packed sweep preserves its scalar tiles' padding and cannot discover it.
-    # G=2 improved large native products by changing operand reuse across tiles;
-    # retain G=8 too, since the traversal winner depends on the operation.
-    for G in (8,2)
-        prefetched = Config{Coop,4,4,2,2,1,(0,1),true,G,Int32,Pipeline{1,true,true}}
-        fitsdevice(prefetched, caps, Ta) && legal(prefetched, Tb) && push!(base, prefetched)
-    end
-    return base
-end
-
-"""`cfg` with each operand's padded shared rows replaced by their [`row_swizzle`](@ref) in
-shared vector units, or `nothing` where a row does not hold a power of two of vectors."""
-function swizzled_rows(cfg)
-    p = params(cfg)
-    units = map(op -> (l = shared_layout(cfg, Val(op)); layout_shape(affine_layout(l))[3 - row_mode(cfg, op)]), (:A, :B))
-    all(ispow2, units) || return nothing
-    Config{p.AT,p.STM,p.STN,p.WM,p.WN,p.KA,map(u -> row_swizzle(u, 1), units),p.EXACT,p.G,p.I,p.PIPE}
-end
 
 function timedlaunches(dev, launches, n)
     start = time_ns()

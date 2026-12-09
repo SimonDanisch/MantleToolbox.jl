@@ -75,7 +75,7 @@ end
 
 """CuTe `partition_S`/`partition_D` of a static `tensor`, a layout over the copy's
 logical tile: (thread, value, repetition) -> its offset. Where CuTe's divisibility fails
-(passes that do not cover whole rows of blocks, `config_copy_ownership`), the same function
+(passes that do not cover whole rows of blocks, `tile_copy_ownership`), the same function
 composed at run time: the tensor evaluated at the ownership's tile index."""
 copy_partition(ownership::LogicalMap, tensor::Layout) =
     something(divisible_composition(tensor, ownership.layout), ComposedLayout(tensor, ownership.layout))

@@ -1,78 +1,68 @@
-# A bounded recipe is selected from its pipeline semantics, not backend identity.
-function bounded_reference_pipeline(plan)
-    p=params(plan_config(plan)); pp=pipeline_params(plan.pipeline)
-    mapped_matrix(plan) && p.EXACT && p.ST in (1,2) && p.KA in (1,2) &&
-        (p.STM,p.STN,p.WM,p.WN)==(4,4,2,2) &&
-        pp==(;buffers=p.ST,phases=p.KA,operand_slots=1,prefetch=true)
-end
-
 """
     reuses_operand_slot(plan) -> Bool
 
-Whether `plan` loads a later phase's operands into a slot an earlier phase still uses:
-a bounded reference pipeline of more phases than operand slots. Only
-`Shaders.compiler_phase_boundary` keeps those loads behind the earlier phase's matrix
-updates, so the plan's operand-slot budget needs a device that implements it. The
-copy-cadence boundaries every reference schedule places are hints that lower to
-nothing elsewhere, as in a Config's prefetching schedule.
+Whether `plan` loads a later phase's operands into a slot an earlier phase still uses: a
+pipeline of more phases than operand slots. Only `Shaders.compiler_phase_boundary` keeps
+those loads behind the earlier phase's matrix updates, so the plan needs a device whose
+facts have a `scheduling_barrier`. The copy-cadence boundaries every prefetching schedule
+places are hints that lower to nothing elsewhere.
 """
-reuses_operand_slot(plan) = bounded_reference_pipeline(plan) &&
-    (pp = pipeline_params(plan.pipeline); pp.phases > pp.operand_slots)
+reuses_operand_slot(plan) = (pp = pipeline_params(plan.pipeline); pp.phases > pp.operand_slots)
 
 validate_shared_placement(plan,::Tuple)=true
-# Only the reference pipeline lowering addresses buffers through explicit bases.
 function validate_shared_placement(plan,arena::SharedArena)
-    cfg=plan_config(plan); sw=sharedwidth(cfg)
+    tile=plan_tile(plan); sw=sharedwidth(tile)
     check_shared_arena(arena)
-    bounded_reference_pipeline(plan) ||
-        throw(UnsupportedPlan("an explicit shared arena requires the bounded reference pipeline lowering"))
-    shared_buffer_count(arena)==params(cfg).ST ||
+    shared_buffer_count(arena)==plan_buffers(plan) ||
         throw(UnsupportedPlan("a shared arena must place exactly one region per pipeline buffer"))
     arena_elements(arena)%sw==0 && all(x->x%sw==0,(shared_offset(arena,op,i) for op in (:A,:B),i in 0:shared_buffer_count(arena)-1)) ||
         throw(UnsupportedPlan("shared arena offsets must be whole storage vectors"))
     true
 end
 
-"Check every invariant required by the current opaque matrix-load lowering."
+"""Every invariant the lowering needs: the tiled MMA tiles the tile, the pipeline has a
+lowering, a guarded tile copies without prefetch, and each copy covers its tile with one
+workgroup's whole storage vectors into its shared tile, which an opaque fragment or a
+register tile reads as an affine tile with a 16-byte row stride."""
 function validate_plan(plan::GemmPlan)
-    cfg=plan_config(plan); p=params(cfg)
+    tile=plan_tile(plan); p=params(tile)
     mp=mma_params(plan.matrix)
-    mp.atom===MatrixAtom(p.AT;transposed=atom_transposed(mp.atom)) && mp.subgroups==(p.WM,p.WN) &&
-        mp.atoms==(p.STM,p.STN,p.KA) || throw(UnsupportedPlan("the tiled MMA must tile the configuration's atom"))
+    atom_instruction(mp.atom)===p.AT && mp.subgroups==(p.WM,p.WN) && mp.atoms==(p.STM,p.STN,p.KA) ||
+        throw(UnsupportedPlan("the tiled MMA must tile the plan's atom"))
+    p.AT <: OuterProduct && atom_lanes(p.AT)!=p.L && throw(UnsupportedPlan("an outer product spans its subgroup's lanes"))
     if mapped_matrix(plan)
-        p.AT===Coop && (p.STM,p.STN,p.WM,p.WN)==(4,4,2,2) && bundled_output_rows(plan.matrix) ||
-            throw(UnsupportedPlan("mapped reference matrix tiling must be 4×4 atoms in 2×2 subgroups whose row fragments are adjacent"))
+        p.AT===Coop && (p.STM,p.STN,p.WM,p.WN,p.L)==(4,4,2,2,32) && bundled_output_rows(plan.matrix) ||
+            throw(UnsupportedPlan("mapped matrix tiling must be 4×4 atoms in 2×2 wave32 subgroups whose row fragments are adjacent"))
     end
     pp=pipeline_params(plan.pipeline)
-    (pp == (;buffers=p.ST,phases=p.KA,operand_slots=p.KA,prefetch=prefetch_staging(cfg)) ||
-        bounded_reference_pipeline(plan)) ||
-        throw(UnsupportedPlan("requested operand-slot lifetime or shared pipeline has no lowering"))
+    pp.phases==p.KA || throw(UnsupportedPlan("a pipeline phase is one atom step of the K tile"))
+    pipeline_schedule(plan.pipeline;streamed=:A,phases=p.KA,rows=p.STM,columns=p.STN,copies_a=1,copies_b=1)
+    p.EXACT || pp.depth==0 || throw(UnsupportedPlan("guarded copies lower only without register prefetch"))
+    (pp.depth==0 || (pp.depth,pp.store_stage)==(2,1)) && pp.operand_slots!=pp.phases &&
+        throw(UnsupportedPlan("a schedule without one-tile register prefetch gives each phase its slot"))
     validate_traversal(plan)
-    all(n->n>0 && n%sharedwidth(cfg)==0,plan_storage(plan)) ||
+    sw=sharedwidth(tile)
+    all(n->n>0 && n%sw==0,plan_storage(plan)) ||
         throw(ArgumentError("shared storage extents must contain whole storage vectors"))
     validate_shared_placement(plan,plan_placement(plan))
-    if !mapped_matrix(plan)
-        plan_storage(plan)==(smem_len(cfg,:A)*sharedwidth(cfg),smem_len(cfg,:B)*sharedwidth(cfg)) ||
-            throw(UnsupportedPlan("opaque matrix lowering requires its original shared allocation"))
-    end
     for (op,copy) in ((:A,plan.copy_a),(:B,plan.copy_b))
-        R=op===:A ? bm(cfg) : bn(cfg); K=bk(cfg); sw=sharedwidth(cfg)
+        R=op===:A ? bm(tile) : bn(tile); K=bk(tile)
         logical_shape(copy.map)==(R,K) || throw(ArgumentError("copy logical shape differs from matrix tile"))
         domain=map(shape_size,layout_shape(copy.map.layout))
-        domain[1]==wgsize(cfg) && domain[2]==copy_width(copy) && copy_width(copy)%4==0 &&
+        domain[1]==wgsize(tile) && domain[2]==copy_width(copy) && copy_width(copy)%4==0 &&
             (copy_width(copy)%sw==0 || sw%copy_width(copy)==0) ||
             throw(UnsupportedPlan("copy domain must use one workgroup and whole shared vectors"))
         copy_bounds(copy)===copy_bounds(p.EXACT) ||
-            throw(UnsupportedPlan("a copy's bounds policy must be its configuration's: guarded exactly where the tiles are not exact"))
-        canonical=operand_copy_plan(cfg,op,Float16)
+            throw(UnsupportedPlan("a copy's bounds policy must be its tile's: guarded exactly where the tile is inexact"))
         typeof(copy.source)===typeof(operand_source((R,K))) ||
             throw(UnsupportedPlan("source memory map must preserve the supplied operand strides"))
         validate_copy(copy;runtime_strides=(1,R),source_elements=R*K,
-            destination_elements=plan_storage(plan)[op===:A ? 1 : 2])
-        for k in 0:K-1,r in 0:R-1
-            mapped_matrix(plan) && continue
-            copy.destination((r,k))==canonical.destination((r,k)) || throw(UnsupportedPlan(
-                "shared memory map needs a matching mapped matrix loader"))
+            destination_elements=plan_storage(plan)[operand_index(op)])
+        if !mapped_matrix(plan)
+            # `smem_ld` refuses rows that do not start at whole 16-byte storage vectors.
+            smem_ld(plan,op)
+            (vecdim(plan,op)===:r ? R : K)%sw==0 ||
+                throw(UnsupportedPlan("an affine shared tile's rows are whole 16-byte storage vectors"))
         end
         shared_stores(copy,sw)
         repetition_offsets(copy,sw)
@@ -218,7 +208,7 @@ end
 function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI=Int64, access::BlockAccess=Interior(),
                               U::Type{<:Unsigned}=UInt32)
     @nospecialize
-    cfg=plan_config(plan); I=params(cfg).I; sw=sharedwidth(cfg)
+    tile=plan_tile(plan); I=params(tile).I; sw=sharedwidth(tile)
     copy=op===:A ? plan.copy_a : plan.copy_b
     lowers(copy_bounds(copy),access) ||
         throw(UnsupportedPlan("an unguarded copy has no $(nameof(typeof(access))) blocks"))
@@ -243,8 +233,9 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
     # Value `v`'s (row, K) offset from value 0 of its repetition, where every thread agrees
     # (CuTe's partition: the value modes' strides), else nothing.
     value_delta(v,q)=agree(t->copy.map(t,v,q).-copy.map(t,0,q),threads) ? copy.map(0,v,q).-copy.map(0,0,q) : nothing
-    tile=(;cfg,I,AI,U,Tg,address,X,xo,xr,xk,r0,RT,V,row,kk,origin,base,vec=mode===:vec,direction,rowwise)
-    push!(setup.args,planned_block_setup(access,tile))
+    t=(;tile,I,AI,U,Tg,address,X,xo,xr,xk,r0,RT,V,row,kk,origin,base,vec=mode===:vec,direction,rowwise,
+       prefetch=prefetches(plan.pipeline))
+    push!(setup.args,planned_block_setup(access,t))
     # The fetched chunk holding value `v` of repetition `q`.
     fetched(q,v)=Symbol(op,mode,tag,:planv,q,:_,v÷chunk)
     # Store `n`'s destination: a shared vector index for whole-vector stores, else the
@@ -296,7 +287,7 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
         else
             eb=nothing
         end
-        tile_rep=(;tile...,lane,deltas,rep,eb,kq,clamped)
+        tile_rep=(;t...,lane,deltas,rep,eb,kq,clamped)
         mode===:vec && push!(fetch.args,:($vals=$(planned_vector_fetch(clamped ? Interior() : access,tile_rep))))
         for w in 0:W-1
             v=Symbol(op,mode,tag,:planv,rep,:_,w)
@@ -321,7 +312,7 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
         end
         push!(fetches,fetch)
     end
-    T=stagingtype(cfg)
+    T=stagingtype(tile)
     for (n,store) in enumerate(planned_stores)
         q,first_value=first(store.sources)
         value=if store.direct
@@ -353,11 +344,11 @@ residue_bound(t)=(AI=t.AI; :(residue_limit($AI($(t.RT)-$(t.r0)),$AI(K-kf),$AI($(
 # One wide fetch of a repetition: the lane's offset `lane` and the repetition's uniform
 # `deltas`, as the plan's shared vectors.
 planned_vector_type(t)=t.V*sizeof(t.Tg)==8 && t.Tg===Float16 ? V4h : U4
-planned_vectors(t,v)=planned_vector_type(t)===V4h ? :((tosmem($(stagingtype(t.cfg)),$v),)) : :(stagevectors($(t.cfg),$(t.Tg),$v))
+planned_vectors(t,v)=planned_vector_type(t)===V4h ? :((tosmem($(stagingtype(t.tile)),$v),)) : :(stagevectors($(t.tile),$(t.Tg),$v))
 function planned_vector_fetch(::Interior,t)
     ptr=copy_pointer(t.address,t.base,t.X,t.origin,(:kf,t.xk),t.deltas,t.lane,sizeof(t.Tg))
     planned_vector_type(t)===V4h && return planned_vectors(t,:(plan_load8($ptr)))
-    loader=prefetch_staging(t.cfg) ? :readonly16 : :load16
+    loader=t.prefetch ? :readonly16 : :load16
     planned_vectors(t,:($loader($ptr)))
 end
 # The repetition's K predicate is its first value's: a vector along K lies wholly before
@@ -379,7 +370,7 @@ function planned_element_index(t)
         $(uniform_terms(AI,((t.row(t.value,t.rep),t.xr),(t.kk(t.value,t.rep),t.xk)))...)))
     :(+($(t.eb),$AI(kf)*$AI($(t.xk)),$(uniform_terms(AI,((t.delta[1],t.xr),(t.delta[2],t.xk)))...)))
 end
-planned_element_fetch(::Interior,t)=:(@inbounds $(stagingtype(t.cfg))($(t.X)[$(planned_element_index(t))]))
+planned_element_fetch(::Interior,t)=:(@inbounds $(stagingtype(t.tile))($(t.X)[$(planned_element_index(t))]))
 # A shifted or residue element: a bounded load from the block's origin, one per access as
 # CuTe predicates them; rows past the operand read what the limit lets them (they reach only
 # dropped rows of C), a residue element past K reads zero. Its offset is arithmetic in the
@@ -391,9 +382,9 @@ function planned_element_offset(t)
 end
 planned_element_k(t)=t.delta===nothing ? t.kk(t.value,t.rep) : :($(t.kq)+$(t.I)($(t.delta[2])))
 planned_element_fetch(::Shifted,t)=
-    :($(stagingtype(t.cfg))(Shaders.bounded_load($(t.Tg),$(residue_origin(t)),$(planned_element_offset(t)),$(residue_bound(t)))))
+    :($(stagingtype(t.tile))(Shaders.bounded_load($(t.Tg),$(residue_origin(t)),$(planned_element_offset(t)),$(residue_bound(t)))))
 planned_element_fetch(::Residue,t)=
-    :($(stagingtype(t.cfg))(Shaders.bounded_load($(t.Tg),$(residue_origin(t)),
+    :($(stagingtype(t.tile))(Shaders.bounded_load($(t.Tg),$(residue_origin(t)),
         ifelse($(planned_element_k(t))<K-kf,$(planned_element_offset(t)),$(outside(t.U))),$(residue_bound(t)))))
 
 # Element `i` (from zero) of a fetched shared vector, for a store that gathers several.
@@ -410,15 +401,16 @@ planned_element_fetch(::Residue,t)=
     nothing
 end
 
-# UniformA/UniformB: the host proved UniformBase copy addressing for that operand;
-# VectorC: it proved vector_output for the output the launch writes; BoundedOffsets: its
-# bounded_offset_types of A's and B's guarded blocks and C's edge tiles.
-struct PlannedGemmKernel{Plan,UniformA,UniformB,VectorC,AddressIndex,BoundedOffsets} <: Function end
-@generated function (::PlannedGemmKernel{P,UA,UB,VC,AI,BO})(C,A,B,bias,epi,::Val{LA},::Val{LB},::Val{VA},::Val{VB},::Val{SO},::Val{SPLIT},
+# The one GEMM kernel, of plan `Plan`. UniformA/UniformB: the host proved UniformBase copy
+# addressing for that operand; VectorC: it proved vector_output for the output the launch
+# writes; AddressIndex: the facts' address type; BoundedOffsets: the bounded_offset_types
+# of A's and B's guarded blocks and C's edge tiles.
+struct GemmKernel{Plan,UniformA,UniformB,VectorC,AddressIndex,BoundedOffsets} <: Function end
+@generated function (::GemmKernel{P,UA,UB,VC,AI,BO})(C,A,B,bias,epi,::Val{LA},::Val{LB},::Val{VA},::Val{VB},::Val{SO},::Val{SPLIT},
         shape,α,β) where {P,UA,UB,VC,AI,BO,LA,LB,VA,VB,SO,SPLIT}
     body=gemm_body(P,UA,UB,VC,AI,BO,LA,LB,VA,VB,SO,eltype(A),eltype(B),SPLIT)
     quote
-        $(shape_bindings(shape,params(plan_config(P)).I)...)
+        $(shape_bindings(shape,params(plan_tile(P)).I)...)
         $body
     end
 end
@@ -427,7 +419,3 @@ end
     validate_plan(P)
     :(true)
 end
-
-# The layout algebra derives a reference recipe's plan once, when this method specializes
-# on the recipe; calls return it as a constant. Defined after every function it calls.
-@generated reference_plan(::Val{R}) where R = reference_plan(R...)

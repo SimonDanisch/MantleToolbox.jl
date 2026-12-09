@@ -169,26 +169,27 @@ function tile_copy_ownership(tile, op, V, vd; order=vd)
     LogicalMap(make_layout(layout_mode(tq, 1), Layout(V, vd === :r ? 1 : R), repeats), (R, K))
 end
 
-"""Whether blocks of `V` elements along `vd` spread evenly over the tile's threads."""
-function copy_divides(tile, op, V, vd)
-    R = op === :A ? bm(tile) : bn(tile); K = bk(tile)
-    (vd === :k ? K % V == 0 : R % V == 0) && (R * K) % V == 0 && (R * K ÷ V) % wgsize(tile) == 0
-end
+"""Whether blocks of `V` elements along `vd` of an `R x K` operand tile spread evenly over
+`WG` threads."""
+copy_divides(R, K, V, vd, WG) =
+    (vd === :k ? K % V == 0 : R % V == 0) && (R * K) % V == 0 && (R * K ÷ V) % WG == 0
 
 """
-    copy_width(tile, op, Tg, vd) -> Int
+    copy_width(R, K, Tg, vd, WG, sw) -> Int
 
-The elements one thread copies per pass: 16 bytes of the input type `Tg` (IREE's
-`kMaxVectorNumBits`; CUTLASS's builders size a copy's value layout by the operand's 128-bit
-alignment) where they spread evenly over the threads, else one storage vector; 0 where
-neither does.
+The elements one of `WG` threads copies per pass of an `R x K` operand tile: 16 bytes of the
+input type `Tg` (IREE's `kMaxVectorNumBits`; CUTLASS's builders size a copy's value layout
+by the operand's 128-bit alignment) where they spread evenly over the threads, else one
+storage vector of `sw` elements; 0 where neither does.
 """
-function copy_width(tile, op, ::Type{Tg}, vd) where {Tg}
-    for V in (16 ÷ sizeof(Tg), sharedwidth(tile))
-        copy_divides(tile, op, V, vd) && return V
+function copy_width(R, K, ::Type{Tg}, vd, WG, sw) where {Tg}
+    for V in (16 ÷ sizeof(Tg), sw)
+        copy_divides(R, K, V, vd, WG) && return V
     end
     0
 end
+copy_width(tile, op, ::Type{Tg}, vd) where {Tg} =
+    copy_width(op === :A ? bm(tile) : bn(tile), bk(tile), Tg, vd, wgsize(tile), sharedwidth(tile))
 
 """
     operand_copy(tile, op, Tg, destination; order) -> CopyPlan

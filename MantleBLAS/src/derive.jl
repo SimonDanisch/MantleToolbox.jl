@@ -69,13 +69,16 @@ shared_tile(::ScalarOperands, extent, depth, contiguous, ::Type{T}) where {T} =
 shared_minor(::StridedOperands, contiguous) = contiguous
 shared_minor(::ScalarOperands, contiguous) = :r
 
-"""Shared bytes one buffer of a tile's operands takes, by the layout rule."""
-function shared_tile_bytes(contract, tile, layouts)
-    T = stagingtype(tile)
-    a = shared_tile(contract, bm(tile), bk(tile), layouts[1], T)
-    b = shared_tile(contract, bn(tile), bk(tile), layouts[2], T)
-    (storage_extent(a) + storage_extent(b)) * sizeof(T)
+"""Elements the shared tile of [`shared_tile`](@ref) spans, its cosize: rows of the minor
+extent, padded between them."""
+function shared_tile_elements(contract, extent, depth, contiguous, ::Type{T}) where {T}
+    pad = padding_elements(T)
+    shared_minor(contract, contiguous) === :r ? depth * (extent + pad) - pad : extent * (depth + pad) - pad
 end
+"""Shared bytes one buffer of a tile's operands takes, by the layout rule."""
+shared_tile_bytes(contract, tile, layouts) = (T = stagingtype(tile);
+    (shared_tile_elements(contract, bm(tile), bk(tile), layouts[1], T) +
+     shared_tile_elements(contract, bn(tile), bk(tile), layouts[2], T)) * sizeof(T))
 
 """
     copy_plan(tile, contract, layouts, inputs) -> (copy_a, copy_b)
@@ -230,8 +233,10 @@ function pipeline_rule(contract, tile, layouts, facts, K; stages=pipeline_defaul
     PipelinePlan(; depth, store_stage=store, phases=ka, operand_slots=slots)
 end
 known_or_rule_bytes(contract, tile, layouts) = shared_tile_bytes(contract, tile, layouts)
-known_or_rule_bytes(::MappedOperands, tile, layouts) =
-    (c = known_layout_copies(tile); (storage_extent(c[1].destination) + storage_extent(c[2].destination)) * sizeof(stagingtype(tile)))
+known_or_rule_bytes(::MappedOperands, tile, layouts) = known_layout_bytes(tile)
+# The layout algebra builds the known layouts once per tile.
+@generated known_layout_bytes(::Type{T}) where {T} =
+    (c = known_layout_copies(T); (storage_extent(c[1].destination) + storage_extent(c[2].destination)) * sizeof(stagingtype(T)))
 
 # ── tile (IREE's MMA schedule; Tensile's solution parameters) ────────────────
 
@@ -390,6 +395,11 @@ function fit_schedule(s::MMASchedule, valid)
     s
 end
 
+"""IREE's padded bounds of an unaligned problem (Dialect/GPU/TargetUtils/ConfigUtils.cpp
+836-870): a dimension past 128 rounds up to a multiple of 128, one past 32 to a multiple of
+32, so a guarded tile is derived as for the aligned problem it pads to."""
+padded_problem(problem) = map(d -> d > 128 ? cld(d, 128) * 128 : d > 32 ? cld(d, 32) * 32 : d, problem)
+
 """The tile of a schedule: atom `AT` of `L` lanes, exact where `exact` says."""
 schedule_tile(s::MMASchedule, ::Type{AT}, L, exact::Bool) where {AT} =
     GemmTile{AT,s.m_tiles,s.n_tiles,s.m_subgroups,s.n_subgroups,s.k_tiles,L,exact,Int32}
@@ -398,26 +408,31 @@ schedule_tile(s::MMASchedule, ::Type{AT}, L, exact::Bool) where {AT} =
 GPUHeuristics.cpp 204-233, with this generator's distribution, and the shared limit of
 `deduceMMASchedule`, 1023-1042): aligned to the problem where `aligned`, each operand's
 16-byte copies or storage vectors spread over the workgroup's threads, the workgroup within
-the device's limit, the operands within `sharedbudget`."""
-function valid_schedule(s::MMASchedule, problem, ::Type{AT}, L, contract, layouts, inputs, facts, aligned::Bool) where {AT}
+the device's limit, the operands and a guarded matrix tile's epilogue scratch within
+`sharedbudget`. `T` is the staging type, `scratch` the scratch bytes per subgroup."""
+function valid_schedule(s::MMASchedule, problem, L, contract, layouts, inputs, ::Type{T}, scratch, facts, aligned::Bool) where {T}
     M, N, K = problem
     aligned && !(M % schedule_m(s) == 0 && N % schedule_n(s) == 0 && K % schedule_k(s) == 0) && return false
-    tile = schedule_tile(s, AT, L, aligned)
-    wgsize(tile) <= facts.workgrouplimit || return false
-    for (op, contiguous, T) in ((:A, layouts[1], inputs[1]), (:B, layouts[2], inputs[2]))
-        copy_width(tile, op, T, shared_minor(contract, contiguous)) > 0 || return false
+    WG = s.m_subgroups * s.n_subgroups * L; BK = schedule_k(s); sw = 16 ÷ sizeof(T)
+    WG <= facts.workgrouplimit || return false
+    rows = (schedule_m(s), schedule_n(s))
+    for (R, contiguous, Tg) in zip(rows, layouts, inputs)
+        copy_width(R, BK, Tg, shared_minor(contract, contiguous), WG, sw) > 0 || return false
     end
-    shared_tile_bytes(contract, tile, layouts) + scratch_bytes(tile) <= facts.sharedbudget
+    bytes = sum(map((R, contiguous) -> shared_tile_elements(contract, R, BK, contiguous, T), rows, layouts)) * sizeof(T)
+    bytes + s.m_subgroups * s.n_subgroups * scratch <= facts.sharedbudget
 end
 
 """IREE's `deduceMMASchedule` (GPUHeuristics.cpp 959-1046): the intrinsics in IREE's order,
 the first that targets the problem, its seeds adjusted to the cores, its optimal schedule
 fitted to the device; `nothing` if none fits."""
-function deduce_schedule(problem, intrinsics, seeds, atom, L, contract, layouts, inputs, facts, aligned::Bool)
+function deduce_schedule(problem, intrinsics, seeds, L, contract, layouts, inputs, facts, aligned::Bool)
     for intrinsic in sort(intrinsics; lt=(a, b) -> intrinsic_before(problem, a, b))
         can_target(problem, intrinsic, L, aligned) || continue
         s = optimal_schedule(problem, intrinsic, adjust_seeds(seeds, problem, intrinsic, facts.cores))
-        fitted = fit_schedule(s, x -> valid_schedule(x, problem, atom(intrinsic), L, contract, layouts, inputs, facts, aligned))
+        # A guarded matrix tile stages each subgroup's accumulator tile through fp32 scratch.
+        scratch = intrinsic[1] * intrinsic[2] * sizeof(Float32)
+        fitted = fit_schedule(s, x -> valid_schedule(x, problem, L, contract, layouts, inputs, Float16, scratch, facts, aligned))
         fitted === nothing || return fitted
     end
     nothing
@@ -486,10 +501,9 @@ function strided_tile(op::GemmOperation, facts; seeds=matrix_seeds(op.Ta))
     intrinsics = matrix_intrinsics(facts, op.Ta, op.Tb)
     isempty(intrinsics) && return nothing
     problem = (op.M, op.N, op.K); L = facts.coopmatsubgroup; contract = StridedOperands()
-    atom(i) = Cooperative{i...}
-    for aligned in (true, false)
-        s = deduce_schedule(problem, intrinsics, seeds, atom, L, contract, op.layouts, (op.Ta, op.Tb), facts, aligned)
-        s === nothing || return schedule_tile(s, atom(s.intrinsic), L, true)
+    for (bounds, aligned) in ((problem, true), (padded_problem(problem), true), (problem, false))
+        s = deduce_schedule(bounds, intrinsics, seeds, L, contract, op.layouts, (op.Ta, op.Tb), facts, aligned)
+        s === nothing || return schedule_tile(s, Cooperative{s.intrinsic...}, L, true)
     end
     nothing
 end
@@ -501,9 +515,9 @@ function register_tile(op::GemmOperation, facts)
     L = register_lanes(facts); AT = register_atom(L); contract = ScalarOperands()
     intrinsic = (atom_m(AT), atom_n(AT), 1)
     problem = (op.M, op.N, op.K)
-    for aligned in (true, false)
-        s = optimal_schedule(problem, intrinsic, adjust_seeds(register_seeds(), problem, intrinsic, facts.cores))
-        fitted = fit_schedule(s, x -> valid_schedule(x, problem, AT, L, contract, op.layouts, (op.Ta, op.Tb), facts, aligned))
+    for (bounds, aligned) in ((problem, true), (padded_problem(problem), true), (problem, false))
+        s = optimal_schedule(bounds, intrinsic, adjust_seeds(register_seeds(), bounds, intrinsic, facts.cores))
+        fitted = fit_schedule(s, x -> valid_schedule(x, bounds, L, contract, op.layouts, (op.Ta, op.Tb), Float32, 0, facts, aligned))
         fitted === nothing || return schedule_tile(fitted, AT, L, true)
     end
     throw(ArgumentError("no register tile fits this device's workgroup and shared memory"))
@@ -551,21 +565,29 @@ The plans of `operation` (a [`GemmOperation`](@ref)) on a device with `facts`
   its other store stage.
 """
 function derive(op::GemmOperation, facts)
+    [build(spec, op) for spec in plan_specs(op, facts)]
+end
+"""The specifications [`derive`](@ref) builds, in its order; with `alternatives = false`
+only the first, the default."""
+function plan_specs(op::GemmOperation, facts; alternatives::Bool=true)
     specs = PlanSpec[]
     add(spec) = spec === nothing || spec in specs || push!(specs, spec)
     known = known_layout_tile(op, facts)
     known === nothing || add(tile_spec(known, MappedOperands(), op, facts))
+    alternatives || isempty(specs) || return specs
     strided = strided_tile(op, facts)
     if strided !== nothing
         add(tile_spec(strided, StridedOperands(), op, facts))
-        seeds = matrix_seeds(op.Ta)
-        half = strided_tile(op, facts; seeds=MMASeeds(seeds.subgroups, max(1, params(strided).STM * params(strided).STN ÷ 2), seeds.k_elements))
+        alternatives || return specs
+        seeds = matrix_seeds(op.Ta); p = params(strided)
+        half = strided_tile(op, facts; seeds=MMASeeds(seeds.subgroups, max(1, p.STM * p.STN ÷ 2), seeds.k_elements))
         half === nothing || add(tile_spec(half, StridedOperands(), op, facts))
         flexible = flexible_tile(strided, facts)
         flexible === nothing || add(tile_spec(flexible, StridedOperands(), op, facts))
     else
         add(tile_spec(register_tile(op, facts), ScalarOperands(), op, facts))
+        alternatives || return specs
     end
     foreach(spec -> add(other_stage(spec, op, facts)), copy(specs))
-    [build(spec, op) for spec in specs]
+    specs
 end

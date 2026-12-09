@@ -32,18 +32,18 @@ end
 end
 
 function validate_traversal(plan::GemmPlan)
-    cfg=plan_config(plan);p=params(cfg);t=traversal_params(plan.traversal)
-    t.group==p.G || throw(UnsupportedPlan("traversal group must match the workgroup tile mapping"))
+    tile=plan_tile(plan);p=params(tile);t=traversal_params(plan.traversal)
+    t.group isa Integer && t.group>=1 || throw(UnsupportedPlan("tile order groups must be positive"))
     if t.stagger==0
         t.stagger_stride==0 || throw(UnsupportedPlan("zero stagger requires zero stagger stride"))
         return true
     end
-    # The reference pipeline lowering is the K loop that reads source K through
-    # traversal_source_k; it rotates every recipe the same way (K16 and K32, one or two
-    # shared buffers), as Tensile applies StaggerU to any DepthU (solution 38: K16, 99: K32).
-    bounded_reference_pipeline(plan) || throw(UnsupportedPlan("K stagger requires the reference pipeline lowering"))
-    step=stagger_step(plan.traversal,bk(cfg),sizeof(stagingtype(cfg)))
-    Int128(step)*t.stagger<=div(Int128(typemax(p.I)),bk(cfg)) ||
+    # Every K loop reads source K through traversal_source_k, so every exact recipe rotates
+    # the same way, as Tensile applies StaggerU to any DepthU (solution 38: K16, 99: K32).
+    # A guarded tile's residue block lies at the end of K, which a rotation would move.
+    p.EXACT || throw(UnsupportedPlan("K stagger requires exact tiles"))
+    step=stagger_step(plan.traversal,bk(tile),sizeof(stagingtype(tile)))
+    Int128(step)*t.stagger<=div(Int128(typemax(p.I)),bk(tile)) ||
         throw(UnsupportedPlan("stagger range exceeds the kernel index type"))
     true
 end
@@ -51,8 +51,8 @@ end
 function traversal_setup(plan)
     t=traversal_params(plan.traversal)
     t.stagger==0 && return nothing
-    cfg=plan_config(plan);I=params(cfg).I;depth=bk(cfg)
-    step=stagger_step(plan.traversal,depth,sizeof(stagingtype(cfg)))
+    tile=plan_tile(plan);I=params(tile).I;depth=bk(tile)
+    step=stagger_step(plan.traversal,depth,sizeof(stagingtype(tile)))
     quote
         krotation=stagger_offset(Val($(t.stagger)),Val($step),(K-kstart)÷$I($depth),bi,$I($depth))
     end

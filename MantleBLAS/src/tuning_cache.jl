@@ -24,14 +24,12 @@ Profiles are process-local and are never benchmarked or loaded implicitly.
 function clear_tuning!()
     lock(TUNED.lock) do
         empty!(TUNED.devices)
-        empty!(PLAN_RANKED.devices)
     end
     nothing
 end
 function clear_tuning!(dev::Mantle.Device)
     lock(TUNED.lock) do
         delete!(TUNED.devices,dev)
-        delete!(PLAN_RANKED.devices,dev)
     end
     nothing
 end
@@ -55,7 +53,8 @@ function installchoice!(dev,C,A,B,M,N,K,choice::ExecutionChoice)
     validated=prepare_execution(choice,dev,C,A,B,M,N,K)
     validated===nothing && throw(ArgumentError("measured GEMM choice is no longer legal for this operation"))
     key = measuredkey(dev,C,A,B,M,N,K)
-    measured = measured_entry(validated)
+    plan = validated.config
+    measured = MeasuredChoice(validated,shared_bytes(plan),wgsize(plan_tile(plan)))
     lock(TUNED.lock) do
         entries = get!(() -> Dict{Any,MeasuredChoice}(),TUNED.devices,dev)
         entries[key] = measured
