@@ -145,19 +145,21 @@ function smem_ld(plan::GemmPlan,op::Symbol)
 end
 
 """
-    tile_copy_ownership(tile, op, V, vd; order) -> LogicalMap
+    tile_copy_ownership(tile, op, V, vd; order, gather = 1) -> LogicalMap
 
-Who copies what of a tile's operand `op` (R x K): blocks of `V` elements along the shared
-tile's minor dimension `vd` (`:r` or `:k`), numbered along `order` first; pass `q` of thread
-`t` copies block `t + q*WG`. That is Tensile's global read tile and unroll assignment
-(KernelWriter.py 4509-4565) as CuTe's composition of the block walk with the threads' and
-passes' layout; the composition coalesces the walk, so a pass need not cover whole rows of
-blocks.
+Who copies what of a tile's operand `op` (R x K): blocks of `V` elements along `vd` (`:r` or
+`:k`) by `gather` consecutive elements along the other dimension, numbered along `order`
+first; pass `q` of thread `t` copies block `t + q*WG`, its `gather` vectors in consecutive
+repetitions. That is Tensile's global read tile and unroll assignment (KernelWriter.py
+4509-4565) as CuTe's composition of the block walk with the threads' and passes' layout; the
+composition coalesces the walk, so a pass need not cover whole rows of blocks. A thread's
+gathered vectors give it whole shared stores along the other dimension
+([`shared_stores`](@ref)), as Tensile's paired A layout gathers two K values.
 """
-function tile_copy_ownership(tile, op, V, vd; order=vd)
+function tile_copy_ownership(tile, op, V, vd; order=vd, gather=1)
     order in (:r,:k) && vd in (:r,:k) || throw(ArgumentError("copy order and vector dimension must be :r or :k"))
     R = op === :A ? bm(tile) : bn(tile); K = bk(tile); WG = wgsize(tile)
-    block = vd === :r ? (V,1) : (1,V)
+    block = vd === :r ? (V,gather) : (gather,V)
     R % block[1] == 0 && K % block[2] == 0 || throw(ArgumentError("copy vectors do not divide the tile"))
     grid = (R ÷ block[1], K ÷ block[2])             # blocks along r and k
     step = (block[1], R * block[2])                  # a block's step in the column-major tile
@@ -165,14 +167,17 @@ function tile_copy_ownership(tile, op, V, vd; order=vd)
     passes, left = divrem(prod(grid), WG)
     left == 0 || throw(ArgumentError("copy tile does not divide the workgroup"))
     tq = composition(walk, Layout((WG, passes), (1, WG)))
-    repeats = passes == 1 ? Layout(1, 0) : layout_mode(tq, 2)
+    gathered = Layout(gather, vd === :r ? R : 1)   # consecutive elements along the other dimension
+    repeats = gather == 1 ? (passes == 1 ? Layout(1, 0) : layout_mode(tq, 2)) :
+              passes == 1 ? gathered : make_layout(gathered, layout_mode(tq, 2))
     LogicalMap(make_layout(layout_mode(tq, 1), Layout(V, vd === :r ? 1 : R), repeats), (R, K))
 end
 
-"""Whether blocks of `V` elements along `vd` of an `R x K` operand tile spread evenly over
-`WG` threads."""
-copy_divides(R, K, V, vd, WG) =
-    (vd === :k ? K % V == 0 : R % V == 0) && (R * K) % V == 0 && (R * K ÷ V) % WG == 0
+"""Whether blocks of `V` elements along `vd` by `gather` along the other dimension of an
+`R x K` operand tile spread evenly over `WG` threads."""
+copy_divides(R, K, V, vd, WG; gather=1) =
+    (vd === :k ? K % V == 0 && R % gather == 0 : R % V == 0 && K % gather == 0) &&
+    (R * K) % (V * gather) == 0 && (R * K ÷ (V * gather)) % WG == 0
 
 """
     copy_width(R, K, Tg, vd, WG, sw) -> Int
@@ -188,23 +193,44 @@ function copy_width(R, K, ::Type{Tg}, vd, WG, sw) where {Tg}
     end
     0
 end
-copy_width(tile, op, ::Type{Tg}, vd) where {Tg} =
-    copy_width(op === :A ? bm(tile) : bn(tile), bk(tile), Tg, vd, wgsize(tile), sharedwidth(tile))
+
+"""
+    copy_shape(R, K, Tg, contiguous, minor, WG, sw) -> (V, vd, gather)
+
+How `WG` threads copy an `R x K` operand tile whose input is contiguous along `contiguous`
+into a shared tile whose minor dimension is `minor`: `V`-element vectors along `vd`, each
+thread `gather`ing that many of them along the other dimension. CuTe partitions one tiled
+copy for both of its tensors; of its thread-value layouts this takes the first that spreads
+evenly over the threads:
+- where the dimensions agree, vectors along both ([`copy_width`](@ref));
+- else vectors along `contiguous` (16 bytes, else 4 elements), gathered along `minor` until
+  a thread holds whole shared storage vectors (`sw` elements) and stores each at once (a
+  typed shared array takes no narrower store): vectorized on both sides of the
+  transposition;
+- else vectors along `minor`, fetched element by element.
+`V = 0` where none spreads.
+"""
+function copy_shape(R, K, ::Type{Tg}, contiguous, minor, WG, sw) where {Tg}
+    minor === contiguous && return (copy_width(R, K, Tg, minor, WG, sw), minor, 1)
+    for V in unique((16 ÷ sizeof(Tg), 4))
+        copy_divides(R, K, V, contiguous, WG; gather=sw) && return (V, contiguous, sw)
+    end
+    (copy_width(R, K, Tg, minor, WG, sw), minor, 1)
+end
 
 """
     operand_copy(tile, op, Tg, destination; order) -> CopyPlan
 
 The copy of a tile's operand `op` into the shared tile `destination` (elements of its (row,
-K) coordinates, affine with one unit stride): blocks of [`copy_width`](@ref) elements along
-the destination's minor dimension, walking the input's contiguous dimension `order` first.
+K) coordinates, affine with one unit stride) by [`copy_shape`](@ref), walking the input's
+contiguous dimension `order` first.
 """
 function operand_copy(tile, op, ::Type{Tg}, destination; order) where {Tg}
     R = op === :A ? bm(tile) : bn(tile); K = bk(tile)
-    vd = first(shared_major(destination))
-    width = copy_width(tile, op, Tg, vd)
-    width == 0 && throw(UnsupportedPlan("the operand tile's copies do not spread over the workgroup"))
-    CopyPlan(tile_copy_ownership(tile, op, width, vd; order), operand_source((R,K)), destination,
-        GlobalLoad(width; alignment_bytes=16, bounds=copy_bounds(isexact(tile))))
+    V, vd, gather = copy_shape(R, K, Tg, order, first(shared_major(destination)), wgsize(tile), sharedwidth(tile))
+    V == 0 && throw(UnsupportedPlan("the operand tile's copies do not spread over the workgroup"))
+    CopyPlan(tile_copy_ownership(tile, op, V, vd; order, gather), operand_source((R,K)), destination,
+        GlobalLoad(V; alignment_bytes=V * sizeof(Tg), bounds=copy_bounds(isexact(tile))))
 end
 
 """
