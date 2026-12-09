@@ -32,7 +32,7 @@ function cpu()
     # padded rows of a fragment's 16-byte row reads hit distinct banks.
     @testset "derived padded tiles read fragment rows without conflicts" begin
         for contract in (MB.StridedOperands(), MB.ScalarOperands()), contiguous in (:r, :k), T in (Float16, Float32)
-            l = MB.shared_tile(contract, 128, 32, contiguous, T)
+            l = MB.shared_tile(contract, 128, 32, contiguous, T, true)
             stride = sizeof(T) * maximum(MB.layout_stride(l))
             @test MB.bank_conflicts([stride * r for r in 0:15], 16) == 1
             # Unpadded rows of 64 or 256 bytes conflict.

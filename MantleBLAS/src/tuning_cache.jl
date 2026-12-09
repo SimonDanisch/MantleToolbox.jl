@@ -67,11 +67,14 @@ function factskey(c)
 end
 
 """The specification `plan` was derived from for `op` (its tile, contract, pipeline and
-traversal with the operation's input layouts), or `nothing` for a plan no specification of
-`op` builds."""
+traversal with the operation's input layouts, padded or not), or `nothing` for a plan no
+specification of `op` builds."""
 function plan_spec(plan::GemmPlan, op::GemmOperation)
-    spec = PlanSpec(plan_tile(plan), atom_contract(mma_atom(plan.matrix)), op.layouts, plan.pipeline, plan.traversal)
-    build(spec, op) === plan ? spec : nothing
+    for padded in (true, false)
+        spec = PlanSpec(plan_tile(plan), atom_contract(mma_atom(plan.matrix)), op.layouts, plan.pipeline, plan.traversal, padded)
+        build(spec, op) === plan && return spec
+    end
+    nothing
 end
 
 function installchoice!(dev,C,A,B,choice::ExecutionChoice)
@@ -140,7 +143,8 @@ function spec_params(spec::PlanSpec)
     Dict{String,Any}("atom" => string(nameof(p.AT)), "atom_params" => collect(p.AT.parameters),
         "tile" => [p.STM, p.STN, p.WM, p.WN, p.KA, p.L], "exact" => p.EXACT, "index" => string(p.I),
         "contract" => string(nameof(typeof(spec.contract))), "spec_layouts" => string.(collect(spec.layouts)),
-        "pipeline" => [q.depth, q.store_stage, q.phases, q.operand_slots],
+        "pipeline" => [q.depth, q.store_stage, q.phases, q.operand_slots], "order" => string(pipeline_order(spec.pipeline)),
+        "padded" => spec.padded,
         "traversal" => [r.group, r.stagger, r.stagger_stride])
 end
 function row_spec(row)
@@ -151,7 +155,8 @@ function row_spec(row)
     depth, store_stage, phases, operand_slots = row["pipeline"]
     group, stagger, stagger_stride = row["traversal"]
     PlanSpec(tile, getfield(contracts, Symbol(row["contract"])), Tuple(Symbol.(row["spec_layouts"])),
-             PipelinePlan(; depth, store_stage, phases, operand_slots), TraversalPlan(; group, stagger, stagger_stride))
+             PipelinePlan(; depth, store_stage, phases, operand_slots, order=Symbol(row["order"])),
+             TraversalPlan(; group, stagger, stagger_stride), row["padded"])
 end
 function element_type(name::AbstractString)
     T = getfield(Base, Symbol(name))

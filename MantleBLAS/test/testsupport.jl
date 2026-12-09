@@ -53,21 +53,25 @@ testtile(AT, STM, STN, WM, WN, KA; exact = true, facts) =
     MB.GemmTile{AT,STM,STN,WM,WN,KA,AT <: MB.Cooperative ? facts.coopmatsubgroup : MB.atom_lanes(AT),exact,Int32}
 
 """The derivation's plan of `tile` on `facts` (layouts by its contract's rule, pipeline by
-[`MB.pipeline_rule`](@ref) from `stages`), for inputs `Ta`, `Tb` of `layouts`."""
+[`MB.pipeline_rule`](@ref) from `stages`, `(depth, store_stage)` in the contract's order),
+for inputs `Ta`, `Tb` of `layouts`."""
 function testplan(tile, facts; Ta = MB.atomof(tile) <: MB.Cooperative ? Float16 : Float32, Tb = Ta, Tc = Float32,
                   layouts = (:r, :k), stages = nothing, contract = nothing, guarded_output = false)
     c = something(contract, MB.atomof(tile) <: MB.OuterProduct ? MB.ScalarOperands() : MB.StridedOperands())
     op = MB.GemmOperation(MB.bm(tile), MB.bn(tile), 4MB.bk(tile), Ta, Tb, Tc, layouts, guarded_output)
-    MB.build(MB.tile_spec(tile, c, op, facts; stages = something(stages, MB.pipeline_defaults(c)), layouts), op)
+    defaults = MB.pipeline_defaults(c)
+    MB.build(MB.tile_spec(tile, c, op, facts; stages = stages === nothing ? defaults : (stages..., defaults[3]), layouts), op)
 end
 
-"""A plan of `tile` with an explicit `pipeline` (`(depth, store_stage, operand_slots)`) and
-tile order: the derivation's layouts for its contract, a pipeline no rule chose."""
+"""A plan of `tile` with an explicit `pipeline` (`(depth, store_stage, operand_slots)`, in
+`order`, by default Tensile's, the order these plans were written for) and tile order: the
+derivation's padded layouts for its contract, a pipeline no rule chose."""
 testplan(tile, pipeline::Tuple; Ta = MB.atomof(tile) <: MB.Cooperative ? Float16 : Float32, Tb = Ta, layouts = (:r, :k),
-         contract = MB.atomof(tile) <: MB.OuterProduct ? MB.ScalarOperands() : MB.StridedOperands(), group = 8, stagger = 0) =
+         contract = MB.atomof(tile) <: MB.OuterProduct ? MB.ScalarOperands() : MB.StridedOperands(), group = 8, stagger = 0,
+         order = :tensile) =
     MB.derived_plan(tile, contract, Val(layouts), Ta, Tb,
-        MB.PipelinePlan(; depth = pipeline[1], store_stage = pipeline[2], phases = MB.params(tile).KA, operand_slots = pipeline[3]),
-        MB.TraversalPlan(; group, stagger, stagger_stride = stagger == 0 ? 0 : 256))
+        MB.PipelinePlan(; depth = pipeline[1], store_stage = pipeline[2], phases = MB.params(tile).KA, operand_slots = pipeline[3], order),
+        MB.TraversalPlan(; group, stagger, stagger_stride = stagger == 0 ? 0 : 256), Val(true))
 
 """Tensile's WMMA solutions with mapped operands, the plans `reference_plan` built before the
 derivation: K16 (solution 55) or K32 (99) through one buffer, K32 through two (71); one

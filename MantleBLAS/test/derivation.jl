@@ -13,28 +13,33 @@ function cpu()
     caps = recordedcaps()
     shapes = ((1024,1024,1024), (2048,2048,2048), (4096,4096,4096), (4096,4096,256), (1024,1024,4096))
 
-    # Before the derivation, a Vulkan device with opaque cooperative matrices ran Config
-    # kernels: defaultplans refused it Tensile's K32 plan (no mapped loads, no scheduling
-    # barrier). It now gets the K32 tile with shared tiles an opaque fragment loads: each
-    # operand's minor dimension its input's, rows padded by 128 bits (IREE), no swizzle.
-    # Its operand fragments load at their phase into one slot: a slot per phase kept two
-    # phases' fragments live, 311 VGPRs before scheduling and 57 spilled on RADV, at 47-72%
-    # of rocBLAS (2026-12-09, before ae0710b1).
-    @testset "opaque matrices without a scheduling barrier: padded affine tiles, one slot" begin
+    # IREE's SPIR-V cooperative-matrix config and pipeline (out/mantleblas/derive/iree-rules.md
+    # 1.3-1.9, 2.2-2.4, 3.1, 3.7, 5.1): 4 subgroups, K two intrinsics deep, the M x N tiles
+    # per subgroup of the problem's size class (16 large, 8 medium), not adjusted to the
+    # cores; two buffers (depth 1, store stage 0) in the MLIR pipeliner's order; workgroups
+    # in C's order. Shared tiles keep each input's minor dimension, rows padded by 128 bits.
+    # A phase's fragments load at the phase into one slot: two slots kept 311 VGPRs live
+    # before scheduling and spilled 57 on RADV for the 128x128 tile. Before (ae0710b1): one
+    # buffer, 16 tiles at every size and tile order 2, chosen by measurement.
+    @testset "opaque matrices: IREE's cooperative-matrix tile and pipeline" begin
         for name in (:hp, :legion), shape in shapes
             plan = selected(caps[name], shape...).config
             @test plan isa MB.GemmPlan
             @test !MB.mapped_matrix(plan)
             @test MB.atom_contract(MB.mma_atom(plan.matrix)) === MB.StridedOperands()
             p = MB.params(MB.plan_tile(plan))
-            @test (p.AT, p.STM, p.STN, p.WM, p.WN, p.KA, p.L, p.EXACT) == (MB.Coop, 4, 4, 2, 2, 2, 32, true)
-            @test plan.copy_a.destination === MB.Layout((128, 32), (1, 128 + 8))
+            large = MB.gemm_size(shape...) === :large
+            @test (p.AT, p.STM, p.STN, p.WM, p.WN, p.KA, p.L, p.EXACT) == (MB.Coop, large ? 4 : 2, 4, 2, 2, 2, 32, true)
+            R = MB.bm(MB.plan_tile(plan))
+            @test plan.copy_a.destination === MB.Layout((R, 32), (1, R + 8))
             @test plan.copy_b.destination === MB.Layout((128, 32), (32 + 8, 1))
-            @test MB.pipeline_params(plan.pipeline) == (depth = 1, store_stage = 1, phases = 2, operand_slots = 1)
+            @test MB.pipeline_params(plan.pipeline) == (depth = 1, store_stage = 0, phases = 2, operand_slots = 1)
+            @test MB.pipeline_order(plan.pipeline) === :pipeliner && MB.plan_buffers(plan) == 2
+            @test MB.traversal_params(plan.traversal) == (group = 1, stagger = 0, stagger_stride = 0)
         end
         # Transposed inputs: the minor dimensions follow them, so the copies stay 16 bytes wide.
         plan = selected(caps.hp, 1024, 1024, 1024; a = rowmajor(Float16, (1024, 1024)), b = rowmajor(Float16, (1024, 1024))).config
-        @test plan.copy_a.destination === MB.Layout((128, 32), (32 + 8, 1))
+        @test plan.copy_a.destination === MB.Layout((64, 32), (32 + 8, 1))
         @test plan.copy_b.destination === MB.Layout((128, 32), (1, 128 + 8))
         @test MB.copy_width(plan.copy_a) == MB.copy_width(plan.copy_b) == 8
         # The padded rows read one 16x16 fragment's 16-byte rows without bank conflicts.
@@ -44,9 +49,9 @@ function cpu()
         end
     end
 
-    # Tensile's K32 solution with one operand slot behind its scheduling barrier: the plan
-    # ROCm ran before the derivation (reference_plan(depth=32, group=2, stagger=0)), its
-    # paired A and padded B tiles literally.
+    # Tensile's K32 solution 99 with one operand slot behind its scheduling barrier: its paired
+    # A and padded B tiles literally, its one buffer, ScheduleIterAlg 3, WorkGroupMapping 8 and
+    # StaggerU 32 (iree-rules.md 3.3, 5.3); its two-buffer alternative is solution 71.
     @testset "known register layout with a scheduling barrier: Tensile's K32 one-slot plan" begin
         for shape in shapes
             plan = selected(caps.rocm, shape...).config
@@ -54,9 +59,13 @@ function cpu()
             @test plan.copy_a.destination === MB.Layout(((4,16,2),(2,16)), ((1024,2,32),(1,64)))
             @test plan.copy_b.destination === MB.compose_layout(MB.BlockPad(64,8), MB.Layout((128,32),(32,1)))
             @test MB.pipeline_params(plan.pipeline) == (depth = 1, store_stage = 1, phases = 2, operand_slots = 1)
-            @test MB.traversal_params(plan.traversal) == (group = 2, stagger = 0, stagger_stride = 0)
+            @test MB.pipeline_order(plan.pipeline) === :tensile
+            @test MB.traversal_params(plan.traversal) == (group = 8, stagger = 32, stagger_stride = 256)
             @test MB.plan_storage(plan) == (4096, 4608)
         end
+        two = filter(p -> MB.mapped_matrix(p) && MB.plan_buffers(p) == 2,
+                     MB.derive(MB.GemmOperation(4096, 4096, 4096, Float16, Float16, Float32, (:r, :k), false), caps.rocm))
+        @test MB.traversal_params(only(two).traversal) == (group = 1, stagger = 0, stagger_stride = 0)
         # Without the barrier the same layouts load one phase ahead (Tensile's PrefetchLocalRead=1).
         unbarred = DeviceCaps(caps.rocm; scheduling_barrier = false)
         plan = selected(unbarred, 4096, 4096, 4096).config
@@ -97,11 +106,29 @@ function cpu()
 
     @testset "IREE's MMA schedule rules" begin
         # Large-GEMM seeds over a 16x16x16 intrinsic: 2x2 subgroups of 4x4 tiles, K 32.
-        s = MB.optimal_schedule((4096, 4096, 4096), (16, 16, 16), MB.MMASeeds(4, 16, 32))
+        s = MB.optimal_schedule((4096, 4096, 4096), (16, 16, 16), MB.matrix_seeds((4096, 4096, 4096)))
         @test (s.m_subgroups, s.n_subgroups, s.m_tiles, s.n_tiles, s.k_tiles) == (2, 2, 4, 4, 2)
-        # The seeds halve until the workgroups fill the cores, except for small GEMMs.
-        @test MB.adjust_seeds(MB.MMASeeds(4, 16, 32), (512, 512, 512), (16, 16, 16), 40).tiles == 4
-        @test MB.adjust_seeds(MB.MMASeeds(4, 16, 32), (512, 512, 512), (16, 16, 16), 0).tiles == 16
+        # Medium: 2x4 tiles; the seeds by size class with the SPIR-V path's subgroups and K tiles.
+        s = MB.optimal_schedule((1024, 1024, 1024), (16, 16, 16), MB.matrix_seeds((1024, 1024, 1024)))
+        @test (s.m_subgroups, s.n_subgroups, s.m_tiles, s.n_tiles, s.k_tiles) == (2, 2, 2, 4, 2)
+        @test MB.matrix_seeds((1, 1, 1)) == MB.MMASeeds(4, 2, 2, 0)
+        # K elements, where given, take precedence over the K tile count.
+        @test MB.optimal_schedule((4096, 4096, 4096), (16, 16, 16), MB.MMASeeds(4, 16, 2, 64)).k_tiles == 4
+        # Register tiles' seeds halve until the workgroups fill the cores, except for small GEMMs.
+        @test MB.adjust_seeds(MB.MMASeeds(4, 16, 0, 32), (512, 512, 512), (16, 16, 16), 40).tiles == 4
+        @test MB.adjust_seeds(MB.MMASeeds(4, 16, 0, 32), (512, 512, 512), (16, 16, 16), 0).tiles == 16
+        # Padding only where the padded buffers fit (GPUReduceBankConflicts): a 64x128x128
+        # fp16 tile fills 48 KiB unpadded and runs without pipelining, unpadded there.
+        tile = MB.GemmTile{MB.Coop,2,4,2,2,8,32,true,Int32}
+        for (facts, pads) in ((caps.legion, false), (caps.hp, true))
+            pipeline, padded = MB.pipeline_rule(MB.StridedOperands(), tile, (:k, :k), facts, 4096)
+            @test MB.pipeline_params(pipeline).depth == 0 && padded == pads
+        end
+        # The MLIR pipeliner's schedules hold for one buffer and for rings.
+        for buffers in 1:3, phases in (1, 2, 4), slots in unique((1, phases))
+            @test MB.pipeliner_schedule(; buffers, phases, rows = 2, columns = 3, copies_a = 2, copies_b = 1,
+                                        operand_slots = slots) isa MB.PipelineSchedule
+        end
         @test MB.gemm_size(1, 1, 1) === :small && MB.gemm_size(4096, 4096, 4096) === :large
         @test MB.padded_problem((1000, 999, 77)) == (1024, 1024, 96)
         @test MB.padded_problem((20, 129, 33)) == (20, 256, 64)
@@ -112,9 +139,9 @@ function cpu()
         @test MB.multibuffer_bytes(100, 0, 0) == 100 && MB.multibuffer_bytes(100, 1, 1) == 100 &&
               MB.multibuffer_bytes(100, 1, 0) == 200 && MB.multibuffer_bytes(100, 2, 1) == 200
         # The numeric shared extent is the derived layout's cosize.
-        for contract in (MB.StridedOperands(), MB.ScalarOperands()), contiguous in (:r, :k), T in (Float16, Float32)
-            @test MB.shared_tile_elements(contract, 128, 32, contiguous, T) ==
-                  MB.storage_extent(MB.shared_tile(contract, 128, 32, contiguous, T))
+        for contract in (MB.StridedOperands(), MB.ScalarOperands()), contiguous in (:r, :k), T in (Float16, Float32), padded in (true, false)
+            @test MB.shared_tile_elements(contract, 128, 32, contiguous, T, padded) ==
+                  MB.storage_extent(MB.shared_tile(contract, 128, 32, contiguous, T, padded))
         end
     end
 
@@ -133,11 +160,29 @@ end
 # products read (relative error 0.37 for this register tile on llvmpipe).
 function gpu(d)
     facts = Mantle.caps(d)
+    # The MLIR pipeliner's order (products, then the copies of the tile ahead) through one
+    # buffer and through rings, every tile count from one through four.
+    @testset "the pipeliner's order computes the product" begin
+        L = MB.register_lanes(facts)
+        tile = testtile(MB.register_atom(L), 2, 2, 1, 1, 16; facts)
+        for (depth, store) in ((1, 1), (1, 0), (2, 0)), slots in (1, 16)
+            plan = testplan(tile, (depth, store, slots); order = :pipeliner)
+            fits(plan, facts) || continue
+            for tiles in 1:4
+                M, N, K = MB.bm(tile), MB.bn(tile), tiles * MB.bk(tile)
+                Ah = rand(Float32, M, K) .- 0.5f0; Bh = rand(Float32, K, N) .- 0.5f0
+                A = Mantle.devicearray(d, Ah); B = Mantle.devicearray(d, Bh); C = Mantle.devicearray(d, zeros(Float32, M, N))
+                gemm!(C, A, B; ranking = (ExecutionChoice(plan, 1),)); KI.synchronize(d)
+                ref = Float64.(Ah) * Float64.(Bh)
+                @test maximum(abs.(Float64.(Array(C)) .- ref)) / maximum(abs.(ref)) < 1e-5
+            end
+        end
+    end
     @testset "a slot per phase keeps each phase's fragments" begin
         L = MB.register_lanes(facts); AT = MB.register_atom(L)
         tile = MB.GemmTile{AT,2,2,2,2,16,L,true,Int32}
-        pipeline = MB.PipelinePlan(; depth = 1, store_stage = 1, phases = 16, operand_slots = 16)
-        plan = MB.derived_plan(tile, MB.ScalarOperands(), Val((:r, :k)), Float32, Float32, pipeline, MB.TraversalPlan(group = 8))
+        pipeline = MB.PipelinePlan(; depth = 1, store_stage = 1, phases = 16, operand_slots = 16, order = :tensile)
+        plan = MB.derived_plan(tile, MB.ScalarOperands(), Val((:r, :k)), Float32, Float32, pipeline, MB.TraversalPlan(group = 8), Val(true))
         M, N, K = MB.bm(tile), MB.bn(tile), 4MB.bk(tile)
         Ah = rand(Float32, M, K) .- 0.5f0; Bh = rand(Float32, K, N) .- 0.5f0
         A = Mantle.devicearray(d, Ah); B = Mantle.devicearray(d, Bh); C = Mantle.devicearray(d, zeros(Float32, M, N))

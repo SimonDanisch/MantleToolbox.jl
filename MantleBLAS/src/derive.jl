@@ -44,59 +44,63 @@ alignment offset), the only conflict reduction an affine opaque fragment load al
 padding_elements(::Type{T}) where {T} = 128 ÷ (8 * sizeof(T))
 
 """
-    shared_tile(contract, extent, depth, contiguous, T) -> Layout
+    shared_tile(contract, extent, depth, contiguous, T, padded) -> Layout
 
 The shared tile, in elements of its (row, K) coordinates, of an operand with `extent` rows
-(M or N) and `depth` K, derived from the copy atoms on both of its sides, as CuTe selects
-a shared layout atom by the operand's major mode (`ss_smem_selector`,
-builders/sm90_common.inl):
+(M or N) and `depth` K:
 
-- global to shared: 16-byte vectors along the input's contiguous dimension `contiguous`
-  (`:r` or `:k`) stay whole only along the shared tile's minor dimension;
-- shared to operand, by the operand atom's contract: [`StridedOperands`](@ref) load one
-  row- or column-major block with one stride, so the minor dimension is the input's and
-  the other stride is the minor extent plus [`padding_elements`](@ref) (no swizzle: an
-  opaque load has no per-element address); [`ScalarOperands`](@ref) read vectors along M
-  and N, so the minor dimension is the rows' (CUTLASS SIMT's MN-major tiles), padded alike.
+- [`StridedOperands`](@ref): IREE's promotion of the operand's tile (SPIRVTileAndPromote.cpp
+  83-103, `allocateWorkgroupMemory`, Utils/GPUUtils.cpp 236-266): a workgroup allocation of
+  the tile's shape with the identity layout, so its minor dimension is the input's
+  `contiguous` one (`:r` or `:k`). The cooperative load of a fragment reads it row-major
+  where that is K and column-major (transposed) where it is the rows (MLIR VectorToGPU
+  `isFirstResultLastMapDimension`, VectorToGPU.cpp 410-450; GPUToSPIRV/WmmaOpsToSPIRV.cpp
+  386-388);
+- [`ScalarOperands`](@ref) read vectors along M and N, so the minor dimension is the rows'
+  (CUTLASS SIMT's MN-major tiles).
+
+`padded`: the minor dimension padded by [`padding_elements`](@ref), IREE's
+GPUReduceBankConflicts (Common/GPU/GPUReduceBankConflicts.cpp 40-80), which pads where the
+padded buffers fit the shared memory (170-186; [`pipeline_rule`](@ref)).
 
 A K-minor A tile for an M-contiguous input (8-byte vectors along M, eight gathered into
 each 16-byte K vector) turned RADV's 16 single 16-bit reads per A fragment into four 8-byte
 ones, and ran 9-13% slower on gfx1151 (1024^3 20.9 against 22.9 TFLOPS, 1024x1024x4096
-22.5 against 24.9; 2026-12-09): those reads do not limit that loop.
+22.5 against 24.9; 2026-12-09).
 """
-function shared_tile(::StridedOperands, extent, depth, contiguous, ::Type{T}) where {T}
-    pad = padding_elements(T)
+function shared_tile(::StridedOperands, extent, depth, contiguous, ::Type{T}, padded::Bool) where {T}
+    pad = padded ? padding_elements(T) : 0
     contiguous === :r ? Layout((extent, depth), (1, extent + pad)) : Layout((extent, depth), (depth + pad, 1))
 end
-shared_tile(::ScalarOperands, extent, depth, contiguous, ::Type{T}) where {T} =
-    Layout((extent, depth), (1, extent + padding_elements(T)))
+shared_tile(::ScalarOperands, extent, depth, contiguous, ::Type{T}, padded::Bool) where {T} =
+    Layout((extent, depth), (1, extent + (padded ? padding_elements(T) : 0)))
 """The shared tile's minor dimension for an input whose contiguous dimension is `contiguous`."""
 shared_minor(::StridedOperands, contiguous) = contiguous
 shared_minor(::ScalarOperands, contiguous) = :r
 
 """Elements the shared tile of [`shared_tile`](@ref) spans, its cosize: rows of the minor
-extent, padded between them."""
-function shared_tile_elements(contract, extent, depth, contiguous, ::Type{T}) where {T}
-    pad = padding_elements(T)
+extent, padded between them where `padded`."""
+function shared_tile_elements(contract, extent, depth, contiguous, ::Type{T}, padded::Bool) where {T}
+    pad = padded ? padding_elements(T) : 0
     shared_minor(contract, contiguous) === :r ? depth * (extent + pad) - pad : extent * (depth + pad) - pad
 end
 """Shared bytes one buffer of a tile's operands takes, by the layout rule."""
-shared_tile_bytes(contract, tile, layouts) = (T = stagingtype(tile);
-    (shared_tile_elements(contract, bm(tile), bk(tile), layouts[1], T) +
-     shared_tile_elements(contract, bn(tile), bk(tile), layouts[2], T)) * sizeof(T))
+shared_tile_bytes(contract, tile, layouts, padded::Bool) = (T = stagingtype(tile);
+    (shared_tile_elements(contract, bm(tile), bk(tile), layouts[1], T, padded) +
+     shared_tile_elements(contract, bn(tile), bk(tile), layouts[2], T, padded)) * sizeof(T))
 
 """
-    copy_plan(tile, contract, layouts, inputs) -> (copy_a, copy_b)
+    copy_plan(tile, contract, layouts, inputs, padded) -> (copy_a, copy_b)
 
 The copies of a strided or register-tile plan: each operand's shared tile by
 [`shared_tile`](@ref), its copy walking the input's contiguous dimension first in 16-byte
 vectors ([`operand_copy`](@ref)), the repetitions addressed by Tensile's rule
 ([`global_read_offsets`](@ref)).
 """
-function copy_plan(tile, contract, layouts, inputs)
+function copy_plan(tile, contract, layouts, inputs, padded::Bool)
     T = stagingtype(tile)
-    da = shared_tile(contract, bm(tile), bk(tile), layouts[1], T)
-    db = shared_tile(contract, bn(tile), bk(tile), layouts[2], T)
+    da = shared_tile(contract, bm(tile), bk(tile), layouts[1], T, padded)
+    db = shared_tile(contract, bn(tile), bk(tile), layouts[2], T, padded)
     global_read_offsets((operand_copy(tile, :A, inputs[1], da; order=layouts[1]),
                          operand_copy(tile, :B, inputs[2], db; order=layouts[2])), sharedwidth(tile))
 end
@@ -164,19 +168,20 @@ known_layout_mma(tile) = TiledMMA(MatrixAtom(Coop; transposed=true, contract=Map
     subgroups=(2,2), atoms=(4,4,params(tile).KA), permutation=(known_layout_rows(), known_layout_columns()))
 
 """
-    build_plan(tile, contract, layouts, inputs, pipeline, traversal) -> GemmPlan
+    build_plan(tile, contract, layouts, inputs, pipeline, traversal, padded) -> GemmPlan
 
-The plan of a derived tile: its copies and shared layouts by the contract's layout rule,
-its tiled MMA, pipeline and traversal. Mapped operands take Tensile's known layouts and
-place two buffers at Tensile's pointer-swap offsets.
+The plan of a derived tile: its copies and shared layouts by the contract's layout rule
+(`padded` by [`shared_tile`](@ref)'s rule), its tiled MMA, pipeline and traversal. Mapped
+operands take Tensile's known layouts and place two buffers at Tensile's pointer-swap
+offsets.
 """
-function build_plan(tile, contract::Union{StridedOperands,ScalarOperands}, layouts, inputs, pipeline, traversal)
-    a, b = copy_plan(tile, contract, layouts, inputs)
+function build_plan(tile, contract::Union{StridedOperands,ScalarOperands}, layouts, inputs, pipeline, traversal, padded)
+    a, b = copy_plan(tile, contract, layouts, inputs, padded)
     p = params(tile)
     mma = TiledMMA(MatrixAtom(p.AT; contract); subgroups=(p.WM,p.WN), atoms=(p.STM,p.STN,p.KA))
     GemmPlan(tile, a, b; matrix=mma, pipeline, traversal)
 end
-function build_plan(tile, ::MappedOperands, layouts, inputs, pipeline, traversal)
+function build_plan(tile, ::MappedOperands, layouts, inputs, pipeline, traversal, padded)
     a, b = known_layout_copies(tile)
     extents = (storage_extent(a.destination), storage_extent(b.destination))
     buffers = shared_buffers(pipeline)
@@ -186,41 +191,55 @@ function build_plan(tile, ::MappedOperands, layouts, inputs, pipeline, traversal
 end
 # The layout algebra derives a plan once per specification, when this method specializes;
 # calls return it as a constant.
-@generated derived_plan(::Type{T}, ::C, ::Val{L}, ::Type{Ta}, ::Type{Tb}, ::P, ::R) where {T,C,L,Ta,Tb,P,R} =
-    build_plan(T, C.instance, L, (Ta, Tb), P.instance, R.instance)
+@generated derived_plan(::Type{T}, ::C, ::Val{L}, ::Type{Ta}, ::Type{Tb}, ::P, ::R, ::Val{D}) where {T,C,L,Ta,Tb,P,R,D} =
+    build_plan(T, C.instance, L, (Ta, Tb), P.instance, R.instance, D)
 
-# ── schedule (pipeline depth, store stage, operand slots) ─────────────────────
+# ── schedule (pipeline depth, store stage, order, operand slots) ──────────────
 
-"""The software pipelining a tile starts from, as (depth, store stage). Matrix tiles take the
-pipeline of the Tensile solution their seeds are ([`matrix_seeds`](@ref): solution 99, MT
-128x128, DepthU 32): PrefetchGlobalRead=1 with 1LDSBuffer, the next tile in registers and
-one shared buffer, (1, 1), whatever the operand contract. Register tiles take IREE's SIMT
-default, the same (1, 1) (SPIRV/KernelConfig.h 28-29). IREE's cooperative-matrix default,
-two buffers (1, 0) (KernelConfig.h 31-32), is the other store stage every derivation also
-yields ([`other_stage`](@ref)): with one operand slot it ran the 128x128 tile 67-92% of
-rocBLAS on RADV gfx1151 where one buffer ran 77-100%, and within 3% of it on NVIDIA through
-Vulkan."""
-pipeline_defaults(::OperandContract) = (1, 1)
+"""
+    pipeline_defaults(contract) -> (depth, store_stage, order)
+
+The software pipelining a tile starts from, in the terms of the reference its contract
+follows:
+- opaque matrix fragments, IREE's cooperative-matrix pipeline: depth 1 with store stage 0
+  (`defaultCoopMatrixSoftwarePipelineDepth/StoreStage`, SPIRV/KernelConfig.h 31-32; the AMD
+  and NVIDIA configurations keep them, AMDConfig.cpp 25-26), two buffers
+  (`GPUMultiBufferingPass{pipelineDepth + 1}`, SPIRV/Passes.cpp 424-427), in the MLIR
+  pipeliner's order (473-482);
+- register tiles, IREE's SIMT matmul pipeline: depth 1 with store stage 1
+  (`defaultSimtSoftwarePipelineDepth/StoreStage`, KernelConfig.h 28-29), one buffer, in the
+  pipeliner's order (SPIRV/Passes.cpp 485-561);
+- known register layouts, Tensile's WMMA solution 99 (strixhalo_Cijk_Ailk_Bljk_HHS_BH.yaml):
+  PrefetchGlobalRead 1 with 1LDSBuffer, one buffer, ScheduleIterAlg 3.
+"""
+pipeline_defaults(::StridedOperands) = (1, 0, :pipeliner)
+pipeline_defaults(::ScalarOperands) = (1, 1, :pipeliner)
+pipeline_defaults(::MappedOperands) = (1, 1, :tensile)
 
 """IREE's shared memory use of a pipeline: `getMultiBufferMemoryUsage` (KernelConfig.cpp
 492-498) of one buffer's `bytes`."""
 multibuffer_bytes(bytes, depth, store_stage) = depth == 0 ? bytes : bytes * (store_stage == 1 ? depth : depth + 1)
 
 """
-    pipeline_rule(contract, tile, layouts, facts, K; stages = pipeline_defaults(contract)) -> PipelinePlan
+    pipeline_rule(contract, tile, layouts, facts, K; stages = pipeline_defaults(contract)) -> (PipelinePlan, padded)
 
-The K loop of a tile. Depth and store stage start from `stages` and fit the shared budget:
+The K loop of a tile and whether its shared tiles are padded. Depth, store stage and order
+start from `stages` and fit the shared budget:
 - a guarded tile copies each tile before it multiplies it (depth 0): its edge copies lower
   only that way (Tensile's tail loop runs after the unrolled loop);
 - no pipelining where the K loop folds away: a cooperative-matrix tile one atom deep
   (KernelConfig.cpp 1033-1039), a SIMT tile spanning K one buffer (577-584);
-- the depth decreases until the buffers, and an inexact tile's epilogue scratch, fit
-  `sharedbudget` (KernelConfig.cpp 1044-1055, 594-612).
+- the depth decreases until the padded buffers (`getTileBytes`, which counts the padding,
+  482-490), and an inexact tile's epilogue scratch, fit `sharedbudget` (KernelConfig.cpp
+  1044-1055, 594-612);
+- the tiles are padded where the padded buffers then fit, else not (GPUReduceBankConflicts
+  skips its padding when it would overflow the shared memory, GPUReduceBankConflicts.cpp
+  170-186).
 Operand slots by [`operand_slots`](@ref); schedules without one-tile register prefetch give
 each phase its slot.
 """
 function pipeline_rule(contract, tile, layouts, facts, K; stages=pipeline_defaults(contract))
-    depth, store = stages
+    depth, store, order = stages
     ka = params(tile).KA
     if !isexact(tile)
         depth = 0
@@ -229,26 +248,29 @@ function pipeline_rule(contract, tile, layouts, facts, K; stages=pipeline_defaul
     elseif ka <= 1
         depth = 0
     end
-    bytes = known_or_rule_bytes(contract, tile, layouts)
+    bytes = known_or_rule_bytes(contract, tile, layouts, true)
     scratch = scratch_bytes(tile)
     while depth > 0 && multibuffer_bytes(bytes, depth, store) + scratch > facts.sharedbudget
         depth -= 1
     end
+    padded = multibuffer_bytes(bytes, depth, store) + scratch <= facts.sharedbudget
     # PrefetchGlobalRead=2 (depth 2 through two buffers) and depth 0 give each phase its slot.
     prefetching = depth >= 1 && !(depth == 2 && store == 1)
-    PipelinePlan(; depth, store_stage=store, phases=ka, operand_slots=prefetching ? operand_slots(contract, ka, facts) : ka)
+    pipeline = PipelinePlan(; depth, store_stage=store, phases=ka,
+                            operand_slots=prefetching ? operand_slots(contract, ka, facts) : ka, order)
+    pipeline, padded
 end
 
 """
     operand_slots(contract, phases, facts) -> Int
 
 The register slots a prefetching K tile's `phases` keep operand fragments in:
-- opaque fragments, IREE's cooperative-matrix pipeline: each phase's fragments load right
-  before its products, one slot, and the device compiler schedules them (IREE unrolls the K
-  tile and places no local-read prefetch or scheduling barrier;
-  SPIRVCooperativeMatrixVectorize, SPIRV/Passes.cpp 395-483). Two slots kept two phases of
-  fragments live: 311 VGPRs before scheduling and 57 spilled on RADV gfx1151 for the 128x128
-  tile, where one slot needs 249 and none spill;
+- opaque fragments: each phase's fragments load right before its products, one slot.
+  IREE's unrolling (SPIRVTileAndVectorizeToCooperativeOps.cpp 271-279, 445-451) emits every
+  fragment load of the K tile ahead of its products and leaves their order to the device
+  compiler, which no scheduling barrier constrains; one slot is that program in load order,
+  where all loads first kept 311 VGPRs live before scheduling and spilled 57 on RADV gfx1151
+  for the 128x128 tile;
 - known register layouts and register tiles, Tensile: solution 99's one slot behind its
   scheduling barrier where the facts have one, else PrefetchLocalRead=1, the next phase's
   fragments loaded during the current phase's products (min(PLR+1, LoopIters) buffers,
@@ -257,8 +279,8 @@ The register slots a prefetching K tile's `phases` keep operand fragments in:
 """
 operand_slots(::StridedOperands, phases, facts) = 1
 operand_slots(::Union{MappedOperands,ScalarOperands}, phases, facts) = facts.scheduling_barrier ? 1 : phases
-known_or_rule_bytes(contract, tile, layouts) = shared_tile_bytes(contract, tile, layouts)
-known_or_rule_bytes(::MappedOperands, tile, layouts) = known_layout_bytes(tile)
+known_or_rule_bytes(contract, tile, layouts, padded) = shared_tile_bytes(contract, tile, layouts, padded)
+known_or_rule_bytes(::MappedOperands, tile, layouts, padded) = known_layout_bytes(tile)
 # The layout algebra builds the known layouts once per tile.
 @generated known_layout_bytes(::Type{T}) where {T} =
     (c = known_layout_copies(T); (storage_extent(c[1].destination) + storage_extent(c[2].destination)) * sizeof(stagingtype(T)))
@@ -266,20 +288,33 @@ known_or_rule_bytes(::MappedOperands, tile, layouts) = known_layout_bytes(tile)
 # ── tile (IREE's MMA schedule; Tensile's solution parameters) ────────────────
 
 """IREE's MMA heuristic seeds (Common/GPU/GPUHeuristics.h 79-90): subgroups per workgroup,
-M x N intrinsic tiles per subgroup, K elements per subgroup."""
+M x N intrinsic tiles per subgroup, K intrinsic tiles per subgroup and K elements per
+subgroup, the elements taking precedence where not zero (`getBestKTileSizes`,
+GPUHeuristics.cpp 359-407)."""
 struct MMASeeds
     subgroups::Int
     tiles::Int
+    k_tiles::Int
     k_elements::Int
 end
-"""The seeds of a matrix atom: IREE's default seeds for large GEMMs ("Default seeds (CDNA
-and other architectures)", Dialect/GPU/TargetUtils/KnownTargets.cpp 1576-1582: 4 subgroups,
-16 tiles, `kCacheLineSizeBits / 2` = 512 bits of K), which are Tensile's WMMA solution 99:
-four waves of 4x4 16x16 tiles, DepthU 32 halves."""
-matrix_seeds(::Type{Ta}) where {Ta} = MMASeeds(4, 16, 512 ÷ (8 * sizeof(Ta)))
+"""
+    matrix_seeds(problem) -> MMASeeds
+
+The seeds of an opaque matrix tile for a problem (M, N, K), IREE's SPIR-V
+cooperative-matrix config (SPIRV/KernelConfig.cpp 970-971): 4 subgroups and
+`numKTilesPerSubgroup` = 2 K tiles (KernelConfig.cpp 42), the values both vendor configs
+pass (AMDConfig.cpp 28, NVIDIAConfig.cpp 22). Their M x N tiles per subgroup are per vendor
+(8 and 4); these take IREE's target-independent ones by the problem's arithmetic intensity
+class ([`gemm_size`](@ref); `kDefaultSeeds`, Dialect/GPU/TargetUtils/KnownTargets.cpp
+1574-1582): 2 small, 8 medium, 16 large and very large.
+"""
+function matrix_seeds(problem)
+    size = gemm_size(problem...)
+    MMASeeds(4, size === :small ? 2 : size === :medium ? 8 : 16, 2, 0)
+end
 """The seeds of a register tile: Tensile's SGEMM solution parameters, four waves of an 8x8
 ThreadTile (2x2 atoms of 4x4) and DepthU 16 (512 bits of fp32, IREE's same K seed)."""
-register_seeds() = MMASeeds(4, 4, 512 ÷ 32)
+register_seeds() = MMASeeds(4, 4, 0, 512 ÷ 32)
 
 """An IREE MMA schedule (GPUHeuristics.h `GPUMMASchedule`) of one M, N and K dimension:
 the intrinsic, subgroups along M and N, intrinsic tiles per subgroup along M and N, and
@@ -350,7 +385,7 @@ function adjust_seeds(seeds::MMASeeds, problem, intrinsic, cores)
     while workgroups(tiles) < cores && tiles > 1
         tiles ÷= 2
     end
-    MMASeeds(seeds.subgroups, tiles, seeds.k_elements)
+    MMASeeds(seeds.subgroups, tiles, seeds.k_tiles, seeds.k_elements)
 end
 
 # IREE's `distributeTilesUsingGCD` (GPUHeuristics.cpp 412-421): (distributed, total left, budget left).
@@ -395,7 +430,7 @@ function optimal_schedule(problem, intrinsic, seeds::MMASeeds)
         end
     end
     ktotal = cld(K, intrinsic[3])
-    best = seeds.k_elements > 0 ? cld(seeds.k_elements, intrinsic[3]) : 1
+    best = seeds.k_elements > 0 ? cld(seeds.k_elements, intrinsic[3]) : seeds.k_tiles
     MMASchedule(intrinsic, ms, ns, mt, nt, gcd(ktotal, best))
 end
 
@@ -429,34 +464,44 @@ padded_problem(problem) = map(d -> d > 128 ? cld(d, 128) * 128 : d > 32 ? cld(d,
 schedule_tile(s::MMASchedule, ::Type{AT}, L, exact::Bool) where {AT} =
     GemmTile{AT,s.m_tiles,s.n_tiles,s.m_subgroups,s.n_subgroups,s.k_tiles,L,exact,Int32}
 
-"""Whether a schedule is one MantleBLAS lowers on these facts (IREE's `isValidMMASchedule`,
-GPUHeuristics.cpp 204-233, with this generator's distribution, and the shared limit of
-`deduceMMASchedule`, 1023-1042): aligned to the problem where `aligned`, each operand's
-16-byte copies or storage vectors spread over the workgroup's threads, the workgroup within
-the device's limit, the operands and a guarded matrix tile's epilogue scratch within
-`sharedbudget`. `T` is the staging type, `scratch` the scratch bytes per subgroup."""
+"""Whether a schedule is valid on these facts:
+- IREE's `isValidMMASchedule` (GPUHeuristics.cpp 204-233): aligned to the problem where
+  `aligned`; each operand's extent along its contiguous dimension, in 128-bit vectors of
+  the second input's type, a multiple or a divisor of the workgroup's threads;
+- IREE's shared limit of `deduceMMASchedule` (1023-1042, `calculateOperandsSharedMemoryUsedInBytes`
+  73-106): the operand tiles, unpadded, and a guarded matrix tile's epilogue scratch within
+  `sharedbudget` (the padding is decided with the pipeline, [`pipeline_rule`](@ref));
+- this generator's lowering: each operand's 16-byte copies or storage vectors spread evenly
+  over the workgroup's threads, the workgroup within the device's limit.
+`T` is the staging type, `scratch` the scratch bytes per subgroup."""
 function valid_schedule(s::MMASchedule, problem, L, contract, layouts, inputs, ::Type{T}, scratch, facts, aligned::Bool) where {T}
     M, N, K = problem
     aligned && !(M % schedule_m(s) == 0 && N % schedule_n(s) == 0 && K % schedule_k(s) == 0) && return false
     WG = s.m_subgroups * s.n_subgroups * L; BK = schedule_k(s); sw = 16 ÷ sizeof(T)
     WG <= facts.workgrouplimit || return false
     rows = (schedule_m(s), schedule_n(s))
+    elements = 16 ÷ sizeof(inputs[2])
     for (R, contiguous, Tg) in zip(rows, layouts, inputs)
+        vectors = (contiguous === :r ? R : BK) ÷ elements
+        vectors % WG == 0 || WG % vectors == 0 || return false
         copy_width(R, BK, Tg, shared_minor(contract, contiguous), WG, sw) > 0 || return false
     end
-    bytes = sum(map((R, contiguous) -> shared_tile_elements(contract, R, BK, contiguous, T), rows, layouts)) * sizeof(T)
-    bytes + s.m_subgroups * s.n_subgroups * scratch <= facts.sharedbudget
+    sum(rows) * BK * sizeof(T) + s.m_subgroups * s.n_subgroups * scratch <= facts.sharedbudget
 end
 
-"""IREE's `deduceMMASchedule` (GPUHeuristics.cpp 959-1046): the intrinsics in IREE's order,
-the first that targets the problem, its seeds adjusted to the cores, its optimal schedule
-fitted to the device; `nothing` if none fits."""
-function deduce_schedule(problem, intrinsics, seeds, L, contract, layouts, inputs, facts, aligned::Bool)
+"""IREE's `deduceMMASchedule` (GPUHeuristics.cpp 959-1046) as the SPIR-V cooperative-matrix
+config calls it (SPIRV/KernelConfig.cpp 987-989): the intrinsics in IREE's order, the first
+that targets the problem, its optimal schedule for the seeds, without adjusting them to the
+cores (no target is passed, so `adjustSeedsForTarget` returns at once, 876-881), fitted to
+the device; `nothing` if none fits. `promote_c`: C passes through shared memory, a guarded
+tile's epilogue scratch (LLVMGPU's `doCPromotion` for padding or an existing accumulator,
+Dialect/GPU/TargetUtils/ConfigUtils.cpp 293-300)."""
+function deduce_schedule(problem, intrinsics, seeds, L, contract, layouts, inputs, facts, aligned::Bool, promote_c::Bool)
     for intrinsic in sort(intrinsics; lt=(a, b) -> intrinsic_before(problem, a, b))
         can_target(problem, intrinsic, L, aligned) || continue
-        s = optimal_schedule(problem, intrinsic, adjust_seeds(seeds, problem, intrinsic, facts.cores))
+        s = optimal_schedule(problem, intrinsic, seeds)
         # A guarded matrix tile stages each subgroup's accumulator tile through fp32 scratch.
-        scratch = intrinsic[1] * intrinsic[2] * sizeof(Float32)
+        scratch = promote_c ? intrinsic[1] * intrinsic[2] * sizeof(Float32) : 0
         fitted = fit_schedule(s, x -> valid_schedule(x, problem, L, contract, layouts, inputs, Float16, scratch, facts, aligned))
         fitted === nothing || return fitted
     end
@@ -478,12 +523,26 @@ function register_atom(L)
     OuterProduct{4,4,lm,L ÷ lm}
 end
 
-"""Tile order (groups of column tiles sharing a row tile in cache, Tensile's WorkGroupMapping):
-2 for matrix tiles, the order the K32 WMMA solution runs fastest in on gfx1151 (tile orders
-1 and 2 ran 3-7% ahead of the solution's 8 at 2048-4096); Tensile's default 8 (Common.py
-1713) for register tiles."""
-tile_order(::Type{<:Cooperative}) = 2
-tile_order(::Type{<:OuterProduct}) = 8
+"""
+    traversal_rule(contract, tile, pipeline) -> TraversalPlan
+
+The order workgroups take output tiles in (groups of `group` column tiles sharing a row
+tile, Tensile's WorkGroupMapping, [`grid_tile`](@ref)) and the K rotation of their loops:
+- opaque matrix fragments, IREE: workgroups are distributed over the tiles by
+  `TileAndDistributeToWorkgroupsUsingForall` (SPIRV/Passes.cpp 117-128) with the output's
+  innermost dimension on workgroup x and no reordering pass on the cooperative-matrix
+  pipeline; C's contiguous dimension is M here, so consecutive workgroups walk M: group 1;
+- register tiles, Tensile's default WorkGroupMapping 8 (Common.py 1713), no stagger;
+- known register layouts, Tensile's solution: one buffer is solution 99 (WorkGroupMapping
+  8, StaggerU 32, StaggerUStride 256), two buffers solution 71 (WorkGroupMapping 1, no
+  stagger; strixhalo_Cijk_Ailk_Bljk_HHS_BH.yaml). A guarded tile's K loop ends in its
+  residue block, which a rotation would move ([`validate_traversal`](@ref)): no stagger.
+"""
+traversal_rule(::StridedOperands, tile, pipeline) = TraversalPlan(group=1)
+traversal_rule(::ScalarOperands, tile, pipeline) = TraversalPlan(group=8)
+traversal_rule(::MappedOperands, tile, pipeline) =
+    shared_buffers(pipeline) == 2 ? TraversalPlan(group=1) :
+    isexact(tile) ? TraversalPlan(group=8, stagger=32, stagger_stride=256) : TraversalPlan(group=8)
 
 # ── derivation ────────────────────────────────────────────────────────────────
 
@@ -494,20 +553,21 @@ struct PlanSpec
     layouts::NTuple{2,Symbol}
     pipeline::PipelinePlan
     traversal::TraversalPlan
+    padded::Bool
 end
 """Whether a specification's workgroup, shared buffers and epilogue scratch fit the device:
 the check a tile derived for one atom does not make for another one (a flexible atom's
 guarded epilogue stages its whole accumulator through scratch)."""
 function fits(spec::PlanSpec, facts)
     q = pipeline_params(spec.pipeline)
-    bytes = multibuffer_bytes(known_or_rule_bytes(spec.contract, spec.tile, spec.layouts), q.depth, q.store_stage)
+    bytes = multibuffer_bytes(known_or_rule_bytes(spec.contract, spec.tile, spec.layouts, spec.padded), q.depth, q.store_stage)
     wgsize(spec.tile) <= facts.workgrouplimit && bytes + epilogue_scratch(spec.contract, spec.tile) <= facts.sharedbudget
 end
 # A mapped epilogue stores each fragment through its map, without scratch.
 epilogue_scratch(contract, tile) = scratch_bytes(tile)
 epilogue_scratch(::MappedOperands, tile) = 0
 build(spec::PlanSpec, op::GemmOperation) = derived_plan(spec.tile, spec.contract, Val(spec.layouts), op.Ta, op.Tb,
-                                                       spec.pipeline, spec.traversal)
+                                                       spec.pipeline, spec.traversal, Val(spec.padded))
 
 """
     exactness(tile, contract, op, facts) -> GemmTile
@@ -523,22 +583,24 @@ function exactness(tile, contract, op::GemmOperation, facts, buffers)
     divides && direct ? tile : guardedtile(tile)
 end
 
-"""The specification of a tile: its exactness, pipeline and traversal by the rules."""
+"""The specification of a tile: its exactness, pipeline, padding and traversal by the rules."""
 function tile_spec(tile, contract, op::GemmOperation, facts; stages=pipeline_defaults(contract), layouts=op.layouts)
-    pipeline = pipeline_rule(contract, tile, layouts, facts, op.K; stages)
+    pipeline, padded = pipeline_rule(contract, tile, layouts, facts, op.K; stages)
     t = exactness(tile, contract, op, facts, shared_buffers(pipeline))
-    t === tile || (pipeline = pipeline_rule(contract, t, layouts, facts, op.K; stages))
-    PlanSpec(t, contract, layouts, pipeline, TraversalPlan(group=tile_order(atomof(t))))
+    t === tile || ((pipeline, padded) = pipeline_rule(contract, t, layouts, facts, op.K; stages))
+    PlanSpec(t, contract, layouts, pipeline, traversal_rule(contract, t, pipeline), padded)
 end
 
 """The opaque matrix tile IREE's cooperative-matrix config derives (SPIRV/KernelConfig.cpp
-902-1065), aligned where it can be, else guarded; `nothing` without matrix atoms."""
-function strided_tile(op::GemmOperation, facts; seeds=matrix_seeds(op.Ta))
+902-1065), aligned where it can be, else guarded; `nothing` without matrix atoms. The seeds
+are those of each bounds' size class ([`matrix_seeds`](@ref)) unless `seeds` names them."""
+function strided_tile(op::GemmOperation, facts; seeds=nothing)
     intrinsics = matrix_intrinsics(facts, op.Ta, op.Tb)
     isempty(intrinsics) && return nothing
     problem = (op.M, op.N, op.K); L = facts.coopmatsubgroup; contract = StridedOperands()
     for (bounds, aligned) in ((problem, true), (padded_problem(problem), true), (problem, false))
-        s = deduce_schedule(bounds, intrinsics, seeds, L, contract, op.layouts, (op.Ta, op.Tb), facts, aligned)
+        s = deduce_schedule(bounds, intrinsics, something(seeds, matrix_seeds(bounds)), L, contract, op.layouts,
+                            (op.Ta, op.Tb), facts, aligned, !aligned || op.guarded_output)
         s === nothing || return schedule_tile(s, Cooperative{s.intrinsic...}, L, true)
     end
     nothing
@@ -589,7 +651,8 @@ end
 function other_stage(spec::PlanSpec, op, facts)
     q = pipeline_params(spec.pipeline)
     q.depth >= 1 || return nothing
-    tile_spec(spec.tile, spec.contract, op, facts; stages=(q.depth, 1 - q.store_stage), layouts=spec.layouts)
+    tile_spec(spec.tile, spec.contract, op, facts; stages=(q.depth, 1 - q.store_stage, pipeline_order(spec.pipeline)),
+              layouts=spec.layouts)
 end
 
 """
@@ -622,9 +685,9 @@ function plan_specs(op::GemmOperation, facts; alternatives::Bool=true)
         alternatives || return specs
         # IREE's seed adjustment halves the tiles per subgroup (GPUHeuristics.cpp 895-906): the
         # tile at one and two halvings below the derived one.
-        seeds = matrix_seeds(op.Ta); p = params(strided)
+        seeds = matrix_seeds((op.M, op.N, op.K)); p = params(strided)
         for fewer in (2, 4)
-            smaller = strided_tile(op, facts; seeds=MMASeeds(seeds.subgroups, max(1, p.STM * p.STN ÷ fewer), seeds.k_elements))
+            smaller = strided_tile(op, facts; seeds=MMASeeds(seeds.subgroups, max(1, p.STM * p.STN ÷ fewer), seeds.k_tiles, seeds.k_elements))
             smaller === nothing || add(tile_spec(smaller, StridedOperands(), op, facts))
         end
         flexible = flexible_tile(strided, facts)

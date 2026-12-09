@@ -316,6 +316,50 @@ function reference_steady(::Val{N},o::ReferenceOperations,slots;loads_before_cop
     ops
 end
 
+"""
+    pipeliner_schedule(; buffers, phases, rows, columns, copies_a, copies_b, operand_slots = 1)
+
+The MLIR software pipeliner's schedule of a K loop one tile deep, as IREE drives it
+(Common/GPU/GPUPipelining.cpp: `setPipeliningMarkers` 202-256 puts the global loads, and
+for store stage 0 the shared stores, in stage 0; `getPipelineStages` 125-157 puts every
+other operation in the last stage and lists the stages in decreasing order; the pipeliner,
+LoopPipelining.cpp, peels the prologue and the epilogue). Each tile multiplies first, phase
+by phase with the operand loads of [`phase_loads`](@ref), and then copies the tile ahead:
+- `buffers` 2 or more (store stage 0, `GPUMultiBuffering` depth + 1 buffers): the global
+  loads and shared stores of tile t+buffers-1 into the buffer after the current one, and
+  one rendezvous publishing it and releasing the current one (the barrier the pipeliner
+  keeps of the two around the copy, 250-253). The prologue fills the buffers ahead;
+- one buffer (store stage 1): the shared stores of the tile the previous one loaded into
+  registers, its publication, the products, the global loads of the next tile and the
+  release of the buffer. The prologue loads tile 0.
+No compiler boundary holds the order: IREE places none.
+"""
+function pipeliner_schedule(;buffers=1,phases=2,rows=4,columns=4,copies_a=4,copies_b=4,operand_slots=1)
+    phases>0 && rows>0 && columns>0 || throw(ArgumentError("phases and fragment counts must be positive"))
+    buffers>0 || throw(ArgumentError("shared buffers must be positive"))
+    copies_a>0 && copies_b>0 || throw(ArgumentError("global copies must be positive"))
+    0<operand_slots<=phases || throw(ArgumentError("operand slots must lie between one and the phases"))
+    o=ReferenceOperations(phases,rows,columns,copies_a,copies_b)
+    multiply=PipelineOperation[]
+    for phase in 0:phases-1
+        append!(multiply,phase_loads(o,phase,operand_slots))
+        append!(multiply,matrix_updates(o,phase,phase%operand_slots))
+        push!(multiply,FinishOperandPhase{phase,phase%operand_slots}())
+    end
+    schedule=if buffers==1
+        current=[shared_writes(o,0,0);PipelineOperation[PublishShared{0,0}()]]
+        PipelineSchedule(global_reads(o,0),[current;multiply;global_reads(o,1);PipelineOperation[ReleaseShared{0}()]],
+            [current;multiply],phases,rows,columns,operand_slots,buffers,copies_a,copies_b)
+    else
+        ahead=buffers-1
+        steady=[multiply;global_reads(o,ahead);shared_writes(o,ahead,ahead);
+            PipelineOperation[SharedRendezvous(PublishShared{ahead,ahead}(),ReleaseShared{0}())]]
+        PipelineSchedule(reference_prologue(o,buffers),steady,multiply,phases,rows,columns,operand_slots,buffers,copies_a,copies_b)
+    end
+    validate_pipeline_schedule(schedule)
+    schedule
+end
+
 """Preserve copy/update and shared-reuse cadence using compiler-only IR operations.
 
 Every maximal run of global copies, every maximal run of shared writes and every

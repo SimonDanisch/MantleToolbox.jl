@@ -4,7 +4,7 @@
 # opaque unless the atom's contract is mapped.
 
 """
-    PipelinePlan(; depth, store_stage, phases, operand_slots)
+    PipelinePlan(; depth, store_stage, phases, operand_slots, order)
 
 A K loop in the terms of IREE's software pipelining (SPIRV/KernelConfig.cpp 492-498,
 SPIRV/Passes.cpp 424-426 and 473-482): global loads run `depth` tiles ahead of the multiply;
@@ -14,20 +14,27 @@ carry the rest. `depth` 0 copies each tile before multiplying it, through one bu
 tile multiplies in `phases` K steps whose operand fragments occupy `operand_slots` register
 slots, phase `p` slot `p % operand_slots`.
 
-Lowered schedules (`pipeline_schedule`): depth 0 is Tensile's PrefetchGlobalRead=0; depth
-1 with store stage 1 its PrefetchGlobalRead=1 with 1LDSBuffer (CUTLASS's two-stage mainloop);
-depth `d` with store stage 0 a ring of `d+1` buffers (Tensile's two LDS buffers, CUTLASS's
-multistage mainloop); depth 2 with store stage 1 PrefetchGlobalRead=2 through two buffers.
+`order` places a tile's operations for `depth` 1 (`pipeline_schedule`):
+- `:pipeliner`, the MLIR software pipeliner's modulo schedule as IREE drives it
+  (Common/GPU/GPUPipelining.cpp 125-157 and 202-256, LoopPipelining.cpp): global loads,
+  and with store stage 0 the shared stores, are stage 0, everything else the last stage,
+  and the loop body issues the stages in decreasing order: a tile's products, then the
+  copies of the tiles ahead;
+- `:tensile`, Tensile's ScheduleIterAlg (3 for one buffer, solutions 55 and 99; 1 for a
+  ring, solution 71), next-tile copies interleaved with the products.
+Depth 0 is Tensile's PrefetchGlobalRead=0 and depth 2 with store stage 1 its
+PrefetchGlobalRead=2 through two buffers, whatever the order.
 """
-struct PipelinePlan{Depth,StoreStage,Phases,OperandSlots} end
-function PipelinePlan(; depth::Integer, store_stage::Integer, phases::Integer, operand_slots::Integer=phases)
-    depth >= 0 && store_stage in (0, 1) && phases > 0 && 0 < operand_slots <= phases ||
-        throw(ArgumentError("invalid pipeline depth, store stage, phases or operand slots"))
+struct PipelinePlan{Depth,StoreStage,Phases,OperandSlots,Order} end
+function PipelinePlan(; depth::Integer, store_stage::Integer, phases::Integer, operand_slots::Integer=phases, order::Symbol)
+    depth >= 0 && store_stage in (0, 1) && phases > 0 && 0 < operand_slots <= phases && order in (:pipeliner, :tensile) ||
+        throw(ArgumentError("invalid pipeline depth, store stage, phases, operand slots or order"))
     # One buffer copies each tile before it multiplies it, whatever the store stage says.
-    PipelinePlan{Int(depth),depth == 0 ? 1 : Int(store_stage),Int(phases),Int(operand_slots)}()
+    PipelinePlan{Int(depth),depth == 0 ? 1 : Int(store_stage),Int(phases),Int(operand_slots),order}()
 end
 pipeline_params(::PipelinePlan{D,S,P,O}) where {D,S,P,O} =
     (; depth=D, store_stage=S, phases=P, operand_slots=O)
+pipeline_order(::PipelinePlan{D,S,P,O,R}) where {D,S,P,O,R} = R
 "Shared buffers of a pipeline: IREE's `getMultiBufferMemoryUsage` factor (KernelConfig.cpp 492-498)."
 shared_buffers(p::PipelinePlan) = (q = pipeline_params(p); q.depth == 0 ? 1 : q.store_stage == 1 ? q.depth : q.depth + 1)
 "Whether a pipeline fetches tiles ahead of the multiply into registers."

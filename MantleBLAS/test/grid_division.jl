@@ -123,7 +123,7 @@ function cpu()
     register = testplan(testtile(MB.register_atom(64),2,2,2,2,8; facts=caps), caps)
     coop = testplan(testtile(MB.Coop,2,2,2,2,2; facts=caps), caps)
     flexible = MB.derived_plan(testtile(MB.Cooperative{32,32,16},1,1,2,2,2; facts=caps), MB.StridedOperands(), Val((:r,:k)),
-                               Float16, Float16, coop.pipeline, MB.TraversalPlan(group = 1))
+                               Float16, Float16, coop.pipeline, MB.TraversalPlan(group = 1), Val(true))
     @testset "workgroups map onto every split and tile once" begin
         rng = MersenneTwister(9)
         for plan in (register, coop, flexible)

@@ -53,8 +53,9 @@ CUTLASS dispatches one `CollectiveMma` on its pipeline policy (collective_mma_de
 dispatch_policy.hpp) and Tensile's one KernelWriter varies by PrefetchGlobalRead,
 1LDSBuffer and ExpandPointerSwap. Depth 0: [`whole_tile_schedule`](@ref)
 (PrefetchGlobalRead=0). Depth 1 with store stage 1, or depth `d` with store stage 0:
-register prefetch through one buffer or a ring of `d+1` ([`reference_pipeline_schedule`](@ref),
-CUTLASS's two-stage and multistage mainloops). Depth 2 with store stage 1:
+register prefetch through one buffer or a ring of `d+1`, in the pipeline's order
+([`pipeliner_schedule`](@ref), the MLIR pipeliner's as IREE drives it, or
+[`reference_pipeline_schedule`](@ref), Tensile's). Depth 2 with store stage 1:
 [`register_ahead_schedule`](@ref) with expanded buffers (PrefetchGlobalRead=2,
 ExpandPointerSwap).
 """
@@ -64,7 +65,10 @@ function pipeline_schedule(pipeline::PipelinePlan; streamed, shape...)
     (q.depth, q.store_stage) == (2, 1) && return (register_ahead_schedule(; streamed, shape...), true)
     q.store_stage == 0 || q.depth == 1 ||
         throw(UnsupportedPlan("register prefetch deeper than two tiles has no lowering"))
-    (reference_pipeline_schedule(; buffers=shared_buffers(pipeline), operand_slots=q.operand_slots, shape...), false)
+    buffers = shared_buffers(pipeline)
+    pipeline_order(pipeline) === :pipeliner &&
+        return (pipeliner_schedule(; buffers, operand_slots=q.operand_slots, shape...), false)
+    (reference_pipeline_schedule(; buffers, operand_slots=q.operand_slots, shape...), false)
 end
 
 """

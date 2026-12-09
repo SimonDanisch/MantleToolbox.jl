@@ -316,7 +316,7 @@ end
 function gpu(d)
     caps=Mantle.caps(d)
     ringplan(tile,KA,N)=MB.derived_plan(tile,MB.StridedOperands(),Val((:r,:k)),Float16,Float16,
-        MB.PipelinePlan(;depth=N-1,store_stage=0,phases=KA,operand_slots=1),MB.TraversalPlan(group=8))
+        MB.PipelinePlan(;depth=N-1,store_stage=0,phases=KA,operand_slots=1,order=:tensile),MB.TraversalPlan(group=8),Val(true))
     coop=Mantle.supports(caps,Mantle.MatrixShape(Float16,Float32,16,16,16,Mantle.SubgroupScope()))
     flexible=Mantle.supports(caps,Mantle.MatrixShape(Float16,Float32,64,64,16,Mantle.SubgroupScope()))
     plans=!coop ? [] : !flexible ?
