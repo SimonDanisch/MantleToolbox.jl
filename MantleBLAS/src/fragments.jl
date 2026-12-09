@@ -24,8 +24,15 @@ end
 @inline dot4(a::V4f, b::V4f, c::Float32) =
     muladd(a[1].value, b[1].value, muladd(a[2].value, b[2].value,
            muladd(a[3].value, b[3].value, muladd(a[4].value, b[4].value, c))))
-@inline mma(::Type{FMA{TM,TN}}, a, b, c) where {TM,TN} =
-    ntuple(q -> (t = (q - 1) % TM + 1; u = (q - 1) ÷ TM + 1; dot4(a[t], b[u], c[q])), Val(TM * TN))
+
+# A register tile's update, one expression per accumulator element `(t, u)` (A's row `t`,
+# B's column `u`). An `ntuple` closure would leave inlining it, and with it whether the
+# fragments stay in registers, to the backend's inline cost model: CUDA.jl's foreign-call
+# `muladd` put the FMA closure over Julia's threshold (test/register_tiles.jl).
+register_update(::Type{<:RegisterTile{TM,TN}}, element) where {TM,TN} =
+    :(c_i_j = $(Expr(:tuple, [element(t, u, (u - 1) * TM + t) for u in 1:TN for t in 1:TM]...)))
+mma_expr(::Type{AT}) where {AT<:FMA} =
+    register_update(AT, (t, u, q) -> :(dot4(a_i[$t], b_j[$u], c_i_j[$q])))
 
 function load_a_expr(::Type{AT}, cfg) where {TM,TN,AT<:OuterProduct{TM,TN}}
     LD = smem_ld(cfg, :A); I = params(cfg).I; l = shared_layout(cfg, Val(:A))
@@ -39,8 +46,8 @@ function load_b_expr(::Type{AT}, cfg) where {TM,TN,AT<:OuterProduct{TM,TN}}
                           :($I($(div(u - 1, 4)))), :($I(kt - 1) * $I($LD)))))])[$(mod(u - 1, 4) + 1)]) for u in 1:TN]
     :(b_j = $(Expr(:tuple, cols...)))
 end
-@inline mma(::Type{<:OuterProduct{TM,TN}}, a, b, c) where {TM,TN} =
-    ntuple(q -> (t = (q - 1) % TM + 1; u = (q - 1) ÷ TM + 1; muladd(a[t].value, b[u].value, c[q])), Val(TM * TN))
+mma_expr(::Type{AT}) where {AT<:OuterProduct} =
+    register_update(AT, (t, u, q) -> :(muladd(a_i[$t].value, b_j[$u].value, c_i_j[$q])))
 
 function zero_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
     :(c_i_j = zero(AcceleratedMatrix{Float32,$M,$N,Accumulator}))
@@ -61,7 +68,7 @@ function load_b_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
     :(b_j = AcceleratedMatrix{Float16,$K,$N,MatrixB}(
         sB, oB + $I(1) + $I((kt - 1) * $(K ÷ sharedwidth(cfg))) + (an + $I((j - 1) * $N)) * $I($LD), $I($LD)))
 end
-@inline mma(::Type{<:Cooperative}, a, b, c) = muladd(a, b, c)
+mma_expr(::Type{<:Cooperative}) = :(c_i_j = muladd(a_i, b_j, c_i_j))
 
 "Scale an accumulator without spilling it for component indexing."
 @inline function scale(c::AcceleratedMatrix{Float32,M,N,Accumulator}, α::Float32) where {M,N}

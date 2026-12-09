@@ -50,13 +50,13 @@ function cpu(B=MB)
         @test count(==(:coopmat_load_mapped),seq)==2*(4+4)
         # The next block's copies follow the first phase's fragment reads.
         @test findfirst(==(:readonly16),seq)>findfirst(==(:physical_a_4),seq)
-        @test !any(in(seq),(:a_1,:b_1,:mma))
+        @test !any(in(seq),(:a_1,:b_1))
         cfg=B.Config{B.Coop,2,4,2,2,1,(0,1),true,4,Int32,B.Pipeline{1,true,true}}
         @test B.prefetch_staging(cfg)
         body=macroexpand(B,B.config_gemm_body(cfg,true,true,Int64,:r,:k,true,true,false,Float16,Float16,false))
         loop,seq,ordered=prefetch_loop(body,(:a_2,:b_4),:c_1_1)
         @test ordered
-        @test count(==(:mma),seq)==2*4 && !(:coopmat_load_mapped in seq)
+        @test count(==(:muladd),seq)==2*4 && !(:coopmat_load_mapped in seq)
         # The plain multiply keeps interleaving each B fragment with its products:
         # reading every fragment first cost this config 24 VGPRs on gfx1151.
         plain=B.Config{B.Coop,4,4,2,2,2,(2,2),true,8,Int32,1}
@@ -73,11 +73,11 @@ function cpu(B=MB)
         cfg=B.Config{B.Coop,4,4,2,2,1,(0,1),true,2,Int32,B.Pipeline{1,true,true}}
         for (ua,ub,ai) in ((true,true,Int64),(false,false,Int64))
             body=macroexpand(B,B.config_gemm_body(cfg,ua,ub,ai,:r,:k,true,true,false,Float16,Float16,false))
-            seq=filter(in((:readonly16,:mma,:barrier,:compiler_phase_boundary)),events(only(loops(body))))
+            seq=filter(in((:readonly16,:muladd,:barrier,:compiler_phase_boundary)),events(only(loops(body))))
             bounded=[:compiler_phase_boundary,:readonly16,:compiler_phase_boundary]
-            @test seq==[bounded...,:mma,bounded...,:mma,bounded...,:mma,bounded...,fill(:mma,11)...,
-                :compiler_phase_boundary,:barrier,:compiler_phase_boundary,:mma,
-                :compiler_phase_boundary,:compiler_phase_boundary,:mma,:compiler_phase_boundary,:barrier]
+            @test seq==[bounded...,:muladd,bounded...,:muladd,bounded...,:muladd,bounded...,fill(:muladd,11)...,
+                :compiler_phase_boundary,:barrier,:compiler_phase_boundary,:muladd,
+                :compiler_phase_boundary,:compiler_phase_boundary,:muladd,:compiler_phase_boundary,:barrier]
         end
         # Copies outnumbering a phase's updates share them evenly; a two-phase tile keeps
         # one operand slot and releases shared storage only after the last phase's reads.

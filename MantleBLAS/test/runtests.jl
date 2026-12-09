@@ -42,6 +42,8 @@ include(joinpath(@__DIR__, "guarded_edges.jl"))
 GuardedEdgeTests.cpu()
 include(joinpath(@__DIR__, "grid_division.jl"))
 GridDivisionTests.cpu()
+include(joinpath(@__DIR__, "register_tiles.jl"))
+RegisterTileTests.cpu()
 include(joinpath(@__DIR__, "native_pipeline_codegen.jl"))
 @testset "native gfx1151 code generation" begin
     if NativePipelineCodegenTests.supported()
@@ -278,6 +280,11 @@ function blastests(d)
         ReferenceTwoBufferScheduleTests.gpu(d,ReferencePipelineKernelTests.check)
     else
         @test_skip ReferenceTwoBufferScheduleTests.supported(d)
+    end
+    if RegisterTileTests.supported(d)
+        RegisterTileTests.gpu(d)
+    else
+        @test_skip RegisterTileTests.supported(d)
     end
     PlanSelectionTests.gpu(d)
     PlanTests.gpu(d)

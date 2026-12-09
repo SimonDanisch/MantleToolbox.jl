@@ -32,7 +32,7 @@ matrix_update(b::MultiplyBody, i, j, kt) = instantiate(b.update, :i => i, :j => 
 "The config's own atoms: the step's A fragments, then per B fragment its column of products."
 function MultiplyBody(cfg::Type{<:Config})
     AT = params(cfg).AT
-    MultiplyBody(load_a_expr(AT, cfg), load_b_expr(AT, cfg), :(c_i_j = mma($AT, a_i, b_j, c_i_j)), :B)
+    MultiplyBody(load_a_expr(AT, cfg), load_b_expr(AT, cfg), mma_expr(AT), :B)
 end
 
 """
