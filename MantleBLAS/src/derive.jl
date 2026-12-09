@@ -579,7 +579,7 @@ The plans of `operation` (a [`GemmOperation`](@ref)) on a device with `facts`
 - half inputs on a device with matrix atoms: where the facts know the register layout and
   the problem is Tensile's, Tensile's WMMA solution ([`known_layout_tile`](@ref)); the
   opaque tile of IREE's cooperative-matrix config ([`strided_tile`](@ref)); that tile
-  with half the tiles per subgroup; the flexible-dimension atom covering its subgroup
+  with half and a quarter of the tiles per subgroup; the flexible-dimension atom covering its subgroup
   tiles ([`flexible_tile`](@ref)); and each with the other store stage;
 - otherwise the register tile of Tensile's SGEMM parameters ([`register_tile`](@ref)) and
   its other store stage.
@@ -599,9 +599,13 @@ function plan_specs(op::GemmOperation, facts; alternatives::Bool=true)
     if strided !== nothing
         add(tile_spec(strided, StridedOperands(), op, facts))
         alternatives || return specs
+        # IREE's seed adjustment halves the tiles per subgroup (GPUHeuristics.cpp 895-906): the
+        # tile at one and two halvings below the derived one.
         seeds = matrix_seeds(op.Ta); p = params(strided)
-        half = strided_tile(op, facts; seeds=MMASeeds(seeds.subgroups, max(1, p.STM * p.STN ÷ 2), seeds.k_elements))
-        half === nothing || add(tile_spec(half, StridedOperands(), op, facts))
+        for fewer in (2, 4)
+            smaller = strided_tile(op, facts; seeds=MMASeeds(seeds.subgroups, max(1, p.STM * p.STN ÷ fewer), seeds.k_elements))
+            smaller === nothing || add(tile_spec(smaller, StridedOperands(), op, facts))
+        end
         flexible = flexible_tile(strided, facts)
         flexible === nothing || add(tile_spec(flexible, StridedOperands(), op, facts))
     else
