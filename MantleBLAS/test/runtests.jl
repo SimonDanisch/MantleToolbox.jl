@@ -102,12 +102,15 @@ function tuningtests(d)
     A = KI.allocate(d, T, (128, 128)); copyto!(A, rand(T, 128, 128))
     B = KI.allocate(d, T, (128, 128)); copyto!(B, rand(T, 128, 128))
     C = KI.allocate(d, Float32, (128, 128)); copyto!(C, fill(7f0, 128, 128))
-    # Plans of different types: a vector of one plan type cannot take the buffered one.
-    pool = Any[MantleBLAS.derive(MantleBLAS.GemmOperation(C, A, B), caps)[1:min(2, end)]...]
     buffered = T === Float16 ? plan(d, Coop, 2, 2, 2, 2, 2; stages = (1, 0)) : plan(d, register(d), 1, 1, 2, 2, 16; stages = (2, 1))
-    fits(buffered, caps) && push!(pool, buffered)
     @testset "tuning preserves output" begin
         for output in (C, transpose(C))
+            # The plans derived for this output (a transposed C takes edge stores), and the
+            # two-buffer plan where it runs this output. Plans of different types: a vector
+            # of one plan type cannot take the buffered one.
+            pool = Any[MantleBLAS.derive(MantleBLAS.GemmOperation(output, A, B), caps)[1:min(2, end)]...]
+            runs = fits(buffered, caps) && !isempty(MantleBLAS.tuningchoices((buffered,), d, output, A, B, 128, 128, 128))
+            runs && push!(pool, buffered)
             original = Array(C)
             result = tune(output, A, B; configs=pool, rounds=1, target_seconds=0.001, verbose=false)
             expected = MantleBLAS.tuningchoices(pool, d, output, A, B, 128, 128, 128)
@@ -117,7 +120,7 @@ function tuningtests(d)
             @test MantleBLAS.selectexecution(d, output, A, B, 128, 128, 128; ranking=result.ranking) == first(result.ranking)
             gemm!(output, A, B; ranking=result.ranking); KI.synchronize(d)
             @test Array(output) ≈ Float32.(Array(A)) * Float32.(Array(B)) rtol=1e-5
-            if fits(buffered, caps)
+            if runs
                 previous = Array(output)
                 gemm!(output, A, B; β=0.5f0, ranking=(ExecutionChoice(buffered, 1),)); KI.synchronize(d)
                 @test Array(output) ≈ Float32.(Array(A)) * Float32.(Array(B)) .+ 0.5f0 .* previous rtol=1e-5
@@ -356,7 +359,7 @@ function blastests(d)
         @test_throws DimensionMismatch gemm!(C, A, transpose(B))
         E = KI.allocate(d, Float32, (0, 64))
         @test gemm!(E, KI.allocate(d, Float32, (0, 128)), B) === E
-        too_large = plan(d, register(d), 2, 2, 2, 2, 4; exact = false)
+        too_large = plan(d, register(d), 2, 2, 2, 2, 16; exact = false)
         small = Mantle.DeviceCaps(caps; sharedbudget = MantleBLAS.shared_bytes(too_large) - 1)
         @test MantleBLAS.plan_refusal(too_large, C, A, B, 1, small, 0f0) !== nothing
     end
@@ -375,7 +378,7 @@ function blastests(d)
         for AT in (register(d), Coop), static in (false, true), stages in ((0,1), (2,1))
             AT === Coop && !matrices(caps, Coop) && continue
             T = AT === Coop ? Float16 : Float32
-            c = plan(d, AT, 2, 2, 2, 2, AT === Coop ? 2 : 4; stages)
+            c = plan(d, AT, 2, 2, 2, 2, AT === Coop ? 2 : 16; stages)
             fits(c, caps) || continue
             t = MantleBLAS.plan_tile(c)
             M, N, K = bm(t), bn(t), bk(t)

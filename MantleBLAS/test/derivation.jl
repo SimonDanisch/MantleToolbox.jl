@@ -83,6 +83,17 @@ function cpu()
         end
     end
 
+    # A guarded register tile keeps Tensile's DepthU 16. With IREE's K tile, gcd(300, 16) = 4,
+    # a matrix-vector product through GEMM (N = 1) on 64-lane subgroups left B's copy 32
+    # vectors for 128 threads, and no register tile was derived (RADV, 2026-12-09).
+    @testset "skinny unaligned products derive a register tile" begin
+        for name in (:hp, :legion, :rocm), (M, N, K, layouts) in ((1001, 1, 300, (:r, :k)), (300, 1, 1000, (:k, :k)))
+            plans = MB.derive(MB.GemmOperation(M, N, K, Float32, Float32, Float32, layouts, true), caps[name])
+            @test !isempty(plans) && all(p -> MB.validated_plan(Val(p)), plans)
+            @test MB.bk(MB.plan_tile(first(plans))) == 16
+        end
+    end
+
     @testset "IREE's MMA schedule rules" begin
         # Large-GEMM seeds over a 16x16x16 intrinsic: 2x2 subgroups of 4x4 tiles, K 32.
         s = MB.optimal_schedule((4096, 4096, 4096), (16, 16, 16), MB.MMASeeds(4, 16, 32))

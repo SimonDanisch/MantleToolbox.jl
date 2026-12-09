@@ -541,13 +541,18 @@ end
 
 """The register tile of an operation: Tensile's SGEMM parameters as MMA seeds over the
 outer-product atom of the device's subgroup ([`register_atom`](@ref)), fitted by IREE's
-rules like a matrix tile."""
+rules like a matrix tile. A guarded tile keeps Tensile's DepthU: Tensile runs the K
+remainder in its tail loop, where IREE's greatest common divisor with an unaligned K
+(`getBestKTileSizes`, 4 for K = 300) leaves the copies of a skinny operand (N = 1) fewer
+16-byte vectors than threads."""
 function register_tile(op::GemmOperation, facts)
     L = register_lanes(facts); AT = register_atom(L); contract = ScalarOperands()
     intrinsic = (atom_m(AT), atom_n(AT), 1)
     problem = (op.M, op.N, op.K)
     for (bounds, aligned) in ((problem, true), (padded_problem(problem), true), (problem, false))
-        s = optimal_schedule(bounds, intrinsic, adjust_seeds(register_seeds(), bounds, intrinsic, facts.cores))
+        seeds = adjust_seeds(register_seeds(), bounds, intrinsic, facts.cores)
+        s = optimal_schedule(bounds, intrinsic, seeds)
+        aligned || (s = MMASchedule(s.intrinsic, s.m_subgroups, s.n_subgroups, s.m_tiles, s.n_tiles, seeds.k_elements))
         fitted = fit_schedule(s, x -> valid_schedule(x, bounds, L, contract, op.layouts, (op.Ta, op.Tb), Float32, 0, facts, aligned))
         fitted === nothing || return schedule_tile(fitted, AT, L, true)
     end
