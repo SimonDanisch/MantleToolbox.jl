@@ -86,22 +86,25 @@ copy_partition(ownership::LogicalMap, tensor::ComposedLayout) =
 
 operand_index(op) = op===:A ? 1 : op===:B ? 2 : throw(ArgumentError("operand must be :A or :B"))
 
-"""A cooperative matrix instruction with its physical operand roles. `Transposed`
-computes C^T = B^T A^T: physical MatrixA holds logical B, MatrixB logical A and the
-accumulator C^T. Physical fragment components stay the backend's."""
-struct MatrixAtom{Instruction,Transposed} end
-MatrixAtom(instruction; transposed::Bool=false) = MatrixAtom{instruction,transposed}()
+"""A multiply instruction with its physical operand roles and its operand contract
+([`OperandContract`](@ref)). `Transposed` computes C^T = B^T A^T: physical MatrixA holds
+logical B, MatrixB logical A and the accumulator C^T. Physical fragment components stay the
+backend's."""
+struct MatrixAtom{Instruction,Transposed,Contract} end
+MatrixAtom(instruction; transposed::Bool=false, contract::OperandContract=StridedOperands()) =
+    MatrixAtom{instruction,transposed,contract}()
 atom_instruction(::MatrixAtom{I}) where I = I
 atom_transposed(::MatrixAtom{I,T}) where {I,T} = T
+atom_contract(::MatrixAtom{I,T,C}) where {I,T,C} = C
 
 """Per logical operand, the logical atom coordinates ((m,k) for `:A`, (n,k) for `:B`,
 (m,n) for `:C`) of a physical fragment's element (row, column), one layout each."""
-fragment_coordinates(::MatrixAtom{Cooperative{M,N,K},false}, ::Val{:A}) where {M,N,K} = (Layout((M,K),(1,0)), Layout((M,K),(0,1)))
-fragment_coordinates(::MatrixAtom{Cooperative{M,N,K},false}, ::Val{:B}) where {M,N,K} = (Layout((K,N),(0,1)), Layout((K,N),(1,0)))
-fragment_coordinates(::MatrixAtom{Cooperative{M,N,K},false}, ::Val{:C}) where {M,N,K} = (Layout((M,N),(1,0)), Layout((M,N),(0,1)))
-fragment_coordinates(::MatrixAtom{Cooperative{M,N,K},true}, ::Val{:A}) where {M,N,K} = (Layout((K,M),(0,1)), Layout((K,M),(1,0)))
-fragment_coordinates(::MatrixAtom{Cooperative{M,N,K},true}, ::Val{:B}) where {M,N,K} = (Layout((N,K),(1,0)), Layout((N,K),(0,1)))
-fragment_coordinates(::MatrixAtom{Cooperative{M,N,K},true}, ::Val{:C}) where {M,N,K} = (Layout((N,M),(0,1)), Layout((N,M),(1,0)))
+fragment_coordinates(::MatrixAtom{Cooperative{M,N,K},false,C}, ::Val{:A}) where {M,N,K,C} = (Layout((M,K),(1,0)), Layout((M,K),(0,1)))
+fragment_coordinates(::MatrixAtom{Cooperative{M,N,K},false,C}, ::Val{:B}) where {M,N,K,C} = (Layout((K,N),(0,1)), Layout((K,N),(1,0)))
+fragment_coordinates(::MatrixAtom{Cooperative{M,N,K},false,C}, ::Val{:C}) where {M,N,K,C} = (Layout((M,N),(1,0)), Layout((M,N),(0,1)))
+fragment_coordinates(::MatrixAtom{Cooperative{M,N,K},true,C}, ::Val{:A}) where {M,N,K,C} = (Layout((K,M),(0,1)), Layout((K,M),(1,0)))
+fragment_coordinates(::MatrixAtom{Cooperative{M,N,K},true,C}, ::Val{:B}) where {M,N,K,C} = (Layout((N,K),(1,0)), Layout((N,K),(0,1)))
+fragment_coordinates(::MatrixAtom{Cooperative{M,N,K},true,C}, ::Val{:C}) where {M,N,K,C} = (Layout((N,M),(0,1)), Layout((N,M),(1,0)))
 
 """
     TiledMMA(atom; subgroups, atoms, permutation = (nothing, nothing))
@@ -115,6 +118,10 @@ struct TiledMMA{Atom,Subgroups,Atoms,Permutation} end
 function TiledMMA(atom::MatrixAtom; subgroups::NTuple{2,Int}, atoms::NTuple{3,Int}, permutation=(nothing, nothing))
     mma = TiledMMA{atom,subgroups,atoms,permutation}()
     instruction = atom_instruction(atom)
+    # Only mapped operands place a fragment's elements through a map; an opaque fragment
+    # is the instruction's own block of the tile.
+    (atom_transposed(atom) || permutation !== (nothing, nothing)) && !(atom_contract(atom) isa MappedOperands) &&
+        throw(ArgumentError("a transposed or permuted tiled MMA needs mapped operands"))
     for (p, n) in zip(permutation, (atom_m(instruction) * atoms[1] * subgroups[1], atom_n(instruction) * atoms[2] * subgroups[2]))
         p === nothing || (layout_size(p) == n && sort(offsets_of(p)) == 0:n-1) ||
             throw(ArgumentError("a tiled MMA permutation must permute the tile's $n rows or columns"))
@@ -124,8 +131,9 @@ end
 offsets_of(l) = [l(i) for i in 0:layout_size(l)-1]
 mma_atom(::TiledMMA{A}) where A = A
 mma_params(::TiledMMA{A,S,R,P}) where {A,S,R,P} = (; atom=A, subgroups=S, atoms=R, permutation=P)
-# Whether the tiled MMA needs mapped operand and output memory operations.
-mapped(mma::TiledMMA) = (p = mma_params(mma); atom_transposed(p.atom) || p.permutation !== (nothing, nothing))
+# Whether the tiled MMA loads its operands and stores its output through mapped memory
+# operations: its atom's contract.
+mapped(mma::TiledMMA) = atom_contract(mma_atom(mma)) isa MappedOperands
 
 # A scalar stride over a (possibly nested) mode: compact strides of the mode, scaled.
 spread_stride(s::Integer, d) = d
@@ -240,12 +248,12 @@ end
 
 # The (rows, columns, role) of the cooperative matrix a physical fragment of logical
 # operand `op` (`:A`, `:B` or the accumulator `:C`) is.
-fragment_matrix(::MatrixAtom{Cooperative{M,N,K},false}, ::Val{:A}) where {M,N,K} = (M, K, MatrixA)
-fragment_matrix(::MatrixAtom{Cooperative{M,N,K},false}, ::Val{:B}) where {M,N,K} = (K, N, MatrixB)
-fragment_matrix(::MatrixAtom{Cooperative{M,N,K},false}, ::Val{:C}) where {M,N,K} = (M, N, Accumulator)
-fragment_matrix(::MatrixAtom{Cooperative{M,N,K},true}, ::Val{:A}) where {M,N,K} = (K, M, MatrixB)
-fragment_matrix(::MatrixAtom{Cooperative{M,N,K},true}, ::Val{:B}) where {M,N,K} = (N, K, MatrixA)
-fragment_matrix(::MatrixAtom{Cooperative{M,N,K},true}, ::Val{:C}) where {M,N,K} = (N, M, Accumulator)
+fragment_matrix(::MatrixAtom{Cooperative{M,N,K},false,C}, ::Val{:A}) where {M,N,K,C} = (M, K, MatrixA)
+fragment_matrix(::MatrixAtom{Cooperative{M,N,K},false,C}, ::Val{:B}) where {M,N,K,C} = (K, N, MatrixB)
+fragment_matrix(::MatrixAtom{Cooperative{M,N,K},false,C}, ::Val{:C}) where {M,N,K,C} = (M, N, Accumulator)
+fragment_matrix(::MatrixAtom{Cooperative{M,N,K},true,C}, ::Val{:A}) where {M,N,K,C} = (K, M, MatrixB)
+fragment_matrix(::MatrixAtom{Cooperative{M,N,K},true,C}, ::Val{:B}) where {M,N,K,C} = (N, K, MatrixA)
+fragment_matrix(::MatrixAtom{Cooperative{M,N,K},true,C}, ::Val{:C}) where {M,N,K,C} = (N, M, Accumulator)
 # The type expression of a physical fragment of `op` holding elements of type `T`.
 fragment_type(mma::TiledMMA, op::Symbol, T) =
     (f = fragment_matrix(mma_atom(mma), Val(op)); :(AcceleratedMatrix{$T,$(f[1]),$(f[2]),$(f[3])}))
