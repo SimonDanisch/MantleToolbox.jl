@@ -93,8 +93,7 @@ shared_bytes(plan::GemmPlan)=shared_elements(plan_placement(plan),plan_buffers(p
 Why `plan` cannot compute this product on a device with `facts`, or `nothing`: an exact
 tile that does not divide it, an opaque fragment's direct store into an output it cannot
 write (β, unaligned columns) unsplit, a workgroup past the device's limits, a split of a
-multi-buffered or staggered pipeline, a facts mismatch (mapped operands, a reused operand
-slot without a scheduling barrier).
+multi-buffered or staggered pipeline, mapped operands on a device without them.
 """
 function launch_refusal(plan,M,N,K,c,β,splits,facts)
     tile=plan_tile(plan); p=params(tile)
@@ -112,8 +111,6 @@ function launch_refusal(plan,M,N,K,c,β,splits,facts)
     splits>1 && (plan_buffers(plan)!=1 || traversal_params(plan.traversal).stagger>0) &&
         return "split K runs single-buffered, unstaggered plans"
     mapped_matrix(plan) && !facts.mapped_matrix && return "device does not implement mapped matrix memory operations"
-    reuses_operand_slot(plan) && !facts.scheduling_barrier &&
-        return "device has no scheduling barrier to keep a reused operand slot's phases apart"
     nothing
 end
 

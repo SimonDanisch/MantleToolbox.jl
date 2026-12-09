@@ -186,13 +186,16 @@ end
 
 # ── schedule (pipeline depth, store stage, operand slots) ─────────────────────
 
-"""IREE's software pipelining defaults, as (depth, store stage): SIMT matmuls (1, 1), one
-buffer with the next tile in registers; cooperative-matrix matmuls (1, 0), two buffers
-(SPIRV/KernelConfig.h 28-32). A known register layout takes Tensile's solution:
-PrefetchGlobalRead=1 with 1LDSBuffer, (1, 1)."""
-pipeline_defaults(::ScalarOperands) = (1, 1)
-pipeline_defaults(::StridedOperands) = (1, 0)
-pipeline_defaults(::MappedOperands) = (1, 1)
+"""The software pipelining a tile starts from, as (depth, store stage). Matrix tiles take the
+pipeline of the Tensile solution their seeds are ([`matrix_seeds`](@ref): solution 99, MT
+128x128, DepthU 32): PrefetchGlobalRead=1 with 1LDSBuffer, the next tile in registers and
+one shared buffer, (1, 1), whatever the operand contract. Register tiles take IREE's SIMT
+default, the same (1, 1) (SPIRV/KernelConfig.h 28-29). IREE's cooperative-matrix default,
+two buffers (1, 0) (KernelConfig.h 31-32), is the other store stage every derivation also
+yields ([`other_stage`](@ref)): with one operand slot it ran the 128x128 tile 67-92% of
+rocBLAS on RADV gfx1151 where one buffer ran 77-100%, and within 3% of it on NVIDIA through
+Vulkan."""
+pipeline_defaults(::OperandContract) = (1, 1)
 
 """IREE's shared memory use of a pipeline: `getMultiBufferMemoryUsage` (KernelConfig.cpp
 492-498) of one buffer's `bytes`."""
@@ -208,9 +211,8 @@ The K loop of a tile. Depth and store stage start from `stages` and fit the shar
   (KernelConfig.cpp 1033-1039), a SIMT tile spanning K one buffer (577-584);
 - the depth decreases until the buffers, and an inexact tile's epilogue scratch, fit
   `sharedbudget` (KernelConfig.cpp 1044-1055, 594-612).
-Operand slots: one for every phase, unless the facts have a scheduling barrier and the
-schedule prefetches into one ring, then one for all (Tensile's solution 99, whose phases
-share one operand buffer behind `llvm.amdgcn.sched.barrier`).
+Operand slots by [`operand_slots`](@ref); schedules without one-tile register prefetch give
+each phase its slot.
 """
 function pipeline_rule(contract, tile, layouts, facts, K; stages=pipeline_defaults(contract))
     depth, store = stages
@@ -228,10 +230,28 @@ function pipeline_rule(contract, tile, layouts, facts, K; stages=pipeline_defaul
         depth -= 1
     end
     # PrefetchGlobalRead=2 (depth 2 through two buffers) and depth 0 give each phase its slot.
-    shared = depth >= 1 && !(depth == 2 && store == 1)
-    slots = shared && facts.scheduling_barrier ? 1 : ka
-    PipelinePlan(; depth, store_stage=store, phases=ka, operand_slots=slots)
+    prefetching = depth >= 1 && !(depth == 2 && store == 1)
+    PipelinePlan(; depth, store_stage=store, phases=ka, operand_slots=prefetching ? operand_slots(contract, ka, facts) : ka)
 end
+
+"""
+    operand_slots(contract, phases, facts) -> Int
+
+The register slots a prefetching K tile's `phases` keep operand fragments in:
+- opaque fragments, IREE's cooperative-matrix pipeline: each phase's fragments load right
+  before its products, one slot, and the device compiler schedules them (IREE unrolls the K
+  tile and places no local-read prefetch or scheduling barrier;
+  SPIRVCooperativeMatrixVectorize, SPIRV/Passes.cpp 395-483). Two slots kept two phases of
+  fragments live: 311 VGPRs before scheduling and 57 spilled on RADV gfx1151 for the 128x128
+  tile, where one slot needs 249 and none spill;
+- known register layouts and register tiles, Tensile: solution 99's one slot behind its
+  scheduling barrier where the facts have one, else PrefetchLocalRead=1, the next phase's
+  fragments loaded during the current phase's products (min(PLR+1, LoopIters) buffers,
+  Common.py 608-636; CUTLASS's two-stage mainloops likewise load k_block+1 while
+  multiplying k_block).
+"""
+operand_slots(::StridedOperands, phases, facts) = 1
+operand_slots(::Union{MappedOperands,ScalarOperands}, phases, facts) = facts.scheduling_barrier ? 1 : phases
 known_or_rule_bytes(contract, tile, layouts) = shared_tile_bytes(contract, tile, layouts)
 known_or_rule_bytes(::MappedOperands, tile, layouts) = known_layout_bytes(tile)
 # The layout algebra builds the known layouts once per tile.

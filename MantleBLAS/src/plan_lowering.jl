@@ -1,14 +1,3 @@
-"""
-    reuses_operand_slot(plan) -> Bool
-
-Whether `plan` loads a later phase's operands into a slot an earlier phase still uses: a
-pipeline of more phases than operand slots. Only `Shaders.compiler_phase_boundary` keeps
-those loads behind the earlier phase's matrix updates, so the plan needs a device whose
-facts have a `scheduling_barrier`. The copy-cadence boundaries every prefetching schedule
-places are hints that lower to nothing elsewhere.
-"""
-reuses_operand_slot(plan) = (pp = pipeline_params(plan.pipeline); pp.phases > pp.operand_slots)
-
 validate_shared_placement(plan,::Tuple)=true
 function validate_shared_placement(plan,arena::SharedArena)
     tile=plan_tile(plan); sw=sharedwidth(tile)

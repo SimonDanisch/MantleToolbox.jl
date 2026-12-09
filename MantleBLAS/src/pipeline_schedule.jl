@@ -185,8 +185,9 @@ operand fragments of phase `p` in slot `p % operand_slots`; the drain issues no 
 
 One operand slot: every phase loads complete operand fragments into the same slot, after
 the previous phase's matrix updates (Tensile clamps PrefetchLocalRead to LoopIters-1); a
-compiler phase boundary keeps the loads there, so it needs a device whose facts have a
-scheduling barrier. Two or more slots: Tensile's double-buffered local read
+compiler phase boundary keeps the loads there where the device has a scheduling barrier,
+elsewhere the order is the device compiler's to keep. Two or more slots: Tensile's
+double-buffered local read
 (PrefetchLocalRead=1, min(PLR+1, LoopIters) operand buffers, Common.py 608-636): phase 0's
 operands load first, then each phase loads the next phase's operands into the next slot
 before its own matrix updates, so no phase reuses a slot an unfinished phase holds and the
