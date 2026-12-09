@@ -110,7 +110,7 @@ function launch_configuration(cfg::Type{<:Config}, C, A, B, ::Val{Mapped}, share
             static ? map(x -> Val(I(x)), (shape..., divisors...)) :
                      (map(I, shape)..., map(x -> Mantle.FastDiv32(I(x)), divisors)...),
             epilogue_scale(Float32(α)), Float32(β))
-    kern = config_kernel(cfg, ua, ub, address_index_type(dev), offsets)
+    kern = config_kernel(cfg, ua, ub, caps.address_index, offsets)
     return KernelLaunch(kern, args, splits * nblk * wgsize(cfg), wgsize(cfg))
 end
 

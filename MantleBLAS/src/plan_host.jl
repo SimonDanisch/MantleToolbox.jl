@@ -104,13 +104,12 @@ function prepare_plan(plan::GemmPlan,C,A,B; splits::Int=1,
     cfg=plan_config(plan)
     a=gemmstrides(A); b=gemmstrides(B); c=gemmstrides(C)
     dev=device
-    AI=address_index_type(dev)
+    facts=Mantle.caps(dev)
+    AI=facts.address_index
     I=params(cfg).I
-    if mapped_matrix(plan)
-        Shaders.supports_coopmat_mapped(dev,Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope())) ||
-            throw(UnsupportedPlan("device does not implement mapped matrix memory operations"))
-    end
-    reuses_operand_slot(plan) && !Shaders.supports_compiler_phase_boundary(dev) &&
+    mapped_matrix(plan) && !facts.mapped_matrix &&
+        throw(UnsupportedPlan("device does not implement mapped matrix memory operations"))
+    reuses_operand_slot(plan) && !facts.scheduling_barrier &&
         throw(UnsupportedPlan("device does not implement the requested operand-phase compiler boundary"))
     all(x->typemin(I)<=x<=typemax(I),(size(A)...,size(B)...,size(C)...,
         a[2:4]...,b[2:4]...,c[2:4]...)) ||

@@ -39,7 +39,8 @@ end
 defaultoperation(α,β,bias,epi) = Float32(α) == 1f0 && iszero(Float32(β)) &&
                                 bias === nothing && epi === identity
 capabilitykey(c) = (c.coopmat,c.tile,c.subgroup,c.coopmatsubgroup,c.sharedbudget,
-                   c.workgrouplimit,c.cores,c.warps,Tuple(c.wggran),Tuple(c.shapes),Tuple(c.shape_ranges))
+                   c.workgrouplimit,c.cores,c.warps,Tuple(c.wggran),Tuple(c.shapes),Tuple(c.shape_ranges),
+                   c.mapped_matrix,c.scheduling_barrier,c.buffer_loads,c.address_index)
 function operandkey(A)
     a = gemmstrides(A)
     (typeof(A),typeof(a[1]),eltype(A),a[2],a[3],a[4],min(16,Mantle.basealignment(a[1])),
@@ -47,7 +48,7 @@ function operandkey(A)
 end
 function measuredkey(dev,C,A,B,M,N,K)
     (M,N,K,operandkey(C),operandkey(A),operandkey(B),guardedoutput(gemmstrides(C)),
-     capabilitykey(Mantle.caps(dev)),address_index_type(dev),mapped_capability(dev),Shaders.supports_compiler_phase_boundary(dev))
+     capabilitykey(Mantle.caps(dev)))
 end
 function installchoice!(dev,C,A,B,M,N,K,choice::ExecutionChoice)
     Mantle.refuseretired(dev)

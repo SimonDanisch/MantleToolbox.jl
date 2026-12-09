@@ -1,8 +1,6 @@
 # Plan selection: explicit rankings, tuning and the default plan of devices with
 # mapped matrices (defaultplans). All cached proofs own only immutable descriptors,
 # never GPU buffers.
-mapped_capability(dev)=Shaders.supports_coopmat_mapped(dev,
-    Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope()))
 recipe_shared_bytes(cfg::Type{<:Config})=smem_bytes(cfg)
 recipe_shared_bytes(plan::GemmPlan)=shared_elements(plan_placement(plan),params(plan_config(plan)).ST)*
     sizeof(stagingtype(plan_config(plan)))+plan_scratch_bytes(plan)
@@ -38,8 +36,8 @@ function prepare_execution(choice::ExecutionChoice{<:Type{<:Config}},dev,C,A,B,M
 end
 function prepare_execution(choice::ExecutionChoice{R},dev,C,A,B,M,N,K;β=0f0) where {R<:GemmPlan}
     executionlegal(choice,Mantle.caps(dev),M,N,K,eltype(A),eltype(B),guardedoutput(gemmstrides(C),β);
-        Tc=eltype(C),mapped_supported=mapped_capability(dev),
-        phase_supported=Shaders.supports_compiler_phase_boundary(dev)) || return nothing
+        Tc=eltype(C),mapped_supported=Mantle.caps(dev).mapped_matrix,
+        phase_supported=Mantle.caps(dev).scheduling_barrier) || return nothing
     proof=try
         prepare_plan(choice.config,C,A,B;splits=choice.splits,device=dev)
     catch err
@@ -87,7 +85,7 @@ end
 # not apply (ragged shapes, unaligned operands).
 function defaultplans(dev,::Type{Ta},::Type{Tb},::Type{Tc},layouts) where {Ta,Tb,Tc}
     Ta===Tb===Float16 && Tc in (Float16,Float32) && layouts==(:r,:k) &&
-        mapped_capability(dev) && Shaders.supports_compiler_phase_boundary(dev) || return nothing
+        Mantle.caps(dev).mapped_matrix && Mantle.caps(dev).scheduling_barrier || return nothing
     (ExecutionChoice(reference_plan(depth=32,group=2,stagger=0),1),)
 end
 

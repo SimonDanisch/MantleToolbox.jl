@@ -19,18 +19,6 @@ end
 KernelLaunch(kern, args, ndrange::Integer, group::Integer) =
     KernelLaunch(kern, args, Int(ndrange), Int(group))
 
-"""Integer type for full-array address arithmetic in the device's kernels, independent
-of workgroup indices and tile-local lane offsets. Backends with pointer-width integer
-arithmetic answer Int64; on the others, the host proves the full element and byte range
-fits Int32 before launch."""
-address_index_type(::Type{<:Mantle.Device}) = Int32
-address_index_type(dev::Mantle.Device) = address_index_type(typeof(dev))
-# Mantle compiles its Vulkan backend in wherever a Vulkan loader exists. Its device
-# creation requires `shaderInt64`, physical storage-buffer address arithmetic included.
-@static if isdefined(Mantle, :LavaDevice)
-    address_index_type(::Type{Mantle.LavaDevice}) = Int64
-end
-
 """
     launch!(dev, launches)
 
