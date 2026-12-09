@@ -22,8 +22,8 @@ const SHAPES = ((1024,1024,1024), (4096,4096,4096), (2048,1024,1024), (4096,64,5
 # Flexible matrix dimensions made every multiple of the granularity up to its maximum legal:
 # tiling each of 27 such shapes like a table shape gave 7281 tuning choices at 1024^3 on an
 # RTX 3070 Laptop, aborted after 80 minutes. The derivation adds one flexible atom, the one
-# covering the default's subgroup tiles, to its five seed tiles; each in two pipelines and
-# four workgroup orders: at most 48 plans.
+# covering the default's subgroup tiles, to its five seed tiles; each in two pipelines, two
+# operation orders and four workgroup orders: at most 96 plans.
 function cpu()
     caps = flexiblecaps(1024)
     fixed = Mantle.DeviceCaps(caps; shape_ranges=Mantle.Shaders.MatrixShapeRange[])
@@ -31,7 +31,7 @@ function cpu()
         for (m, n, k) in SHAPES
             op = MB.GemmOperation(m, n, k, Float16, Float16, Float32, (:r, :k), false)
             plans = MB.derive(op, caps)
-            @test 1 <= length(plans) <= 48
+            @test 1 <= length(plans) <= 96
             # Independent of how large the range is, once it holds the subgroup tiles.
             for maxdim in (64, 4096, 2^20)
                 @test MB.derive(op, flexiblecaps(maxdim)) == plans

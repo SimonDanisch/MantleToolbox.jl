@@ -671,6 +671,8 @@ with StaggerU, 1008-1010):
   M x N tiles per subgroup, [`matrix_seeds`](@ref)), and the flexible-dimension atom
   covering the default's subgroup tiles ([`flexible_tile`](@ref));
 - each with the other store stage ([`other_stage`](@ref)): one buffer and two;
+- each opaque tile that prefetches also in Tensile's operation order, next to the MLIR
+  pipeliner's ([`with_order`](@ref));
 - each in the workgroup orders 1, 2, 4 and 8 (Tensile's WorkGroupMapping, its K stagger
   kept).
 """
@@ -702,8 +704,21 @@ function plan_specs(op::GemmOperation, facts; alternatives::Bool=true)
         alternatives || return specs
     end
     foreach(spec -> add(other_stage(spec, op, facts)), copy(specs))
+    foreach(spec -> add(with_order(spec, :tensile)), copy(specs))
     foreach(spec -> foreach(group -> add(with_group(spec, group)), (1, 2, 4, 8)), copy(specs))
     specs
+end
+
+"""The specification of an opaque matrix tile that prefetches (depth 1 or more) with its
+operations in `order`, else `nothing`: `:tensile` is Tensile's ScheduleIterAlg (Common.py
+729-732; KernelWriter.py `makeSubIterSchedule` from 922: iteration code interleaving the
+next tile's global reads and local writes with the MACs, algorithm 1 for two LDS buffers
+from 949, algorithm 3 for one from 1103), as known-layout plans run it
+([`reference_pipeline_schedule`](@ref)). Depth 0 has one order."""
+function with_order(spec::PlanSpec, order)
+    spec.contract isa StridedOperands && pipeline_params(spec.pipeline).depth >= 1 || return nothing
+    q = pipeline_params(spec.pipeline)
+    PlanSpec(spec.tile, spec.contract, spec.layouts, PipelinePlan(; q..., order), spec.traversal, spec.padded)
 end
 
 """The specification with workgroup order `group` (Tensile's WorkGroupMapping), its K
