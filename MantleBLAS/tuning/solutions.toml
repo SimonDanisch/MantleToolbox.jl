@@ -1,6 +1,7 @@
 # Tuned GEMM choices by device facts and operation (MantleBLAS.save_tuning, read by
 # MantleBLAS.load_tuning! when the package loads). HP gfx1151 through RADV, fp16 in and out:
-# tune(C, A, B; cache = true) over the derived plans at MantleToolbox 10f206ae, 2026-12-09.
+# tune(C, A, B; cache = true) over the derived plans, 2048^3 and 4096^3 at MantleToolbox
+# 10f206ae, 1024^3, 4096x4096x256 and 1024x1024x4096 at c76e5aac, 2026-12-09.
 [[choice]]
 K = 1024
 M = 1024
@@ -15,11 +16,11 @@ index = "Int32"
 layouts = ["r", "k"]
 order = "pipeliner"
 padded = true
-pipeline = [1, 0, 2, 1]
+pipeline = [1, 1, 2, 1]
 spec_layouts = ["r", "k"]
 splits = 1
-tile = [2, 2, 2, 2, 2, 32]
-traversal = [1, 0, 0]
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [8, 0, 0]
 types = ["Float16", "Float16", "Float16"]
 [[choice]]
 K = 4096
@@ -35,11 +36,11 @@ index = "Int32"
 layouts = ["r", "k"]
 order = "pipeliner"
 padded = true
-pipeline = [1, 0, 2, 1]
+pipeline = [1, 1, 2, 1]
 spec_layouts = ["r", "k"]
 splits = 1
-tile = [2, 2, 2, 2, 2, 32]
-traversal = [1, 0, 0]
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [8, 0, 0]
 types = ["Float16", "Float16", "Float16"]
 [[choice]]
 K = 2048
@@ -78,8 +79,8 @@ padded = true
 pipeline = [1, 1, 2, 1]
 spec_layouts = ["r", "k"]
 splits = 1
-tile = [2, 4, 2, 2, 2, 32]
-traversal = [1, 0, 0]
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [2, 0, 0]
 types = ["Float16", "Float16", "Float16"]
 [[choice]]
 K = 4096
