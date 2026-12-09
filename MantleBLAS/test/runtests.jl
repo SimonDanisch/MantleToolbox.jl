@@ -40,6 +40,8 @@ include(joinpath(@__DIR__, "copy_address.jl"))
 CopyAddressTests.cpu()
 include(joinpath(@__DIR__, "guarded_edges.jl"))
 GuardedEdgeTests.cpu()
+include(joinpath(@__DIR__, "grid_division.jl"))
+GridDivisionTests.cpu()
 include(joinpath(@__DIR__, "native_pipeline_codegen.jl"))
 @testset "native gfx1151 code generation" begin
     if NativePipelineCodegenTests.supported()

@@ -234,13 +234,16 @@ function cpu()
         # the Coop tile with 1519 blocks and 760 branches.
         # The register tile's count is its exact twin's plus the edge code's. Lava guards every
         # store after a throw that would leave an invocation short of a barrier, one branch
-        # each (`stopdeadinvocations!`), and the kernel's tile division `divrem(blk, G * nbm)`
-        # can throw for all Lava knows: the exact twin alone enters with 529 blocks and 262
-        # branches (2026-12-08). A bounded store takes that guard into its offset and becomes
-        # its own selection only after structurization; per-element stores would add 256.
+        # each (`stopdeadinvocations!`). While the tile mapping divided by run-time values
+        # with `divrem`, which can throw for all Lava knows, the exact twin alone entered with
+        # 529 blocks and 262 branches (2026-12-08); dividing with `griddivrem`, nothing
+        # throws, and it enters with 42 and 19, the register tile with 53 and 26 (2026-12-09,
+        # grid_division.jl). A bounded store becomes its own selection only after
+        # structurization; per-element stores would add 256.
         outer = structurization_input(MB.GemmKernel{OUTER,true,false,Int64}(), kernelargs(va=true), MB.wgsize(OUTER))
         exact = MB.Config{MB.OuterProduct{8,4,8,8},2,2,2,2,8,(1,1),true,8,Int32,1}
         twin = structurization_input(MB.GemmKernel{exact,true,false,Int64}(), kernelargs(va=true), MB.wgsize(exact))
+        @test twin.branches <= 40
         @test outer.blocks - twin.blocks <= 100
         @test outer.branches - twin.branches <= 50
         @test outer.phis <= 1500
@@ -266,10 +269,11 @@ function cpu()
 end
 
 lavaarr(T) = Mantle.Lava.LavaDeviceArray{T,2}
-"The argument types of a launch with these operand types and copy flags."
+"""The argument types of a launch with these operand types and copy flags; its dynamic
+shape is fourteen scalars and three divisors (`MB.shape_bindings`)."""
 kernelargs(; Ta=Float32, Tc=Float32, va=false, vb=false) =
     Tuple{lavaarr(Tc),lavaarr(Ta),lavaarr(Ta),Nothing,typeof(identity),Val{:r},Val{:k},Val{va},Val{vb},Val{false},Val{false},
-          NTuple{14,Int32},MB.UnitScale,Float32}
+          Tuple{ntuple(Returns(Int32), 14)..., ntuple(Returns(Mantle.FastDiv32), 3)...},MB.UnitScale,Float32}
 
 """Lava's uncached compile of `kern`: its seconds and the CFG of `main` in the module Lava
 hands to its structurization (`LAVA_DEBUG_PASSES`'s `lava_ir_3_pre_structurize.ll`)."""

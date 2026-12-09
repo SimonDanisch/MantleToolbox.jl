@@ -40,14 +40,16 @@ function gemv_prefetch_expr(T,W,accs,U,readonly)
 end
 function gemv_shuffle_expr(accs,R,KP,W)
     quote
-        sg=KI.get_sub_group_size()%Int32
+        # A subgroup's size is a power of two (Vulkan, CUDA, ROCm and Metal alike): lanes
+        # divide by it with a shift, which has no zero divisor check to throw.
+        sg=KI.get_sub_group_size()%Int32;sgshift=trailing_zeros(sg)%Int32
         offset=Int32($R)
         while offset<sg
             $([:($(accs[w])=$(Expr(:tuple,[:(VecElement($(accs[w])[$d].value+KI.shfl_down($(accs[w])[$d].value,offset))) for d in 1:4]...))) for w in 1:W]...)
             offset*=Int32(2)
         end
-        if tid%sg<Int32($R)
-            $([:(@inbounds s[(tid÷sg)*Int32($R)+rowlane+Int32($(1+(w-1)*R*KP))]=$(accs[w])) for w in 1:W]...)
+        if tid&(sg-Int32(1))<Int32($R)
+            $([:(@inbounds s[(tid>>sgshift)*Int32($R)+rowlane+Int32($(1+(w-1)*R*KP))]=$(accs[w])) for w in 1:W]...)
         end
     end
 end
@@ -65,7 +67,7 @@ function gemv_body(T,R,KP,U,localreduce)
             k0=ks*chunk;k1=min(K,k0+chunk)
             s=KI.localmemory(V4f,Val(($(R*KP*W),)))
         end : quote
-            sp,rb=divrem((KI.get_group_id().x-1)%Int32,nrb)
+            sp,rb=griddivrem((KI.get_group_id().x-1)%Int32,nrb)
             m0=(rb*Int32($R)+tid)*Int32($V)
             k0=sp*kchunk;k1=min(K,k0+kchunk)
         end)
@@ -94,7 +96,7 @@ function gemv_body(T,R,KP,U,localreduce)
         $(gemv_shuffle_expr(accs,R,KP,W))
         KI.barrier(KI.LOCAL_MEM_FENCE)
         if tid<Int32($R)
-            for q in Int32(1):(Int32($(R*KP))÷sg-Int32(1))
+            for q in Int32(1):((Int32($(R*KP))>>sgshift)-Int32(1))
                 $([quote
                     @inbounds v=s[tid+q*Int32($R)+Int32($(1+(w-1)*R*KP))]
                     $(accs[w])=$(Expr(:tuple,[:(VecElement($(accs[w])[$d].value+v[$d].value)) for d in 1:4]...))
@@ -125,8 +127,9 @@ function gemv_body(T,R,KP,U,localreduce)
     end
 end
 
+# `nrb`: the row blocks a split's workgroups cover, as a divisor (`griddivrem`).
 @generated function gemv_kernel!(P,A,x,::Val{WG},M::Int32,K::Int32,ao::Int32,ac::Int32,
-        xo::Int32,xs::Int32,kchunk::Int32,nrb::Int32) where {WG}
+        xo::Int32,xs::Int32,kchunk::Int32,nrb::Mantle.FastDiv32) where {WG}
     gemv_body(eltype(A),WG,1,1,false)
 end
 
@@ -155,7 +158,11 @@ function gemv_launches(y, A, x, splits::Int; α = 1f0, β = 0f0, bias = nothing,
     kchunk = cld(K, splits)
     # x as a vector: element k (0-based) at xs[1][xo + k*stride]
     xo, xstride = xs[2], (size(x, 1) == 1 ? xs[4] : xs[3])
-    args = (P, a[1], xs[1], Val(wg), Int32(M), Int32(K), Int32(a[2]), Int32(a[4]), Int32(xo), Int32(xstride), Int32(kchunk), Int32(nrb))
+    # The grid's indices, below splits * nrb, divide by nrb exactly up to typemax(Int32); an empty A
+    # runs no workgroup.
+    Int128(splits) * nrb <= typemax(Int32) || throw(ArgumentError("gemv: $(splits) splits of $(nrb) row blocks exceed typemax(Int32) workgroups"))
+    args = (P, a[1], xs[1], Val(wg), Int32(M), Int32(K), Int32(a[2]), Int32(a[4]), Int32(xo), Int32(xstride), Int32(kchunk),
+            Mantle.FastDiv32(Int32(max(nrb, 1))))
     return [KernelLaunch(gemv_kernel!, args, splits * nrb * wg, wg), reduce_launch(y, P; α, β, bias, epi)]
 end
 

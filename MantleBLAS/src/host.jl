@@ -107,11 +107,26 @@ function launch_configuration(cfg::Type{<:Config}, C, A, B, ::Val{Mapped}, share
     # `static`: the shape and strides as `Val`s, one kernel per shape (`shape_bindings`)
     shape = (M, N, K, c[2], c[3], c[4], a[2], a[3], a[4], b[2], b[3], b[4],
              ksplit, splits == 1 ? 0 : M * N)
+    divisors = grid_divisors(cfg, M, N, splits)
     args = (c[1], a[1], b[1], bias, epi, Val(la), Val(lb), Val(va), Val(vb), Val(so), Val(splits > 1),
-            static ? map(x -> Val(I(x)), shape) : map(I, shape),
+            static ? map(x -> Val(I(x)), (shape..., divisors...)) :
+                     (map(I, shape)..., map(x -> Mantle.FastDiv32(I(x)), divisors)...),
             epilogue_scale(Float32(α)), Float32(β))
     kern = config_kernel(cfg, ua, ub, address_index_type(dev))
     return KernelLaunch(kern, args, splits * nblk * wgsize(cfg), wgsize(cfg); workgroup_bound)
+end
+
+# The tile mapping's run-time divisors (`grid_tile`): `tiles` output tiles per split, `rows`
+# tiles per group of G column blocks, and the last group's width `tail`, in 1:G. The kernel
+# divides grid indices, below `splits * tiles`, by them with `griddivrem`, exact for
+# dividends and divisors up to typemax(Int32) (`I` converts the divisors, checked). An
+# empty grid runs no workgroup, and its divisors are 1.
+function grid_divisors(cfg, M, N, splits)
+    G = params(cfg).G
+    nbm = cld(M, bm(cfg)); nbn = cld(N, bn(cfg))
+    Int128(splits) * nbm * nbn <= typemax(Int32) || throw(ArgumentError(
+        "$(splits) splits of $(nbm)x$(nbn) tiles exceed typemax(Int32) workgroups"))
+    return map(x -> max(x, 1), (nbm * nbn, G * nbm, nbn - G * (cld(nbn, G) - 1)))
 end
 
 """Host proof for a guarded tile's bounded accesses: an R x BK block of A and of B, and the
@@ -126,11 +141,13 @@ guarded_offsets_fit(cfg, a, b, c, Ta, Tb, Tc) =
     ua ? (ub ? GemmKernel{cfg,true,true,AI}() : GemmKernel{cfg,true,false,AI}()) :
          (ub ? GemmKernel{cfg,false,true,AI}() : GemmKernel{cfg,false,false,AI}())
 
-"""`C = epi.(α * Σ_s P[:, :, s] + β * C .+ bias)`: the end of a split-K product."""
-function splitk_reduce!(C, P, bias, epi, M::Int32, N::Int32, S::Int32, co, cr, cc, α::Float32, β::Float32)
+"""`C = epi.(α * Σ_s P[:, :, s] + β * C .+ bias)`: the end of a split-K product. `rows`
+is C's row count M as a divisor."""
+function splitk_reduce!(C, P, bias, epi, rows::Mantle.FastDiv32, N::Int32, S::Int32, co, cr, cc, α::Float32, β::Float32)
+    M = rows.d % Int32
     idx = (KI.get_global_id().x - 1) % Int32
     if idx < M * N
-        j, i = divrem(idx, M)
+        j, i = griddivrem(idx, rows)
         v = 0f0
         s = Int32(0)
         while s < S
@@ -147,6 +164,9 @@ end
 function reduce_launch(C, partials; α = 1f0, β = 0f0, bias = nothing, epi = identity)
     M, N, S = size(partials)
     c = gemmstrides(C)
-    args = (c[1], partials, bias, epi, Int32(M), Int32(N), Int32(S), Int32(c[2]), Int32(c[3]), Int32(c[4]), Float32(α), Float32(β))
+    # The kernel's Int32 indices, the element below M * N it divides by M included, run
+    # over all planes; an empty C runs no workgroup.
+    Int128(M) * N * S <= typemax(Int32) || throw(ArgumentError("split partials of $(M)x$(N)x$(S) exceed 32-bit indices"))
+    args = (c[1], partials, bias, epi, Mantle.FastDiv32(Int32(max(M, 1))), Int32(N), Int32(S), Int32(c[2]), Int32(c[3]), Int32(c[4]), Float32(α), Float32(β))
     return KernelLaunch(splitk_reduce!, args, M * N, 256)
 end

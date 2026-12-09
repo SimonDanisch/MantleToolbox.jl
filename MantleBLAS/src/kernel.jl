@@ -162,27 +162,16 @@ function gemm_body(P, UA, UB, VC, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT)
         $allocation
         $(scratch_size > 0 ? :(sC = KI.localmemory(Float32, Val(($(scratch_size ÷ 4),)))) : nothing)
         tid = (KI.get_local_id().x - 1) % $I
-        # tile order: groups of G column blocks share a row block's A tile in cache
-        nbm = (M + $I($(BM - 1))) ÷ $I($BM); nbn = (N + $I($(BN - 1))) ÷ $I($BN)
-        # split K: the grid is the tiles times the splits; split `sp` multiplies K range
-        # [kstart, kstart + ksplit) into its own plane of C, `ps` elements apart
+        sp, bi, bj = grid_tile((KI.get_group_id().x - 1) % $I, (N + $I($(BN - 1))) ÷ $I($BN), tiles, rows, tail,
+                               Val($(p.G)), Val($SPLIT))
+        # split K: split `sp` multiplies K range [kstart, kstart + ksplit) into its own plane
+        # of C, `ps` elements apart
         $(SPLIT ? quote
-            sp, blk = divrem((KI.get_group_id().x - 1) % $I, nbm * nbn)
             kstart = sp * ksplit
             K = min(K, kstart + ksplit)
             co = co + sp * ps
-        end : quote
-            blk = (KI.get_group_id().x - 1) % $I
-            kstart = $I(0)
-        end)
-        grp, r = divrem(blk, $I($(p.G)) * nbm)
-        first = grp * $I($(p.G))
-        # Every dispatched group has at least one column tile. State that bound
-        # explicitly so division cannot introduce exception branches around the
-        # matrix operations that follow it.
-        gw = max($I(1), min($I($(p.G)), nbn - first))
-        bi, bjr = divrem(r, gw)
-        tm = bi * $I($BM); tn = (first + bjr) * $I($BN)
+        end : :(kstart = $I(0)))
+        tm = bi * $I($BM); tn = bj * $I($BN)
         s, lane = divrem(tid, $I($(lanes(AT))))
         am = (s % $I($(p.WM))) * $I($(STM * atom_m(AT)))
         an = (s ÷ $I($(p.WM))) * $I($(STN * atom_n(AT)))
@@ -210,15 +199,45 @@ config_gemm_body(cfg, UA, UB, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT) =
 
 # The body's bindings of the launch shape, the one argument `shape` of type `S`: `M, N, K`,
 # C's offset and row and column strides `co, cr, cc`, A's `ao, ar, ac`, B's `bo, br, bc`, the
-# split K range `ksplit` and plane stride `ps`. Each arrives as a value, or as a `Val` for a
-# kernel compiled for one shape: that binds as a constant of index type `I`, so the compiler
-# folds every address computation it enters. One argument rather than fourteen keeps a
-# generator's arguments, static parameters included, within the 32 Julia marks `@nospecialize`.
+# split K range `ksplit` and plane stride `ps`, and the tile mapping's divisors `tiles, rows,
+# tail` (`grid_divisors`). Each arrives as a value (a divisor as a `Mantle.FastDiv32`), or as
+# a `Val` for a kernel compiled for one shape: that binds as a constant of index type `I`, so
+# the compiler folds every address computation and division it enters. One argument rather
+# than seventeen keeps a generator's arguments, static parameters included, within the 32
+# Julia marks `@nospecialize`.
 function shape_bindings(::Type{S}, ::Type{I}) where {S<:Tuple,I}
-    names = (:M, :N, :K, :co, :cr, :cc, :ao, :ar, :ac, :bo, :br, :bc, :ksplit, :ps)
+    names = (:M, :N, :K, :co, :cr, :cc, :ao, :ar, :ac, :bo, :br, :bc, :ksplit, :ps, :tiles, :rows, :tail)
     length(names) == fieldcount(S) || throw(ArgumentError("a GEMM launch shape has $(length(names)) entries, not $(fieldcount(S))"))
     [t <: Val ? :($n = $(I(t.parameters[1]))) : :($n = shape[$i]) for (i, (n, t)) in enumerate(zip(names, fieldtypes(S)))]
 end
+
+# Quotient and remainder of a grid index `n` by a divisor of the tile mapping. A constant
+# (a static shape's) divides plainly and the compiler folds it. A run-time divisor arrives
+# as the multiplier and shift the host computed (`Mantle.FastDiv32`, the scheme of CUTLASS's
+# FastDivmod): a high multiply, an add and a shift, without the zero and overflow checks of
+# an integer division, whose throws Lava turns into branches around every later store.
+# Exact for `0 <= n < 2^31` and divisors in `1:typemax(Int32)`, which `grid_divisors` checks.
+@inline griddivrem(n::I, d::I) where {I<:Integer} = divrem(n, d)
+@inline function griddivrem(n::I, f::Mantle.FastDiv32) where {I<:Integer}
+    u = n % UInt32
+    q = Mantle.fastdiv(u, f)
+    return (q % I, (u - q * f.d) % I)
+end
+
+# Workgroup `g`'s split `sp` and output tile `(bi, bj)` in tile units, the split's tiles in
+# groups of G column blocks, which share a row block's A tile in cache. The divisors are the
+# host's (`grid_divisors`): `tiles` per split, `rows` per group, and the last group's width
+# `tail` where G does not divide the `nbn` column blocks. Both divisions of a group's tiles
+# are a few instructions, selected rather than branched over.
+@inline function grid_tile(g::I, nbn::I, tiles, rows, tail, ::Val{G}, split::Val) where {I<:Integer,G}
+    sp, blk = split_tile(g, tiles, split)
+    grp, r = griddivrem(blk, rows)
+    first = grp * I(G)
+    bi, bjr = ifelse(first + I(G) <= nbn, divrem(r, I(G)), griddivrem(r, tail))
+    return sp, bi, first + bjr
+end
+@inline split_tile(g::I, tiles, ::Val{true}) where {I<:Integer} = griddivrem(g, tiles)
+@inline split_tile(g::I, tiles, ::Val{false}) where {I<:Integer} = (zero(I), g)
 
 @generated function (::GemmKernel{CFG,UA,UB,AI})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB}, ::Val{SO}, ::Val{SPLIT},
         shape, α, β) where {CFG,UA,UB,AI,LA,LB,VA,VB,SO,SPLIT}
