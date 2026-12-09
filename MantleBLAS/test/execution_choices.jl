@@ -38,7 +38,8 @@ function cpu()
         @test ragged == ExecutionChoice(guard,1)
     end
     @testset "execution choice tuning pool" begin
-        pool(available; c=C, shape=(512,512,512)) = MB.tuningchoices(available,d,c,A,B,shape...)
+        pool(available; c=C, shape=(512,512,512)) =
+            MB.tuningchoices(available,d,c,RecordedMatrix{Float16}((shape[1],shape[3])),RecordedMatrix{Float16}((shape[3],shape[2])),shape...)
         @test Set(pool((plan,))) == Set((one,two))
         @test pool((one,)) == [one]
         both = pool((plan,guard))

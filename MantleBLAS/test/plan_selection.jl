@@ -85,7 +85,7 @@ function cpu()
         d.limits=facts(mapped=false)
         @test B.tuningchoices((choice,fallback),d,c,a,b,128,128,64)==[fallback]
         d.limits=facts()
-        scalar=testplan(testtile(B.register_atom(64),2,2,2,2,4;exact=false,facts=facts()),facts();layouts=(:k,:k))
+        scalar=testplan(testtile(B.register_atom(64),2,2,2,2,16;exact=false,facts=facts()),facts();layouts=(:k,:k))
         sa=probe(Float32,(71,35),d);sb=probe(Float32,(35,67),d);sc=probe(Float32,(71,67),d)
         scalar_choice=ExecutionChoice(scalar,1)
         selected_scalar=B.selectexecution(d,sc,sa,sb,71,67,35;β=.25f0,ranking=(scalar_choice,))
@@ -106,7 +106,7 @@ function cpu()
         @test B.measuredchoice(d,c,probe(Float16,(128,64),d;alignment=4),b,128,128,64)===nothing
         @test B.measuredchoice(d,probe(Float32,(128,128),d;offset=2),a,b,128,128,64)===nothing
         # Every fact keys the installed choice.
-        for changed in (facts(address=Int32),facts(barrier=false),facts(mapped=false),Mantle.DeviceCaps(facts();buffer_loads=false))
+        for changed in (facts(address=Int32),facts(barrier=false),facts(mapped=false),Mantle.DeviceCaps(facts();buffer_loads=true))
             d.limits=changed
             @test B.measuredchoice(d,c,a,b,128,128,64)===nothing
         end
@@ -127,7 +127,8 @@ function cpu()
         selected=B.selectexecution(d,C,A,Bm,256,256,256)
         @test B.mapped_matrix(selected.config) && selected.prepared isa B.PreparedPlan
         gemm!(C,A,Bm;α=.5f0,β=.25f0,epi=abs)
-        @test typeof(only(d.launches).kern)<:B.GemmKernel
+        # 256^3 is 4 tiles for 20 cores: the default splits K, a product and a reduction.
+        @test typeof(first(d.launches).kern)<:B.GemmKernel && length(d.launches)==(selected.splits==1 ? 1 : 2)
         rowmajor=probe(Float16,(256,256),d;steps=(256,1))
         @test !B.mapped_matrix(B.selectexecution(d,C,rowmajor,Bm,256,256,256).config)
         sa=probe(Float32,(256,256),d)
@@ -156,7 +157,7 @@ end
 function gpu(d)
     caps=Mantle.caps(d)
     @testset "public explicit plan GEMM and tuning $(typeof(d))" begin
-        scalar=testplan(testtile(B.register_atom(B.register_lanes(caps)),2,2,2,2,4;exact=false,facts=caps),caps;layouts=(:k,:k))
+        scalar=testplan(testtile(B.register_atom(B.register_lanes(caps)),2,2,2,2,16;exact=false,facts=caps),caps;layouts=(:k,:k))
         if fits(scalar,caps)
             ah=rand(Float32,71,35).-0.5f0;bh=rand(Float32,35,67).-0.5f0
             a=KI.allocate(d,Float32,size(ah));copyto!(a,ah)

@@ -170,7 +170,7 @@ function cpu(B=MB)
         @test all(maps[i](r,c)==maps[1](r,c)+i-1 for i in 1:4,r in 0:15,c in 0:15)
         @test B.bundled_output_rows(mma(32))
         # Fragments one atom apart are no bundle.
-        @test !B.bundled_output_rows(B.TiledMMA(B.MatrixAtom(B.Coop;transposed=true);subgroups=(2,2),atoms=(4,4,2)))
+        @test !B.bundled_output_rows(B.TiledMMA(B.MatrixAtom(B.Coop;transposed=true,contract=B.MappedOperands());subgroups=(2,2),atoms=(4,4,2)))
     end
     @testset "Transposed physical product preserves logical GEMM" begin
         depth=32

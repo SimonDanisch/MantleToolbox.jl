@@ -190,7 +190,7 @@ function host_launch()
             @test planned.args[8]===Val(true)
         end
         @test_throws DimensionMismatch B.launch(p,c,a,PlanHostArray(Float16,(63,128),d))
-        @test_throws ArgumentError B.launch(p,c,a,b;splits=0)
+        @test_throws B.UnsupportedPlan B.launch(p,c,a,b;splits=0)
         @test_throws B.UnsupportedPlan B.launch(p,c,a,b;β=.5f0)
         misaligned=PlanHostArray(Float16,(128,128),d;offset=2)
         @test_throws B.UnsupportedPlan B.launch(p,misaligned,a,b)
@@ -284,7 +284,7 @@ function host_launch()
         wide=PlanHostArray(Float16,(1<<16,(1<<15)+128),d)
         a2=PlanHostArray(Float16,(1<<16,64),d); b2=PlanHostArray(Float16,(64,(1<<15)+128),d)
         @test_throws B.UnsupportedPlan B.launch(p,wide,a2,b2;static=false)
-        @test_throws B.UnsupportedPlan B.launch(g,PlanHostArray(Float32,(17_000_000,129),d),
+        @test_throws B.UnsupportedPlan B.launch(testplan(B.guardedtile(tile),(0,1,1);group=2),PlanHostArray(Float32,(17_000_000,129),d),
             PlanHostArray(Float16,(17_000_000,64),d),PlanHostArray(Float16,(64,129),d);static=false)
         # An output just below the index type launches.
         below=PlanHostArray(Float16,(1<<16,(1<<15)-128),d)

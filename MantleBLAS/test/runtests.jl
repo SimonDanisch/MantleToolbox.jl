@@ -102,7 +102,8 @@ function tuningtests(d)
     A = KI.allocate(d, T, (128, 128)); copyto!(A, rand(T, 128, 128))
     B = KI.allocate(d, T, (128, 128)); copyto!(B, rand(T, 128, 128))
     C = KI.allocate(d, Float32, (128, 128)); copyto!(C, fill(7f0, 128, 128))
-    pool = MantleBLAS.derive(MantleBLAS.GemmOperation(C, A, B), caps)[1:min(2, end)]
+    # Plans of different types: a vector of one plan type cannot take the buffered one.
+    pool = Any[MantleBLAS.derive(MantleBLAS.GemmOperation(C, A, B), caps)[1:min(2, end)]...]
     buffered = T === Float16 ? plan(d, Coop, 2, 2, 2, 2, 2; stages = (1, 0)) : plan(d, register(d), 1, 1, 2, 2, 16; stages = (2, 1))
     fits(buffered, caps) && push!(pool, buffered)
     @testset "tuning preserves output" begin

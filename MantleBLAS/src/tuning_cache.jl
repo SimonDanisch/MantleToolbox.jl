@@ -50,7 +50,7 @@ function measuredkey(dev,C,A,B,M,N,K)
 end
 function installchoice!(dev,C,A,B,M,N,K,choice::ExecutionChoice)
     Mantle.refuseretired(dev)
-    validated=prepare_execution(choice,dev,C,A,B,M,N,K)
+    validated=prepare_execution(choice,dev,C,A,B)
     validated===nothing && throw(ArgumentError("measured GEMM choice is no longer legal for this operation"))
     key = measuredkey(dev,C,A,B,M,N,K)
     plan = validated.config

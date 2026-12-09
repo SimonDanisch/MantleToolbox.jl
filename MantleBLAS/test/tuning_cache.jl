@@ -31,7 +31,9 @@ function cpu()
         @test fallback != winner
         @test MB.measuredchoice(d,a,a,a,128,128,128) === nothing
         MB.installchoice!(d,a,a,a,128,128,128,winner)
-        @test MB.selectexecution(d,a,a,a,128,128,128) === winner
+        # The installed entry is the choice with its host proof: equal to the plain choice.
+        installed = MB.selectexecution(d,a,a,a,128,128,128)
+        @test installed == winner && installed.prepared isa MB.PreparedPlan
         # tune's reference stays the untuned choice while another one is installed.
         @test MB.derivedexecution(d,a,a,a) == fallback
         @test MB.measuredchoice(other,a,a,a,128,128,128) === nothing
@@ -51,14 +53,14 @@ function cpu()
         d.caps = Mantle.DeviceCaps(d.caps;cores=16)
         @test MB.measuredchoice(d,a,a,a,128,128,128) === nothing
         d.caps = other.caps
-        @test MB.measuredchoice(d,a,a,a,128,128,128) === winner
+        @test MB.measuredchoice(d,a,a,a,128,128,128) == winner
         # Invalid choices cannot replace the immutable validated entry.
         ring = testplan(MB.plan_tile(plan), d.caps; stages=(1,0))
         @test MB.plan_buffers(ring) == 2
         @test_throws ArgumentError MB.installchoice!(d,a,a,a,128,128,128,ExecutionChoice(ring,2))
-        @test MB.measuredchoice(d,a,a,a,128,128,128) === winner
+        @test MB.measuredchoice(d,a,a,a,128,128,128) == winner
         clear_tuning!(other)
-        @test MB.measuredchoice(d,a,a,a,128,128,128) === winner
+        @test MB.measuredchoice(d,a,a,a,128,128,128) == winner
         clear_tuning!(d)
         @test MB.selectexecution(d,a,a,a,128,128,128) == fallback
         MB.installchoice!(d,a,a,a,128,128,128,winner)
