@@ -1,7 +1,7 @@
 # Tuned GEMM choices by device facts and operation (MantleBLAS.save_tuning, read by
 # MantleBLAS.load_tuning! when the package loads). HP gfx1151 through RADV, fp16 in and out:
 # tune(C, A, B; cache = true) over the derived plans, 2048^3 and 4096^3 at MantleToolbox
-# 10f206ae, 1024^3, 4096x4096x256 and 1024x1024x4096 at c76e5aac, 2026-12-09.
+# 10f206ae, 1024^3, 4096x4096x256 and 1024x1024x4096 at a3dfe9e8, 2026-12-09.
 [[choice]]
 K = 1024
 M = 1024
@@ -14,7 +14,7 @@ facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UIn
 guarded_output = false
 index = "Int32"
 layouts = ["r", "k"]
-order = "pipeliner"
+order = "tensile"
 padded = true
 pipeline = [1, 1, 2, 1]
 spec_layouts = ["r", "k"]
@@ -34,7 +34,7 @@ facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UIn
 guarded_output = false
 index = "Int32"
 layouts = ["r", "k"]
-order = "pipeliner"
+order = "tensile"
 padded = true
 pipeline = [1, 1, 2, 1]
 spec_layouts = ["r", "k"]
@@ -74,7 +74,7 @@ facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UIn
 guarded_output = false
 index = "Int32"
 layouts = ["r", "k"]
-order = "pipeliner"
+order = "tensile"
 padded = true
 pipeline = [1, 1, 2, 1]
 spec_layouts = ["r", "k"]
