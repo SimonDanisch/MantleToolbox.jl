@@ -212,9 +212,14 @@ function cpu(;artifact_dir=nothing)
             moves=count(startswith("v_mov_b16"),loop)
             @test depth==16 ? (elements,moves)==(16,0) : elements==0 && moves>0
         end
-        # Its four copies of each operand share one lane offset; the copies' deltas are
-        # uniform bases (`UniformRepetitions`): one vector address operation per operand.
-        loop=main_loop_lines(gemm_asm(MB.PlannedGemmKernel{MB.reference_plan(depth=16),true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k16-stores"))
+        # With uniform repetition offsets (`UniformRepetitions`, Tensile's SGPR offsets, which
+        # it takes for buffer loads) the four copies of each operand share one lane offset and
+        # the copies' deltas are uniform bases: one vector address operation per operand.
+        k16=MB.reference_plan(depth=16)
+        uniform=MB.GemmPlan(MB.plan_config(k16),MB.with_repetitions(k16.copy_a,MB.UniformRepetitions()),
+            MB.with_repetitions(k16.copy_b,MB.UniformRepetitions());matrix=k16.matrix,pipeline=k16.pipeline,
+            traversal=k16.traversal,storage_elements=MB.plan_storage(k16))
+        loop=main_loop_lines(gemm_asm(MB.PlannedGemmKernel{uniform,true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k16-uniform-offsets"))
         @test count(l->startswith(l,"v_") && !startswith(l,"v_wmma"),loop)==2
         @test count(startswith("global_load_b64 "),loop)==8
     end

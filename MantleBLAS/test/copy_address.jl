@@ -67,7 +67,11 @@ function cpu()
     end
     @testset "Generated copy addresses" begin
         two = MB.reference_plan(depth=32, buffers=2)
-        uniform = MB.planned_copy_program(two, :A, :r, :vec, Float16, MB.UniformBase{Int64}(), Int64)
+        # A's repetitions at uniform offsets, as a buffer-load copy takes them (Tensile's
+        # UseSgprForGRO); the reference plans' global loads take lane offsets.
+        shared = MB.GemmPlan(MB.plan_config(two), MB.with_repetitions(two.copy_a, MB.UniformRepetitions()), two.copy_b;
+            matrix=two.matrix, pipeline=two.pipeline, traversal=two.traversal, storage_elements=MB.plan_storage(two))
+        uniform = MB.planned_copy_program(shared, :A, :r, :vec, Float16, MB.UniformBase{Int64}(), Int64)
         block = MB.planned_copy_program(two, :A, :r, :vec, Float16, MB.BlockBase{Int64}(), Int64)
         fetches(prog) = string(Expr(:block, prog.fetches...))
         # One base per operand before the K loop; fetches only offset it.

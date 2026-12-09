@@ -165,20 +165,30 @@ GemmPlan(cfg::Type{<:Config}; input_types=(Float16,Float16), copy_order=(:r,:k))
 """
     global_read_offsets(copies, sw; wide) -> copies
 
-The copies with their repetitions addressed by Tensile's rule for global read offsets
-(`UseSgprForGRO=-1`, SolutionStructs.py 4642-4651): one lane offset per copy and a uniform
-offset per repetition (Tensile's SGPR offsets from GlobalReadOffset+0, Common.py 833-840)
-unless the kernel issues more than 35 global loads per thread over all its copies, then a
+The copies with their repetitions addressed by Tensile's rule for global read offsets: one
+lane offset per copy and a uniform offset per repetition (Tensile's SGPR offsets from
+GlobalReadOffset+0, Common.py 833-840) where [`uniform_read_offsets`](@ref) says so, else a
 lane offset per repetition (its VGPR offsets). A repetition is one load where `wide` says
 the copy reads whole vectors, else one per element. A copy whose threads disagree on a
 repetition's delta (a swizzled destination) has no uniform offsets and keeps lane offsets,
 as Tensile keeps VGPR offsets where its pointer shift must move them (4597-4600).
 """
 function global_read_offsets(copies::Tuple,sw;wide=map(c->true,copies))
-    loads=sum(map(copy_loads,copies,wide))
-    map(c->with_repetitions(c,loads<=35 && uniform_repetitions(c,sw) ? UniformRepetitions() : LaneRepetitions()),copies)
+    uniform=uniform_read_offsets(all(buffer_loads,copies),sum(map(copy_loads,copies,wide)))
+    map(c->with_repetitions(c,uniform && uniform_repetitions(c,sw) ? UniformRepetitions() : LaneRepetitions()),copies)
 end
 copy_loads(copy,wide::Bool)=(repetitions=shape_size(layout_shape(copy.map.layout)[3]); wide ? repetitions : repetitions*copy_width(copy))
+"""Tensile's `UseSgprForGRO` decision for a kernel issuing `loads` global loads per thread:
+uniform offsets only with buffer loads, whose uniform offset operand takes them (without
+buffer loads Tensile turns the option off, SolutionStructs.py 3316-3322), and then only
+up to 35 loads (`UseSgprForGRO=-1`, 4642-4651)."""
+uniform_read_offsets(buffer_loads::Bool,loads)=buffer_loads && loads<=35
+"""Whether a copy reads its interior blocks, those of every K loop iteration, through buffer
+loads. A [`GlobalLoad`](@ref) reads them through global loads on every backend: Vulkan's
+physical storage buffer loads, ROCm's and CUDA's global loads. Only a guarded copy's edge
+blocks go through `Shaders.bounded_load`, a buffer load on ROCm."""
+buffer_loads(copy::CopyPlan)=buffer_loads(copy_load(copy))
+buffer_loads(::GlobalLoad)=false
 with_repetitions(copy,repetitions::RepetitionAddress)=CopyPlan(copy.map,copy.source,copy.destination,
     GlobalLoad(copy_width(copy);alignment_bytes=copy_alignment(copy),repetitions,bounds=copy_bounds(copy)),copy_store(copy))
 
@@ -251,9 +261,11 @@ function reference_plan(depth,buffers,group,stagger,exact,swizzled_b)
     # tile ran 1.2% below 24 moves and 7 stores at 4096x4096x256.
     a=CopyPlan(copy_ownership(acopy,(128,depth)),base.copy_a.source,shared_a,load,SharedStore(depth==16 ? 1 : nothing))
     b=CopyPlan(bownership,base.copy_b.source,shared_b,load)
-    # Four 8- or 16-byte loads per operand: one lane offset per operand and a uniform base
-    # per copy, as Tensile does (2 instead of 8 vector address operations per K16 tile,
-    # +0.7% at 1024x1024x4096 on gfx1151). A swizzled B has no uniform repetition offset.
+    # Four 8- or 16-byte loads per operand, addressed by Tensile's rule: global loads take
+    # a lane offset per repetition. (Uniform bases, which Tensile takes only for buffer
+    # loads, saved 6 vector address operations per K16 tile, +0.7% at 1024x1024x4096 on
+    # gfx1151, and moved eight address reloads into the K32 loop, within 0.3% at
+    # 4096x4096x256.)
     a,b=global_read_offsets((a,b),sharedwidth(cfg))
     extents=(storage_extent(shared_a),storage_extent(shared_b))
     GemmPlan(cfg,a,b;matrix=mma,

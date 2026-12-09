@@ -44,19 +44,23 @@ function cpu()
         @test p.copy_b.map(1,0,0)!=q.copy_b.map(1,0,0)
         @test isbitstype(typeof(p))
         @test B.plan_config(p)===cfg
-        # Tensile's UseSgprForGRO rule: uniform repetition offsets up to 35 global loads per
-        # thread over both copies (4 + 4 wide ones here), lane offsets past them (element
-        # loads: 32 + 32 here); a copy without uniform deltas keeps lane offsets.
-        @test B.copy_repetitions(p.copy_a)===B.copy_repetitions(p.copy_b)===B.UniformRepetitions()
+        # Tensile's UseSgprForGRO rule: uniform repetition offsets only with buffer loads,
+        # and then up to 35 loads per thread over both copies (4 + 4 wide ones here, 32 + 32
+        # element loads). These copies issue global loads, so every count takes lane
+        # offsets; 10c4000d gave them uniform ones, on Vulkan too, where loads never are
+        # buffer loads.
+        @test B.copy_repetitions(p.copy_a)===B.copy_repetitions(p.copy_b)===B.LaneRepetitions()
         plain=B.Config{B.Coop,4,4,2,2,2,(2,2),true,8,Int32,1}
         copies=(B.operand_copy_plan(plain,:A,Float16),B.operand_copy_plan(plain,:B,Float16))
         @test map(B.copy_loads,copies,(true,true))==(4,4) && map(B.copy_loads,copies,(false,false))==(32,32)
-        @test all(c->B.copy_repetitions(c)===B.UniformRepetitions(),B.global_read_offsets(copies,4))
-        @test all(c->B.copy_repetitions(c)===B.LaneRepetitions(),B.global_read_offsets(copies,4;wide=(false,false)))
+        @test !any(B.buffer_loads,copies)
+        @test all(c->B.copy_repetitions(c)===B.LaneRepetitions(),B.global_read_offsets(copies,4))
+        @test B.uniform_read_offsets(true,8) && B.uniform_read_offsets(true,35)
         # 4 + 32 = 36 loads: one past the rule's bound.
-        @test all(c->B.copy_repetitions(c)===B.LaneRepetitions(),B.global_read_offsets(copies,4;wide=(true,false)))
+        @test !B.uniform_read_offsets(true,36) && !B.uniform_read_offsets(false,8)
+        # A swizzled B moves rows' units differently per repetition: no uniform delta.
         swizzled=B.reference_plan(depth=32,swizzled_b=true)
-        @test B.copy_repetitions(swizzled.copy_a)===B.UniformRepetitions() && B.copy_repetitions(swizzled.copy_b)===B.LaneRepetitions()
+        @test B.uniform_repetitions(swizzled.copy_a,8) && !B.uniform_repetitions(swizzled.copy_b,8)
         # A lowered copy evaluates its partitions (CuTe's partition_S/D, composed at generation
         # time): the same rows, K and destinations as its copy map. A 192-row tile's passes do
         # not cover whole rows of blocks; its A partition composes at run time.
@@ -121,9 +125,9 @@ function cpu()
             stores,unit=B.shared_stores(ref.copy_a,B.sharedwidth(B.plan_config(ref)))
             @test B.copy_store_width(ref.copy_a)===(depth==16 ? 1 : nothing)
             @test B.copy_store_width(ref.copy_b)===nothing
-            # Tensile's UseSgprForGRO rule: eight loads per thread, so one lane offset and
-            # uniform repetition offsets per copy, for every recipe.
-            @test B.copy_repetitions(ref.copy_a)===B.copy_repetitions(ref.copy_b)===B.UniformRepetitions()
+            # Tensile's UseSgprForGRO rule: global loads, not buffer loads, so a lane offset
+            # per repetition, for every recipe.
+            @test B.copy_repetitions(ref.copy_a)===B.copy_repetitions(ref.copy_b)===B.LaneRepetitions()
             # The one-element store atom is narrower than the pairs its threads fill:
             # its stores are fenced apart; the widest stores need no fence.
             @test B.fenced_stores(ref.copy_a,8)==(depth==16) && !B.fenced_stores(ref.copy_b,8)

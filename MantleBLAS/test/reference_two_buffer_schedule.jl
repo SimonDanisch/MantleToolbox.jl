@@ -284,11 +284,13 @@ function cpu()
             traversal=plan.traversal,storage_elements=(4096,4608))
         @test MB.validate_plan(separate)
         @test MB.recipe_shared_bytes(separate)==2*(4096+4608)*2
-        # Shared copy bases: one lane offset per operand. B keeps Tensile's write offsets
-        # 0/576/1152/1728 bytes; paired A stores 8-byte register pairs of two rows, one
-        # block per fragment (offsets in elements from the first store).
-        @test MB.copy_repetitions(plan.copy_a)===MB.copy_repetitions(plan.copy_b)===MB.UniformRepetitions()
-        @test MB.copy_repetitions(MB.reference_plan(depth=32).copy_a)===MB.UniformRepetitions()
+        # Global loads, not buffer loads: a lane offset per repetition (Tensile's VGPR
+        # global read offsets).
+        @test MB.copy_repetitions(plan.copy_a)===MB.copy_repetitions(plan.copy_b)===MB.LaneRepetitions()
+        @test MB.copy_repetitions(MB.reference_plan(depth=32).copy_a)===MB.LaneRepetitions()
+        # Shared copy bases of uniform repetitions: one lane offset per operand. B keeps
+        # Tensile's write offsets 0/576/1152/1728 bytes; paired A stores 8-byte register
+        # pairs of two rows, one block per fragment (offsets in elements from the first store).
         a=MB.shared_repetition_offsets(plan.copy_a,8);b=MB.shared_repetition_offsets(plan.copy_b,8)
         @test a.coordinate==((0,0),(0,1),(0,4),(0,5))
         @test a.destination==(0,128,1024,1152,2048,2176,3072,3200)
@@ -300,7 +302,9 @@ function cpu()
             MB.compose_layout(MB.BlockPad(12,4),MB.Layout((128,32),(1,128))),
             MB.GlobalLoad(8;alignment_bytes=16,repetitions=MB.UniformRepetitions()))
         @test_throws MB.UnsupportedPlan MB.shared_repetition_offsets(scattered,8)
-        program=MB.planned_copy_program(plan,:A,:r,:vec,Float16,MB.UniformBase{Int64}())
+        uniform=MB.GemmPlan(cfg,MB.with_repetitions(plan.copy_a,MB.UniformRepetitions()),plan.copy_b;
+            matrix=plan.matrix,pipeline=plan.pipeline,traversal=plan.traversal,storage_elements=MB.plan_storage(plan))
+        program=MB.planned_copy_program(uniform,:A,:r,:vec,Float16,MB.UniformBase{Int64}())
         setup=string(program.setup)
         @test occursin("Avecplansi3 = Avecplansi1 + (Int32)(1024)",setup)
         @test !occursin("Avecplanlo1",setup)
