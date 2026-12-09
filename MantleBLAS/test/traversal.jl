@@ -69,11 +69,11 @@ function cpu()
         for (depth,buffers) in ((16,1),(32,1),(32,2))
             plan=B.reference_plan(;depth,buffers,group=1,stagger=32)
             @test B.validate_plan(plan)
-            body=string(B.gemm_body(plan,true,true,true,Int64,:r,:k,true,true,false,Float16,Float16,false))
+            body=string(B.gemm_body(plan,true,true,true,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false))
             @test occursin("rotate_k",body) && occursin("krotation",body)
         end
         @test !occursin("rotate_k",string(B.gemm_body(B.reference_plan(depth=16,stagger=0),
-            true,true,true,Int64,:r,:k,true,true,false,Float16,Float16,false)))
+            true,true,true,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false)))
         cfg=B.Config{B.Coop,4,4,2,2,1,(0,1),true,2,Int32,B.Pipeline{1,true,true}}
         config=B.GemmPlan(cfg)
         staggered=B.GemmPlan(cfg,config.copy_a,config.copy_b;traversal=B.TraversalPlan(group=2,stagger=32,stagger_stride=256))

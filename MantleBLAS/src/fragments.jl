@@ -104,14 +104,14 @@ end
 end
 
 """
-    epilogue_expr(cfg, SO, AI)
+    epilogue_expr(cfg, SO, AI, U)
 
 The tile's output: each accumulator fragment `c_i_j` stored by its atom's `store_expr`, or
 through the shared staging tiles (`SO`, [`shared_store_expr`](@ref)), as the output's
 [`GlobalStore`](@ref) atom ([`output_store`](@ref)) says. `AI` is the type of full-array
-address arithmetic.
+address arithmetic, `U` the [`bounded_offset_type`](@ref) of an edge tile's stores.
 """
-function epilogue_expr(cfg, SO, AI)
+function epilogue_expr(cfg, SO, AI, U)
     p = params(cfg)
     fragments(ex) = quote
         Base.Cartesian.@nexprs $(p.STN) j -> Base.Cartesian.@nexprs $(p.STM) i -> begin
@@ -119,36 +119,36 @@ function epilogue_expr(cfg, SO, AI)
         end
     end
     SO && return fragments(shared_store_expr(cfg))
-    output_epilogue(atom_bounds(output_store(cfg)), p.AT, cfg, AI, fragments)
+    output_epilogue(atom_bounds(output_store(cfg)), p.AT, cfg, AI, U, fragments)
 end
 
 "The epilogue's store atom: one output element per store, guarded where the config is inexact."
 output_store(cfg) = GlobalStore(1; bounds = copy_bounds(params(cfg).EXACT))
 
-output_epilogue(::Unguarded, AT, cfg, AI, fragments) = fragments(store_expr(AT, cfg))
+output_epilogue(::Unguarded, AT, cfg, AI, U, fragments) = fragments(store_expr(AT, cfg))
 # One uniform choice per tile, as Tensile's `checkIsEdge` branches once between its full
 # and edge tile stores (KernelWriterAssembly.py): a tile its atom can store directly
 # ([`direct_store`](@ref)) takes the same stores as an exact config, any other tile
 # [`edge_store_expr`](@ref)'s.
-output_epilogue(::Guarded, AT, cfg, AI, fragments) = quote
+output_epilogue(::Guarded, AT, cfg, AI, U, fragments) = quote
     if $(direct_store(AT, cfg))
         $(fragments(store_expr(AT, cfg)))
     else
-        $(edge_store_expr(AT, cfg, AI, fragments))
+        $(edge_store_expr(AT, cfg, AI, U, fragments))
     end
 end
 
 # The tile at C's edge as one bounded region: from the tile's origin (tm, tn), an element
-# of C, to C's last element (residue_limit).
-output_tile(AI) = quote
+# of C, to C's last element (residue_limit), a limit of the host's offset type `U`.
+output_tile(AI, U) = quote
     cbase = pointer(C, $AI(co) + $AI(tm) * $AI(cr) + $AI(tn) * $AI(cc))
-    climit = residue_limit($AI(M - tm), $AI(N - tn), $AI(cr), $AI(cc), sizeof(eltype(C)))
+    climit = residue_limit($AI(M - tm), $AI(N - tn), $AI(cr), $AI(cc), sizeof(eltype(C)), $U)
 end
 
-"""The byte offset of tile element `(r, c)` from the tile's origin, at most the tile's span,
-which the host proved to fit 32 bits."""
-@inline output_offset(r, c, cr, cc, ::Type{T}) where {T} =
-    ((r % UInt32) * (cr % UInt32) + (c % UInt32) * (cc % UInt32)) * UInt32(sizeof(T))
+"""The byte offset of tile element `(r, c)` from the tile's origin, of the host's
+[`bounded_offset_type`](@ref) `U`: exact for every element inside C."""
+@inline output_offset(r, c, cr, cc, ::Type{T}, ::Type{U}) where {T,U<:Unsigned} =
+    ((r % U) * (cr % U) + (c % U) * (cc % U)) * U(sizeof(T))
 
 """The output value of an edge tile's element: `v α + prior β + bias`, converted, through
 `epi`. `prior` is `nothing` where β is zero: the edge epilogue tests β once per tile
@@ -162,7 +162,7 @@ bias of C's last row; its store is dropped."""
 end
 
 """
-    edge_store_expr(AT, cfg, AI, fragments)
+    edge_store_expr(AT, cfg, AI, U, fragments)
 
 The stores of a tile at C's edge: one `Shaders.bounded_store!` per output access, C's
 elements prior to it a `Shaders.bounded_load` where β is not zero, each access's predicate
@@ -174,19 +174,19 @@ where the element is outside, `edgeProtectCode`/`emitLdChange`), unrolled like b
 function edge_store_expr end
 
 # The fragment's lane rows (`fragment_row`, from 0) and columns, one access each.
-function edge_store_expr(::Type{AT}, cfg, AI, fragments) where {TM,TN,AT<:RegisterTile{TM,TN}}
+function edge_store_expr(::Type{AT}, cfg, AI, U, fragments) where {TM,TN,AT<:RegisterTile{TM,TN}}
     p = params(cfg); I = p.I
     stores(prior) = fragments(quote
         Base.Cartesian.@nexprs $TN u -> Base.Cartesian.@nexprs $TM t -> begin
             r = am + $I((i - 1) * $(atom_m(AT))) + $(fragment_row(AT, I, :($I(t - 1))))
             c = an + $I((j - 1) * $(atom_n(AT))) + lc * $I($TN) + $I(u - 1)
-            o = ifelse(elem_less((tm + r, tn + c), (M, N)), output_offset(r, c, cr, cc, eltype(C)), OUTSIDE)
+            o = ifelse(elem_less((tm + r, tn + c), (M, N)), output_offset(r, c, cr, cc, eltype(C), $U), $(outside(U)))
             Shaders.bounded_store!(cbase, o, climit,
                 edgeval(c_i_j[(u - 1) * $TM + t], α, $prior, β, bias, tm + r, M, epi, eltype(C)))
         end
     end)
     quote
-        $(output_tile(AI))
+        $(output_tile(AI, U))
         if iszero(β)
             $(stores(nothing))
         else
@@ -239,7 +239,7 @@ end)
 # stages through shared memory), then the lane's elements `lane + 32q`, consecutive lanes
 # down a column: a lane's row is the same in every access, so its row predicate is one per
 # fragment and its column predicate one per access.
-function edge_store_expr(::Type{Cooperative{M,N,K}}, cfg, AI, fragments) where {M,N,K}
+function edge_store_expr(::Type{Cooperative{M,N,K}}, cfg, AI, U, fragments) where {M,N,K}
     p = params(cfg); I = p.I
     stores(prior) = fragments(quote
         copyto!(sC, Int(s * $I($(M * N))) + 1, $M, c_i_j)
@@ -248,14 +248,14 @@ function edge_store_expr(::Type{Cooperative{M,N,K}}, cfg, AI, fragments) where {
             e = lane + $I(32) * $I(q - 1)
             er, ec = splitidx(e, Val($M))
             r = am + $I((i - 1) * $M) + er; c = an + $I((j - 1) * $N) + ec
-            o = ifelse(elem_less((tm + r, tn + c), (M, N)), output_offset(r, c, cr, cc, eltype(C)), OUTSIDE)
+            o = ifelse(elem_less((tm + r, tn + c), (M, N)), output_offset(r, c, cr, cc, eltype(C), $U), $(outside(U)))
             Shaders.bounded_store!(cbase, o, climit,
                 edgeval((@inbounds sC[s * $I($(M * N)) + e + $I(1)]), α, $prior, β, bias, tm + r, M, epi, eltype(C)))
         end
         KI.barrier(KI.LOCAL_MEM_FENCE)
     end)
     quote
-        $(output_tile(AI))
+        $(output_tile(AI, U))
         if iszero(β)
             $(stores(nothing))
         else

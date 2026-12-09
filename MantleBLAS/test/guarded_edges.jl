@@ -7,25 +7,24 @@ import MantleBLAS as MB
 # blocks of edge tiles read only inside the operand, the residue block past K reads zero
 # through `Shaders.bounded_load`; edge tiles store through `Shaders.bounded_store!`.
 
-"""Memory holding an operand from element `first` to its end: a read must fall in that
-span, where a strided operand's gaps between its elements are; gaps hold NaN, so a gap
-read where an element belongs shows."""
+"""Memory holding an operand from element `first` to its last, `last`: a read must fall in
+that span, where a strided operand's gaps between its elements are. Only the elements are
+stored, so an operand may span more than 4 GiB; gaps read NaN, so a gap read where an element
+belongs shows."""
 struct OperandMemory{T} <: AbstractVector{T}
-    data::Vector{T}
+    data::Dict{Int,T}
     first::Int
+    last::Int
 end
-Base.size(x::OperandMemory) = size(x.data)
-function Base.getindex(x::OperandMemory, i::Int)
-    x.first <= i <= length(x.data) || throw(ArgumentError("read of memory index $i outside the operand's span $(x.first):$(length(x.data))"))
-    x.data[i]
+Base.size(x::OperandMemory) = (x.last,)
+function Base.getindex(x::OperandMemory{T}, i::Int) where {T}
+    x.first <= i <= x.last || throw(ArgumentError("read of memory index $i outside the operand's span $(x.first):$(x.last)"))
+    get(x.data, i, T(NaN))
 end
 "`rows` x `k` elements from one-based `offset` on, `(xr, xk)` apart; the memory ends at the last."
 function operand_memory(rng, ::Type{T}, rows, k, offset, (xr, xk)) where {T}
-    data = fill(T(NaN), offset + (rows - 1) * xr + (k - 1) * xk)
-    for r in 0:rows-1, c in 0:k-1
-        data[offset + r * xr + c * xk] = T(rand(rng, Float32) + 1f0)
-    end
-    OperandMemory(data, offset)
+    data = Dict(offset + r * xr + c * xk => T(rand(rng, Float32) + 1f0) for r in 0:rows-1 for c in 0:k-1)
+    OperandMemory(data, offset, offset + (rows - 1) * xr + (k - 1) * xk)
 end
 
 """A device pointer into operand memory, for copy programs evaluated on the CPU: wide loads
@@ -45,11 +44,11 @@ MB.load16(p::CheckedPointer) = read_at(MB.U4, p)
 MB.plan_load8(p::CheckedPointer) = read_at(MB.V4h, p)
 # `Shaders.bounded_load`'s contract, checked: the region [p, p + limit) lies in the operand's
 # span, an access below the limit ends within it, and one at or past it reads zero.
-function Shaders.bounded_load(::Type{S}, p::CheckedPointer{T}, offset::UInt32, limit::UInt32) where {S,T}
+function Shaders.bounded_load(::Type{S}, p::CheckedPointer{T}, offset::U, limit::U) where {S,T,U<:Unsigned}
     p.byte >= (p.mem.first - 1) * sizeof(T) || error("a bounded region starts before the operand")
-    limit <= length(p.mem.data) * sizeof(T) - p.byte || error("a bounded region of $limit bytes passes the operand's end")
+    limit <= p.mem.last * sizeof(T) - p.byte || error("a bounded region of $limit bytes passes the operand's end")
     offset < limit || return Shaders.zero_value(S)
-    offset + sizeof(S) <= limit || error("an access at $offset straddles the limit $limit")
+    Int128(offset) + sizeof(S) <= limit || error("an access at $offset straddles the limit $limit")
     read_at(S, p + offset)
 end
 
@@ -71,12 +70,13 @@ const NAMES = Dict(:A => (:A, :ao, :ar, :ac, :tm, :M), :B => (:B, :bo, :bc, :br,
 access_name(::MB.Shifted) = :shifted
 access_name(::MB.Residue) = :residue
 
-"""A plan's copy program of operand `op` for `access` blocks, evaluated on the CPU for every
-lane: the fetched elements and the ones expected at the coordinates its copy map names."""
-function plan_block(p, op, mode, access, X, xo, strides, origin, extent, address)
+"""A plan's copy program of operand `op` for `access` blocks, its bounded offsets of type
+`offsets`, evaluated on the CPU for every lane: the fetched elements and the ones expected at
+the coordinates its copy map names."""
+function plan_block(p, op, mode, access, X, xo, strides, origin, extent, address; offsets=UInt32)
     cfg = MB.plan_config(p); I = MB.params(cfg).I
     copy = op === :A ? p.copy_a : p.copy_b
-    (; setup, fetches) = MB.planned_copy_program(p, op, :r, mode, eltype(X), address, Int64, access)
+    (; setup, fetches) = MB.planned_copy_program(p, op, :r, mode, eltype(X), address, Int64, access, offsets)
     chunk = min(MB.copy_width(copy), MB.sharedwidth(cfg)); W = MB.copy_width(copy) ÷ chunk
     reps = length(fetches); tag = access_name(access)
     names = [Symbol(op, mode, tag, :planv, rep, :_, w) for rep in 0:reps-1 for w in 0:W-1]
@@ -129,8 +129,9 @@ function cpu()
             for (P, q) in ((Ptr{Float32}, p), (Core.LLVMPtr{Float32,0}, reinterpret(Core.LLVMPtr{Float32,0}, p)))
                 @test Shaders.bounded_load(Float32, q, UInt32(8), UInt32(16)) === 3f0
                 @test Shaders.bounded_load(Float32, q, UInt32(16), UInt32(16)) === 0f0
-                @test Shaders.bounded_load(Float32, q, MB.OUTSIDE, UInt32(16)) === 0f0
+                @test Shaders.bounded_load(Float32, q, MB.outside(UInt32), UInt32(16)) === 0f0
                 @test Shaders.bounded_load(Float32, q, UInt64(4), UInt64(8)) === 2f0
+                @test Shaders.bounded_load(Float32, q, MB.outside(UInt64), UInt64(16)) === 0f0
                 @test Shaders.bounded_load(MB.U4, q, UInt32(16), UInt32(32)) === MB.U4(VecElement.(reinterpret(UInt32, xs[5:8])))
                 @test Shaders.bounded_load(MB.U4, q, UInt32(16), UInt32(16)) === Shaders.zero_value(MB.U4)
             end
@@ -140,16 +141,75 @@ function cpu()
             p = pointer(ys)
             Shaders.bounded_store!(p, UInt32(4), UInt32(8), 5f0)
             Shaders.bounded_store!(p, UInt32(8), UInt32(8), 7f0)
-            Shaders.bounded_store!(p, MB.OUTSIDE, UInt32(16), 9f0)
+            Shaders.bounded_store!(p, MB.outside(UInt32), UInt32(16), 9f0)
+            Shaders.bounded_store!(p, MB.outside(UInt64), UInt64(16), 9f0)
+            Shaders.bounded_store!(p, UInt64(8), UInt64(12), 6f0)
             Shaders.bounded_store!(reinterpret(Core.LLVMPtr{Float32,0}, p), UInt32(0), UInt32(8), 3f0)
         end
-        @test ys == Float32[3, 5, 0, 0]
+        @test ys == Float32[3, 5, 6, 0]
         @test Shaders.zero_value(MB.V4h) === ntuple(_ -> VecElement(Float16(0)), 4)
     end
     @testset "a residue limit cuts at 32 bits only past them" begin
-        @test MB.residue_limit(Int64(3), Int64(2), Int64(1), Int64(10), 4) === UInt32((2 + 10 + 1) * 4)
-        @test MB.residue_limit(Int64(2), Int64(2^30), Int64(1), Int64(4), 4) === typemax(UInt32)
-        @test MB.residue_limit(Int32(3), Int32(2), Int32(1), Int32(10), 2) === UInt32((2 + 10 + 1) * 2)
+        @test MB.residue_limit(Int64(3), Int64(2), Int64(1), Int64(10), 4, UInt32) === UInt32((2 + 10 + 1) * 4)
+        @test MB.residue_limit(Int64(2), Int64(2^30), Int64(1), Int64(4), 4, UInt32) === typemax(UInt32)
+        @test MB.residue_limit(Int64(2), Int64(2^30), Int64(1), Int64(4), 4, UInt64) === UInt64((1 + (2^30 - 1) * 4 + 1) * 4)
+        @test MB.residue_limit(Int32(3), Int32(2), Int32(1), Int32(10), 2, UInt32) === UInt32((2 + 10 + 1) * 2)
+        @test MB.residue_limit(Int32(3), Int32(2), Int32(1), Int32(10), 2, UInt64) === UInt64((2 + 10 + 1) * 2)
+    end
+    # Tensile's shadow limit (KernelWriterAssembly.py 5250-5270, 8083-8117, 8603-8608): each K
+    # block's origin advances by the K increment and its limit is the span left, so origin plus
+    # limit stays the operand's end; a 32-bit limit is cut to `typemax(UInt32)` while the span
+    # left does not fit and is exact from the first block where it does.
+    @testset "a block's origin plus its limit stays the operand's end" begin
+        rows, K, xr, xk, bytes, BK = 100, 9000, 1, (1 << 18) + 3, 4, 32
+        last = ((rows - 1) * xr + (K - 1) * xk + 1) * bytes
+        cut = 0
+        for kf in 0:BK:K-1
+            origin = kf * xk * bytes
+            wide = MB.residue_limit(Int64(rows), Int64(K - kf), Int64(xr), Int64(xk), bytes, UInt64)
+            narrow = MB.residue_limit(Int64(rows), Int64(K - kf), Int64(xr), Int64(xk), bytes, UInt32)
+            @test origin + wide == last
+            if last - origin <= typemax(UInt32)
+                @test origin + narrow == last
+            else
+                @test narrow === typemax(UInt32)
+                cut += 1
+            end
+        end
+        @test 0 < cut < cld(K, BK)
+    end
+    @testset "bounded offsets are 64-bit where a block's elements pass 32 bits" begin
+        # A 1 x 2 block of Float32s xk elements apart ends at byte (xk + 1) * 4. A 32-bit limit
+        # covers only what ends at or below typemax(UInt32), the most it says, so an element
+        # starting at 2^32 - 4 needs 64 bits though its offset is 32-bit.
+        @test MB.bounded_offset_type(1, 2, (1, (1 << 30) - 2), 4) === UInt32
+        @test MB.bounded_offset_type(1, 2, (1, (1 << 30) - 1), 4) === UInt64
+        @test MB.uniform_offsets_fit(1, 2, (1, (1 << 30) - 1), 4)
+        @test MB.bounded_offset_type(1, 1, (1 << 40, 1 << 40), 4) === UInt32
+        @test MB.bounded_offset_type(0, 0, (1, 1), 2) === UInt32
+        @test_throws ArgumentError MB.bounded_offset_type(2, 2, (1, -1), 4)
+        cfg = first(GUARDED); BM, BN, BK = MB.bm(cfg), MB.bn(cfg), MB.bk(cfg)
+        dense(m, n) = (nothing, 1, 1, m)
+        @test MB.bounded_offsets(cfg, (100, 100, 100), dense(100, 100), dense(100, 100), dense(100, 100), Float32, Float32, Float32) ===
+            Tuple{UInt32,UInt32,UInt32}
+        # A K-strided A whose R x BK block spans 15 * 2^27 * 4 bytes; only its first BK
+        # columns and the problem's rows count, so a short K or a narrow C stay 32-bit.
+        M = 1 << 27
+        @test MB.bounded_offsets(cfg, (M, 3, 40), dense(M, 40), dense(40, 3), dense(M, 3), Float32, Float32, Float32) ===
+            Tuple{UInt64,UInt32,UInt32}
+        @test MB.bounded_offsets(cfg, (M, 3, 2), dense(M, 2), dense(2, 3), dense(M, 3), Float32, Float32, Float32) ===
+            Tuple{UInt32,UInt32,UInt32}
+        # An output tile 64 columns of 2^25 rows wide, B's rows 2^30 elements apart.
+        @test MB.bounded_offsets(cfg, (1 << 25, 64, 2), dense(1 << 25, 2), dense(2, 64), dense(1 << 25, 64), Float32, Float32, Float32) ===
+            Tuple{UInt32,UInt32,UInt64}
+        @test MB.bounded_offsets(cfg, (3, 64, 20), dense(3, 20), (nothing, 1, 1, 1 << 30), dense(3, 64), Float32, Float32, Float32) ===
+            Tuple{UInt32,UInt64,UInt32}
+        exact = MB.Config{MB.FMA{2,2},2,2,2,2,4,(1,1),true,8,Int32,1}
+        @test MB.bounded_offsets(exact, (M, 64, 32), dense(M, 32), (nothing, 1, 1, 1 << 30), dense(M, 64), Float32, Float32, Float32) ===
+            Tuple{UInt32,UInt32,UInt32}
+        @test MB.output_offset(Int32(BM - 1), Int32(BN - 1), Int32(1), Int32(1 << 25), Float32, UInt64) ===
+            UInt64((BM - 1 + (BN - 1) * (1 << 25)) * 4)
+        @test MB.output_offset(Int32(3), Int32(2), Int32(1), Int32(10), Float16, UInt32) === UInt32((3 + 20) * 2)
     end
     @testset "edge blocks read inside the operand and zero past K" begin
         rng = MersenneTwister(11)
@@ -198,6 +258,37 @@ function cpu()
             end
         end
     end
+    # Blocks spanning more than 4 GiB, rows or K values 2^29 elements apart: copy programs of
+    # 64-bit bounded offsets read every element inside the operand, which 32-bit offsets
+    # cannot address. Before 64-bit offsets existed the host refused such a launch.
+    @testset "edge blocks past 4 GiB read with 64-bit offsets" begin
+        rng = MersenneTwister(12)
+        far = 1 << 29
+        for access in (MB.Shifted(), MB.Residue()), cfg in (GUARDED..., COOPERATIVE...), op in (:A, :B)
+            T = MB.atomof(cfg) <: MB.Cooperative ? Float16 : Float32; V = 16 ÷ sizeof(T)
+            R, BK = op === :A ? MB.bm(cfg) : MB.bn(cfg), MB.bk(cfg)
+            for (mode, step) in ((:plain, 1), (:vec, V)), contiguous in (:r, :k)
+                if mode === :vec
+                    contiguous === MB.vecdim(cfg, Val(op)) && MB.staginglegal(cfg, op, V) || continue
+                    p = MB.config_launch_plan(cfg, Val(MB.vecdim(cfg, Val(:A))), Val(MB.vecdim(cfg, Val(:B))), Val(true), Val(true), T, T)
+                    plans = (p,)
+                else
+                    plans = (MB.config_launch_plan(cfg, Val(:r), Val(:k), Val(false), Val(false), T, T),
+                             MB.config_launch_plan(cfg, Val(:k), Val(:r), Val(false), Val(false), T, T))
+                end
+                # A ragged edge at (R, BK): whole K blocks for a shifted block, a K tail for a residue one.
+                r0, kf = R, BK
+                RT, K = r0 + R - 3step, kf + (access isa MB.Shifted ? BK : BK - step)
+                strides = contiguous === :r ? (1, far) : (far, 1)
+                @test MB.bounded_offset_type(min(R, RT - r0), min(BK, K - kf), strides, sizeof(T)) === UInt64
+                X = operand_memory(rng, T, RT, K, 1 + step, strides)
+                for p in plans
+                    @test matches(plan_block(p, op, mode, access, X, 1 + step, strides, (r0, kf), (RT, K), MB.BlockBase{Int64}();
+                                             offsets=UInt64)...)
+                end
+            end
+        end
+    end
     # 01153ac9 lowered every Config copy through the plan copy program, whose shifted blocks
     # clamped each fetch's offset in the loop and whose element copies evaluated every
     # element's coordinates on their own: the ragged default (a guarded 192-row tile) ran 18%
@@ -240,16 +331,16 @@ function cpu()
         # throws, and it enters with 42 and 19, the register tile with 53 and 26 (2026-12-09,
         # grid_division.jl). A bounded store becomes its own selection only after
         # structurization; per-element stores would add 256.
-        outer = structurization_input(MB.GemmKernel{OUTER,true,false,Int64}(), kernelargs(va=true), MB.wgsize(OUTER))
+        outer = structurization_input(MB.GemmKernel{OUTER,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), kernelargs(va=true), MB.wgsize(OUTER))
         exact = MB.Config{MB.OuterProduct{8,4,8,8},2,2,2,2,8,(1,1),true,8,Int32,1}
-        twin = structurization_input(MB.GemmKernel{exact,true,false,Int64}(), kernelargs(va=true), MB.wgsize(exact))
+        twin = structurization_input(MB.GemmKernel{exact,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), kernelargs(va=true), MB.wgsize(exact))
         @test twin.branches <= 40
         @test outer.blocks - twin.blocks <= 100
         @test outer.branches - twin.branches <= 50
         @test outer.phis <= 1500
         @test outer.seconds < 60
         coop = MB.Config{MB.Coop,4,4,2,2,2,(2,2),false,8,Int32,1}
-        matrix = structurization_input(MB.GemmKernel{coop,true,true,Int64}(), kernelargs(Ta=Float16, va=true, vb=true), MB.wgsize(coop))
+        matrix = structurization_input(MB.GemmKernel{coop,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(), kernelargs(Ta=Float16, va=true, vb=true), MB.wgsize(coop))
         @test matrix.blocks <= 800
         @test matrix.branches <= 400
         @test matrix.seconds < 60
@@ -294,7 +385,121 @@ function structurization_input(kern, tt, group)
     end
 end
 
+"The kernel of a launch, with 64-bit bounded offsets whatever the host chose."
+widened(::MB.GemmKernel{C,UA,UB,AI}) where {C,UA,UB,AI} = MB.GemmKernel{C,UA,UB,AI,Tuple{UInt64,UInt64,UInt64}}()
+widened(::MB.PlannedGemmKernel{P,UA,UB,VC,AI}) where {P,UA,UB,VC,AI} =
+    MB.PlannedGemmKernel{P,UA,UB,VC,AI,Tuple{UInt64,UInt64,UInt64}}()
+
+"""A guarded product of `cfg` and of its plan with the bounded offsets the host chose and with
+64-bit ones, which only address differently: the same values bit for bit, and the product."""
+function check_widened(d, cfg, (M, N, K); T, Tc=Float32, ta=false, tb=false, β=0.5f0, splits=1)
+    rng = MersenneTwister(M + N + K)
+    ah = T.(rand(rng, Float32, M, K) .- 0.5f0); bh = T.(rand(rng, Float32, K, N) .- 0.5f0)
+    ch = Tc.(rand(rng, Float32, M, N) .- 0.5f0)
+    A = KI.allocate(d, T, ta ? (K, M) : (M, K)); copyto!(A, ta ? permutedims(ah) : ah)
+    B = KI.allocate(d, T, tb ? (N, K) : (K, N)); copyto!(B, tb ? permutedims(bh) : bh)
+    a = ta ? transpose(A) : A; b = tb ? transpose(B) : B
+    reference = Float32.(ah) * Float32.(bh) .+ β .* Float32.(ch)
+    for recipe in (cfg, MB.GemmPlan(cfg; input_types=(T, T)))
+        results = map((identity, widened)) do kernel
+            C = KI.allocate(d, Tc, (M, N)); copyto!(C, ch)
+            if splits == 1
+                l = MB.launch(recipe, C, a, b; β, static=false)
+                launches = (MB.KernelLaunch(kernel(l.kern), l.args, l.ndrange, l.group),)
+            else
+                P = Mantle.splitscratch(C, M, N, splits)
+                l = MB.launch(recipe, C, a, b; splits, partials=P, static=false)
+                launches = (MB.KernelLaunch(kernel(l.kern), l.args, l.ndrange, l.group), MB.reduce_launch(C, P; β))
+            end
+            MB.launch!(d, launches); KI.synchronize(d)
+            Array(C)
+        end
+        @test results[1] == results[2]
+        @test isapprox(Float32.(results[2]), reference; rtol=Tc === Float16 ? 1.5e-3 : 3e-5, atol=2e-5)
+    end
+end
+
+"""Element `(i, k)`, from zero, of the operands past 4 GiB: multiples of 1/64 below one in
+magnitude, so a product's sums over a few of them are exact in Float32."""
+pattern(i, k) = Float32(mod(31i + 17k, 97) - 48) / 64f0
+
+"The dense column-major `X` of `rows` rows filled with `pattern`, in a grid-stride loop."
+function pattern_kernel!(X, rows::Int64)
+    i = Int64(KI.get_global_id().x) - 1
+    step = Int64(KI.get_global_size().x)
+    n = Int64(length(X))
+    while i < n
+        @inbounds X[i + 1] = pattern(i % rows, i ÷ rows)
+        i += step
+    end
+    return nothing
+end
+fill_pattern!(d, X) = MB.launch!(d, (MB.KernelLaunch(pattern_kernel!, (X, Int64(size(X, 1))), 1 << 20, 256),))
+
+"Rows `rows` (from zero) of `C` on the host, one contiguous copy per column."
+sampled(C, rows) = reduce(hcat, [Array(view(C, rows .+ 1, j)) for j in 1:size(C, 2)])
+
+"""
+The guarded products the host refused before 64-bit bounded offsets, on Float32 register tiles
+with K blocks of 16: a K-strided A whose blocks span 4.6 GB (rows 76.8e6, K values that far
+apart, so a block's last two K values and a residue's last lie past 4 GiB), copied by element
+(FMA{2,2}, 64 x 64) and by 16-byte vector (OuterProduct, 128 x 128), and an output whose
+64-column edge tiles span 6.4 GB (columns 43 to 63 past 4 GiB). They need 6 to 10 GB, so they
+run only where the device takes the largest operand in one allocation and has room for all
+three, a capability like any other. Sampled rows of the first, a middle and the last row block
+are checked against exact sums, after the launch with the host's offsets and after `gemm!`'s
+own choice.
+"""
+function past_4gib(d)
+    caps = Mantle.caps(d)
+    fma, outer = GUARDED[1], GUARDED[3]
+    # (config, M, N, K, offsets the host must choose): A's copy by element, by vector (M a
+    # multiple of four), and the output.
+    cases = ((fma, 76_800_002, 3, 31, Tuple{UInt64,UInt32,UInt32}),
+             (outer, 76_800_004, 3, 31, Tuple{UInt64,UInt32,UInt32}),
+             (fma, 3 * (1 << 23) + 8, 64, 3, Tuple{UInt32,UInt32,UInt64}))
+    for (cfg, M, N, K, offsets) in cases
+        BM = MB.bm(cfg)
+        bytes = 4 .* (M * K, K * N, M * N)
+        room = MB.fitsdevice(cfg, caps, Float32) && Mantle.maxalloc(d) >= maximum(bytes) &&
+            Mantle.capacity(d) >= sum(bytes) + (1 << 30)
+        @testset "a guarded $(M)x$(N)x$K product past 4 GiB $(typeof(d))" begin
+            if room
+                A = KI.allocate(d, Float32, (M, K)); fill_pattern!(d, A)
+                bh = [pattern(k, j) for k in 0:K-1, j in 0:N-1]
+                B = KI.allocate(d, Float32, (K, N)); copyto!(B, bh)
+                C = KI.allocate(d, Float32, (M, N)); fill_pattern!(d, C)
+                rows = (0:BM+2, M÷2:M÷2+2, M-BM-3:M-1)
+                want(r, β) = [Float32(sum(Float64(pattern(i, k)) * bh[k+1, j+1] for k in 0:K-1) + β * pattern(i, j))
+                              for i in r, j in 0:N-1]
+                l = MB.launch(cfg, C, A, B; β=0.5f0, static=false)
+                @test MB.bounded_offsets(l.kern) === offsets
+                @test l.args[8] === Val(cfg === outer)
+                MB.launch!(d, (l,)); KI.synchronize(d)
+                foreach(r -> @test(sampled(C, r) == want(r, 0.5f0)), rows)
+                MB.gemm!(C, A, B); KI.synchronize(d)
+                foreach(r -> @test(sampled(C, r) == want(r, 0f0)), rows)
+                foreach(KI.unsafe_free!, (A, B, C))
+            else
+                @test_skip room
+            end
+        end
+    end
+end
+
 function gpu(d, checkcase)
+    @testset "guarded tiles with 64-bit bounded offsets $(typeof(d))" begin
+        for cfg in (GUARDED..., COOPERATIVE...)
+            T = MB.atomof(cfg) <: MB.Cooperative ? Float16 : Float32
+            MB.fitsdevice(cfg, Mantle.caps(d), T) || (@test_skip MB.fitsdevice(cfg, Mantle.caps(d), T); continue)
+            m, n, k = MB.bm(cfg), MB.bn(cfg), MB.bk(cfg)
+            check_widened(d, cfg, (m - 3, n + 5, 2k + 1); T)
+            # Extents that are multiples of a 16-byte vector: the residue blocks copy with wide loads.
+            check_widened(d, cfg, (m + 8, n + 16, 2k + 8); T, ta=true, tb=true)
+            check_widened(d, cfg, (m - 5, n + 3, 2k - 1); T, Tc=T, splits=2)
+        end
+    end
+    past_4gib(d)
     @testset "guarded register tiles at 0, 1 and ragged extents $(typeof(d))" begin
         for cfg in GUARDED
             MB.fitsdevice(cfg, Mantle.caps(d), Float32) || (@test_skip MB.fitsdevice(cfg, Mantle.caps(d), Float32); continue)

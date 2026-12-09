@@ -1,8 +1,9 @@
 # ── the kernel ───────────────────────────────────────────────────────────────
 
 # UniformA/UniformB: the host proved `UniformBase` copy addressing for that operand;
-# AddressIndex: the device's integer type for full-array address arithmetic.
-struct GemmKernel{CFG,UniformA,UniformB,AddressIndex} <: Function end
+# AddressIndex: the device's integer type for full-array address arithmetic; BoundedOffsets:
+# the host's `bounded_offset_type`s of A's and B's guarded blocks and of C's edge tiles.
+struct GemmKernel{CFG,UniformA,UniformB,AddressIndex,BoundedOffsets} <: Function end
 
 """
     MultiplyBody(a, b, update, streamed)
@@ -100,17 +101,19 @@ function pipeline_loop(::Guarded, schedule, BK, I, lowering; expand)
 end
 
 """
-    gemm_body(plan, UA, UB, VC, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT)
+    gemm_body(plan, UA, UB, VC, AI, BO, LA, LB, VA, VB, SO, TA, TB, SPLIT)
 
 The kernel body of one launch of `plan`, the only kernel generator: its copies lowered by
 [`planned_copy_program`](@ref), its K loop from [`pipeline_schedule`](@ref), its multiply
 and epilogue from its tiled MMA (a Config's atoms or mapped matrix memory operations).
 `UA`/`UB`: the host proved `UniformBase` copy addressing for that operand; `VC`: it proved
 [`vector_output`](@ref) for the output the launch writes; `AI`: the address index type;
+`BO`: the tuple type of the [`bounded_offset_type`](@ref)s of A's and B's guarded blocks and
+C's edge tiles;
 `LA`/`LB`: the operands' contiguous dimensions, `VA`/`VB` whether they are copied in 16-byte
 vectors; `SO`: the output reuses the shared tiles; `TA`/`TB` the operand element types.
 """
-function gemm_body(P, UA, UB, VC, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT)
+function gemm_body(P, UA, UB, VC, AI, BO, LA, LB, VA, VB, SO, TA, TB, SPLIT)
     # Generation time: compiled once, not once per plan or Config type.
     @nospecialize
     cfg = plan_config(P)
@@ -129,8 +132,9 @@ function gemm_body(P, UA, UB, VC, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT)
     # [`Residue`](@ref) block at the end of K.
     address = (A = copy_address(UA, AI), B = copy_address(UB, AI))
     modeA = VA ? :vec : :plain; modeB = VB ? :vec : :plain
-    copies(access) = (A = planned_copy_program(P, :A, LA, modeA, TA, address.A, AI, access),
-                      B = planned_copy_program(P, :B, LB, modeB, TB, address.B, AI, access))
+    offsets = fieldtypes(BO)
+    copies(access) = (A = planned_copy_program(P, :A, LA, modeA, TA, address.A, AI, access, offsets[1]),
+                      B = planned_copy_program(P, :B, LB, modeB, TB, address.B, AI, access, offsets[2]))
     interior_copies = copies(Interior())
     multiply_body = mapped_matrix(P) ? mapped_multiply_body(P) : MultiplyBody(cfg)
     @assert p.ST == 1 || p.EXACT "a double-buffered config must tile exactly"
@@ -157,7 +161,7 @@ function gemm_body(P, UA, UB, VC, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT)
         $(SO ? :(sB = sA) : :(sB = KI.localmemory($st, Val(($(p.ST * LB_),)))))
     end)
     scratch_size = plan_scratch_bytes(P)
-    epilogue = mapped_matrix(P) ? mapped_epilogue_body(P, AI, VC) : epilogue_expr(cfg, SO, AI)
+    epilogue = mapped_matrix(P) ? mapped_epilogue_body(P, AI, VC) : epilogue_expr(cfg, SO, AI, offsets[3])
     quote
         $allocation
         $(scratch_size > 0 ? :(sC = KI.localmemory(Float32, Val(($(scratch_size ÷ 4),)))) : nothing)
@@ -194,8 +198,8 @@ end
 # VA/VB: whether that operand is staged with 16-byte loads.
 # SO: reuse shared staging for the output, selected by fragment size, K and alignment.
 # A Config launch lowers its launch plan ([`config_launch_plan`](@ref)).
-config_gemm_body(cfg, UA, UB, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT) =
-    gemm_body(config_launch_plan(cfg, Val(LA), Val(LB), Val(VA), Val(VB), TA, TB), UA, UB, false, AI, LA, LB, VA, VB, SO, TA, TB, SPLIT)
+config_gemm_body(cfg, UA, UB, AI, BO, LA, LB, VA, VB, SO, TA, TB, SPLIT) =
+    gemm_body(config_launch_plan(cfg, Val(LA), Val(LB), Val(VA), Val(VB), TA, TB), UA, UB, false, AI, BO, LA, LB, VA, VB, SO, TA, TB, SPLIT)
 
 # The body's bindings of the launch shape, the one argument `shape` of type `S`: `M, N, K`,
 # C's offset and row and column strides `co, cr, cc`, A's `ao, ar, ac`, B's `bo, br, bc`, the
@@ -239,10 +243,10 @@ end
 @inline split_tile(g::I, tiles, ::Val{true}) where {I<:Integer} = griddivrem(g, tiles)
 @inline split_tile(g::I, tiles, ::Val{false}) where {I<:Integer} = (zero(I), g)
 
-@generated function (::GemmKernel{CFG,UA,UB,AI})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB}, ::Val{SO}, ::Val{SPLIT},
-        shape, α, β) where {CFG,UA,UB,AI,LA,LB,VA,VB,SO,SPLIT}
+@generated function (::GemmKernel{CFG,UA,UB,AI,BO})(C, A, B, bias, epi, ::Val{LA}, ::Val{LB}, ::Val{VA}, ::Val{VB}, ::Val{SO}, ::Val{SPLIT},
+        shape, α, β) where {CFG,UA,UB,AI,BO,LA,LB,VA,VB,SO,SPLIT}
     quote
         $(shape_bindings(shape, params(CFG).I)...)
-        $(config_gemm_body(CFG, UA, UB, AI, LA, LB, VA, VB, SO, eltype(A), eltype(B), SPLIT))
+        $(config_gemm_body(CFG, UA, UB, AI, BO, LA, LB, VA, VB, SO, eltype(A), eltype(B), SPLIT))
     end
 end

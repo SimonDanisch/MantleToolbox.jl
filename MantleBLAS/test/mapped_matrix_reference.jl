@@ -44,7 +44,7 @@ function cpu(B=MB)
             pipeline=B.PipelinePlan(buffers=1,phases=2,operand_slots=2,prefetch=true),
             storage_elements=B.plan_storage(original))
         @test B.prefetch_staging(B.plan_config(p)) && !B.bounded_reference_pipeline(p)
-        body=macroexpand(B,B.gemm_body(p,true,true,false,Int64,:r,:k,true,true,false,Float16,Float16,false))
+        body=macroexpand(B,B.gemm_body(p,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false))
         loop,seq,ordered=prefetch_loop(body,(:physical_a_4,:physical_b_4),:c_1_1)
         @test ordered
         @test count(==(:coopmat_load_mapped),seq)==2*(4+4)
@@ -53,7 +53,7 @@ function cpu(B=MB)
         @test !any(in(seq),(:a_1,:b_1))
         cfg=B.Config{B.Coop,2,4,2,2,1,(0,1),true,4,Int32,B.Pipeline{1,true,true}}
         @test B.prefetch_staging(cfg)
-        body=macroexpand(B,B.config_gemm_body(cfg,true,true,Int64,:r,:k,true,true,false,Float16,Float16,false))
+        body=macroexpand(B,B.config_gemm_body(cfg,true,true,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false))
         loop,seq,ordered=prefetch_loop(body,(:a_2,:b_4),:c_1_1)
         @test ordered
         @test count(==(:muladd),seq)==2*4 && !(:coopmat_load_mapped in seq)
@@ -61,7 +61,7 @@ function cpu(B=MB)
         # reading every fragment first cost this config 24 VGPRs on gfx1151.
         plain=B.Config{B.Coop,4,4,2,2,2,(2,2),true,8,Int32,1}
         @test !B.prefetch_staging(plain)
-        seq=events(only(loops(macroexpand(B,B.config_gemm_body(plain,true,true,Int64,:r,:k,true,true,false,Float16,Float16,false)))))
+        seq=events(only(loops(macroexpand(B,B.config_gemm_body(plain,true,true,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false)))))
         @test findfirst(==(:c_1_1),seq)<findfirst(==(:b_2),seq)<findfirst(==(:c_1_2),seq)
     end
 
@@ -72,7 +72,7 @@ function cpu(B=MB)
     @testset "Config prefetch loop issues the reference cadence" begin
         cfg=B.Config{B.Coop,4,4,2,2,1,(0,1),true,2,Int32,B.Pipeline{1,true,true}}
         for (ua,ub,ai) in ((true,true,Int64),(false,false,Int64))
-            body=macroexpand(B,B.config_gemm_body(cfg,ua,ub,ai,:r,:k,true,true,false,Float16,Float16,false))
+            body=macroexpand(B,B.config_gemm_body(cfg,ua,ub,ai,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false))
             seq=filter(in((:readonly16,:muladd,:barrier,:compiler_phase_boundary)),events(only(loops(body))))
             bounded=[:compiler_phase_boundary,:readonly16,:compiler_phase_boundary]
             @test seq==[bounded...,:muladd,bounded...,:muladd,bounded...,:muladd,bounded...,fill(:muladd,11)...,

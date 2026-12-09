@@ -150,7 +150,7 @@ function cpu(;artifact_dir=nothing)
                  Tuple{ntuple(Returns(Int32),14)...,ntuple(Returns(Mantle.FastDiv32),3)...},Float32,Float32}
         for uniform in (true,false)
             world=Base.get_world_counter()
-            job=gc.CompilerJob(gc.methodinstance(MB.GemmKernel{cfg,uniform,uniform,Int64},tt,world),config,world)
+            job=gc.CompilerJob(gc.methodinstance(MB.GemmKernel{cfg,uniform,uniform,Int64,Tuple{UInt32,UInt32,UInt32}},tt,world),config,world)
             asm=sprint(io->gc.code_native(io,job))
             artifact_dir===nothing || write(joinpath(mkpath(artifact_dir),"config-prefetch-$(uniform ? "uniform" : "blockbase").s"),asm)
             @test main_loop(asm)==(;wmma=16,loads=[0,1,2,3],stores=[15,15,15,15],barriers=[14,16])
@@ -172,7 +172,7 @@ function cpu(;artifact_dir=nothing)
     # arithmetic, and the kernel lost 2.5%. A run of copies is one region and one clause.
     @testset "Native Config copy runs issue as clauses" begin
         cfg=MB.Config{MB.Coop,2,4,2,2,4,(1,3),true,8,Int32,MB.Pipeline{1,true,true}}
-        asm=gemm_asm(MB.GemmKernel{cfg,true,true,Int64}(),"config-tuned512-copies")
+        asm=gemm_asm(MB.GemmKernel{cfg,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"config-tuned512-copies")
         @test main_loop(asm).loads==[0,0,1,1,2,2,3,3,4,4,5,5]
         loop=main_loop_lines(asm)
         loads=findall(startswith("global_load"),loop)
@@ -191,7 +191,7 @@ function cpu(;artifact_dir=nothing)
     @testset "Native reference A fragments read whole registers" begin
         for depth in (16,32)
             plan=MB.reference_plan(;depth)
-            asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,true,Int64}(),"reference-k$depth-paired")
+            asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k$depth-paired")
             loop=main_loop_lines(asm)
             @test main_loop(asm).wmma==depth
             @test !any(l->startswith(l,"ds_load_u16") || startswith(l,"ds_load_b64") || startswith(l,"ds_load_2addr_b64"),loop)
@@ -206,7 +206,7 @@ function cpu(;artifact_dir=nothing)
     # keeps its register pairs (its store atom is the default, as wide as they fill).
     @testset "Native K16 reference interleaves A pairs in shared memory" begin
         for depth in (16,32)
-            asm=gemm_asm(MB.PlannedGemmKernel{MB.reference_plan(;depth),true,true,true,Int64}(),"reference-k$depth-stores")
+            asm=gemm_asm(MB.PlannedGemmKernel{MB.reference_plan(;depth),true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k$depth-stores")
             loop=main_loop_lines(asm)
             elements=count(l->startswith(l,"ds_store_b16 ") || startswith(l,"ds_store_b16_d16_hi "),loop)
             moves=count(startswith("v_mov_b16"),loop)
@@ -214,7 +214,7 @@ function cpu(;artifact_dir=nothing)
         end
         # Its four copies of each operand share one lane offset; the copies' deltas are
         # uniform bases (`UniformRepetitions`): one vector address operation per operand.
-        loop=main_loop_lines(gemm_asm(MB.PlannedGemmKernel{MB.reference_plan(depth=16),true,true,true,Int64}(),"reference-k16-stores"))
+        loop=main_loop_lines(gemm_asm(MB.PlannedGemmKernel{MB.reference_plan(depth=16),true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k16-stores"))
         @test count(l->startswith(l,"v_") && !startswith(l,"v_wmma"),loop)==2
         @test count(startswith("global_load_b64 "),loop)==8
     end
@@ -233,17 +233,17 @@ function cpu(;artifact_dir=nothing)
     @testset "Native reference epilogue stores proven bundles as vectors" begin
         plan=MB.reference_plan(depth=32,stagger=0)
         for vector in (false,true)
-            asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,vector,Int64}(),"reference-k32-output-$(vector ? "proven" : "checked")")
+            asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,vector,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k32-output-$(vector ? "proven" : "checked")")
             @test count(r"(?m)^\s*global_store_b64 ",asm)==32
             @test count(r"(?m)^\s*global_store_b16 ",asm)==(vector ? 0 : 64)
             @test count(r"(?m)^\s*v_cmp_(?:eq|ne)_u64",asm)==(vector ? 0 : 105)
         end
         # α = 1 launches pass UnitScale: the epilogue multiplies by nothing.
         unit=Tuple{gemm_tt.parameters[1:end-2]...,MB.UnitScale,Float32}
-        asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,true,Int64}(),"reference-k32-output-unit-alpha";tt=unit)
+        asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k32-output-unit-alpha";tt=unit)
         vector_multiply=r"v_(?:dual_)?mul_f32"
         @test !occursin(vector_multiply,asm) && count(r"(?m)^\s*global_store_b64 ",asm)==32
-        @test occursin(vector_multiply,gemm_asm(MB.PlannedGemmKernel{plan,true,true,true,Int64}(),"reference-k32-output-proven"))
+        @test occursin(vector_multiply,gemm_asm(MB.PlannedGemmKernel{plan,true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k32-output-proven"))
     end
     tt=Tuple{single,half,half}
     @testset "Native compiler operand phase boundary" begin

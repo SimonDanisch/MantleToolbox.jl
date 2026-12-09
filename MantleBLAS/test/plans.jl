@@ -182,8 +182,8 @@ function host_launch()
             planned=B.launch(p,c,aa,bb;static=false,workgroup_bound=256)
             @test planned.args===old.args
             @test (planned.ndrange,planned.group,planned.workgroup_bound)==(old.ndrange,old.group,old.workgroup_bound)
-            @test typeof(planned.kern)===B.PlannedGemmKernel{p,na && offset==1,nb && offset==1,false,Int64}
-            @test typeof(old.kern)===B.GemmKernel{cfg,na && offset==1,nb && offset==1,Int64}
+            @test typeof(planned.kern)===B.PlannedGemmKernel{p,na && offset==1,nb && offset==1,false,Int64,Tuple{UInt32,UInt32,UInt32}}
+            @test typeof(old.kern)===B.GemmKernel{cfg,na && offset==1,nb && offset==1,Int64,Tuple{UInt32,UInt32,UInt32}}
         end
         # Fallback decided per launch: one K block's offsets fit 32 bits either way,
         # the uniform base needs the whole K extent to.
@@ -192,8 +192,8 @@ function host_launch()
             bb=PlanHostArray(Float16,(k,128),d;steps=(1,k+8))
             planned=B.launch(p,c,aa,bb;static=false)
             old=B.launch(cfg,c,aa,bb;static=false)
-            @test typeof(planned.kern)===B.PlannedGemmKernel{p,uniform,true,false,Int64}
-            @test typeof(old.kern)===B.GemmKernel{cfg,uniform,true,Int64}
+            @test typeof(planned.kern)===B.PlannedGemmKernel{p,uniform,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}
+            @test typeof(old.kern)===B.GemmKernel{cfg,uniform,true,Int64,Tuple{UInt32,UInt32,UInt32}}
             @test planned.args[8]===old.args[8]===Val(true)
         end
         @test_throws DimensionMismatch B.launch(p,c,a,PlanHostArray(Float16,(63,128),d))
@@ -265,6 +265,42 @@ function host_launch()
         copy=mapped.copy_a
         @test first(B.plan_copy_access_static(Val(copy),(1,128),8,1,(128,64),Float16))
         @test !first(B.plan_copy_access_static(Val(copy),(1,128),8,2,(128,64),Float16))
+    end
+    # Guarded tiles whose blocks of A or B or whose output tile span more than 4 GiB take
+    # 64-bit bounded offsets, decided per launch from shape and strides; the host refused
+    # them before (an ArgumentError). Spans that fit keep the 32-bit kernel.
+    @testset "guarded tiles past 4 GiB take 64-bit bounded offsets" begin
+        g=B.guardedconfig(cfg)
+        offsets(l)=typeof(l.kern).parameters[end]
+        bb=PlanHostArray(Float16,(64,129),d); cc=PlanHostArray(Float32,(129,129),d)
+        # A's 128 x 16 block with its columns 2^28 elements apart: 7.5 GiB.
+        far=PlanHostArray(Float16,(129,64),d;steps=(1,1<<28))
+        near=PlanHostArray(Float16,(129,64),d;steps=(1,1<<20))
+        for r in (g,B.GemmPlan(g))
+            @test offsets(B.launch(r,cc,far,bb;static=false))===Tuple{UInt64,UInt32,UInt32}
+            @test offsets(B.launch(r,cc,near,bb;static=false))===Tuple{UInt32,UInt32,UInt32}
+            @test offsets(B.launch(r,cc,PlanHostArray(Float16,(129,64),d),PlanHostArray(Float16,(64,129),d;steps=(1,1<<28));
+                static=false))===Tuple{UInt32,UInt64,UInt32}
+            # An output tile of 128 columns of 9e6 rows: 4.3 GiB, and 1.2e9 elements of C.
+            tall=PlanHostArray(Float32,(9_000_000,129),d)
+            @test offsets(B.launch(r,tall,PlanHostArray(Float16,(9_000_000,64),d),bb;static=false))===Tuple{UInt32,UInt32,UInt64}
+        end
+        # Exact tiles have no bounded accesses.
+        @test offsets(B.launch(cfg,c,PlanHostArray(Float16,(128,64),d;steps=(1,1<<28)),b;static=false))===Tuple{UInt32,UInt32,UInt32}
+    end
+    # Stores inside C index it with the kernel's index type (Int32): a Config launch whose
+    # output has more elements than that refuses, as a plan launch does. It used to launch,
+    # and the stores past 2^31 elements wrapped around.
+    @testset "outputs past the index type are refused" begin
+        wide=PlanHostArray(Float16,(1<<16,(1<<15)+128),d)
+        a2=PlanHostArray(Float16,(1<<16,64),d); b2=PlanHostArray(Float16,(64,(1<<15)+128),d)
+        @test_throws ArgumentError B.launch(cfg,wide,a2,b2;static=false)
+        @test_throws B.UnsupportedPlan B.launch(p,wide,a2,b2;static=false)
+        @test_throws ArgumentError B.launch(B.guardedconfig(cfg),PlanHostArray(Float32,(17_000_000,129),d),
+            PlanHostArray(Float16,(17_000_000,64),d),PlanHostArray(Float16,(64,129),d);static=false)
+        # An output just below the index type launches.
+        fits=PlanHostArray(Float16,(1<<16,(1<<15)-128),d)
+        @test B.launch(cfg,fits,a2,PlanHostArray(Float16,(64,(1<<15)-128),d);static=false) isa B.KernelLaunch
     end
 end
 

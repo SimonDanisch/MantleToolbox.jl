@@ -26,6 +26,25 @@ Host proof for [`UniformBase`](@ref) copies of one launched problem: every eleme
 uniform_offsets_fit(rows, k, (xr, xk), element_bytes) = xr >= 0 && xk >= 0 &&
     (Int128(max(rows - 1, 0)) * xr + Int128(max(k - 1, 0)) * xk) * element_bytes <= typemax(UInt32)
 
+"""
+    bounded_offset_type(rows, k, (xr, xk), element_bytes) -> UInt32 or UInt64
+
+The unsigned type of the byte offsets and limits of a guarded block's `Shaders.bounded_load`s
+or `bounded_store!`s, decided on the host per launch: `rows` x `k` elements of the block lie
+inside the operand (element `(r, k)` at `r*xr + k*xk`). `UInt32` where every one of them ends
+below `typemax(UInt32)`, the most a 32-bit limit says, so the limit cut there
+([`residue_limit`](@ref)) still covers it: Tensile's 32-bit lane offsets under a buffer limit
+cut from a 64-bit shadow. Otherwise `UInt64`: offsets and limits in 64 bits, CUTLASS's 64-bit
+operand strides (cutlass/detail/layout.hpp, `TagToStrideA`/`TagToStrideB`), for the tiles of
+operands whose blocks span more than 4 GiB. Accesses outside the operand have their offsets
+replaced, or reach only dropped rows of C, and need no proof.
+"""
+function bounded_offset_type(rows, k, (xr, xk), element_bytes)
+    xr >= 0 && xk >= 0 || throw(ArgumentError("guarded tiles address operands with nonnegative strides"))
+    (Int128(max(rows - 1, 0)) * xr + Int128(max(k - 1, 0)) * xk + 1) * element_bytes <= typemax(UInt32) ?
+        UInt32 : UInt64
+end
+
 # Generation time: `origin` is the uniform element index of the tile at K = 0, `advance`
 # the `(k, stride)` element term of the K block, `deltas` the copy's loop-invariant uniform
 # `(count, stride)` element terms, `lane` holds the lane's byte offset from the origin.
@@ -40,10 +59,14 @@ copy_origin(address, xo, r0, xr) = (AI = index_type(address); :($AI($xo) + $AI($
 copy_base(::UniformBase, base, X, origin) = :($base = pointer($X, $origin))
 copy_base(::BlockBase, base, X, origin) = nothing
 uniform_terms(::Type{AI}, terms) where {AI} = [:($AI($n) * $AI($s)) for (n, s) in terms if n !== 0]
+# An unsigned offset of type `U` from `(count, stride)` element terms, and that element
+# offset in bytes, modulo 2^(8 sizeof(U)): a host proof makes it exact.
+offset_elements(::Type{U}, terms) where {U<:Unsigned} = :(+($((:(($n % $U) * ($s % $U)) for (n, s) in terms)...)))
+byte_offset(::Type{U}, elements, bytes) where {U<:Unsigned} = :(($elements % $U) * $U($bytes))
 # A lane's offset from `(count, stride)` element terms, and that element offset in bytes.
-lane_elements(::UniformBase, terms) = :(+($((:(($n % UInt32) * ($s % UInt32)) for (n, s) in terms)...)))
+lane_elements(::UniformBase, terms) = offset_elements(UInt32, terms)
 lane_elements(address::BlockBase, terms) = :(+($(uniform_terms(index_type(address), terms)...)))
-lane_offset(::UniformBase, elements, bytes) = :(($elements % UInt32) * UInt32($bytes))
+lane_offset(::UniformBase, elements, bytes) = byte_offset(UInt32, elements, bytes)
 lane_offset(::BlockBase{AI}, elements, bytes) where {AI} = :($AI($elements) * $AI($bytes))
 function copy_pointer(::UniformBase{AI}, base, X, origin, advance, deltas, lane, bytes) where {AI}
     delta = uniform_terms(AI, deltas)
@@ -66,18 +89,22 @@ copy_pointer(::BlockBase{AI}, base, X, origin, advance, deltas, lane, bytes) whe
 # ── copies: global -> registers -> shared ────────────────────────────────────
 
 """
-    residue_limit(rows, ks, xr, xk, bytes)
+    residue_limit(rows, ks, xr, xk, bytes, U)
 
-The byte limit of a [`Residue`](@ref) block's bounded loads: from the block's origin to the
-operand's last element, `rows` rows and `ks` K values on (each at least one), strides `xr`,
-`xk`, in the type of the address arithmetic. A buffer resource holds 32 bits, so a longer
-span is cut to `typemax(UInt32)`, past every 32-bit offset (Tensile's 64-bit shadow limit);
-an `Int32` span is one the host proved to fit.
+The byte limit, of the [`bounded_offset_type`](@ref) `U`, of a guarded block's bounded
+accesses: from the block's origin to the operand's last element, `rows` rows and `ks` K
+values on (each at least one), strides `xr`, `xk`, computed in the type of the address
+arithmetic. A 32-bit limit is Tensile's buffer limit (KernelWriterAssembly.py 5250-5270,
+8083-8117): the span is a 64-bit shadow, cut to `typemax(UInt32)` (`BufferLimit`) until it
+fits. Each block's origin advances with its K offset and its limit is the span left from
+there, so origin plus limit stays the operand's end (8603-8608) wherever no cut applies. An
+`Int32` span is one the host proved to fit. A 64-bit limit is the span itself.
 """
-@inline residue_limit(rows::AI, ks::AI, xr::AI, xk::AI, bytes) where {AI} =
-    unsigned_limit(((rows - one(AI)) * xr + (ks - one(AI)) * xk + one(AI)) * AI(bytes))
-@inline unsigned_limit(span::Int64) = min(span, Int64(typemax(UInt32))) % UInt32
-@inline unsigned_limit(span::Int32) = span % UInt32
+@inline residue_limit(rows::AI, ks::AI, xr::AI, xk::AI, bytes, ::Type{U}) where {AI,U<:Unsigned} =
+    unsigned_limit(((rows - one(AI)) * xr + (ks - one(AI)) * xk + one(AI)) * AI(bytes), U)
+@inline unsigned_limit(span::Int64, ::Type{UInt32}) = min(span, Int64(typemax(UInt32))) % UInt32
+@inline unsigned_limit(span::Int32, ::Type{UInt32}) = span % UInt32
+@inline unsigned_limit(span::Union{Int32,Int64}, ::Type{UInt64}) = span % UInt64
 
 # Sixteen bytes as four words: one wide load (SPIR-V vectors stop at 4).
 # The alignment is stated: derived from an fp16 element address it would only be 2,

@@ -214,8 +214,9 @@ end
 # consumed here, through their partitions ([`copy_partition_layouts`](@ref)).
 # `address` is the operand's host-proved CopyAddress; `AI` the address index type;
 # `access` the BlockAccess of the blocks the program copies, which a guarded copy alone
-# lowers past Interior.
-function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI=Int64, access::BlockAccess=Interior())
+# lowers past Interior; `U` the host's `bounded_offset_type` of those blocks' bounded loads.
+function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI=Int64, access::BlockAccess=Interior(),
+                              U::Type{<:Unsigned}=UInt32)
     @nospecialize
     cfg=plan_config(plan); I=params(cfg).I; sw=sharedwidth(cfg)
     copy=op===:A ? plan.copy_a : plan.copy_b
@@ -242,7 +243,7 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
     # Value `v`'s (row, K) offset from value 0 of its repetition, where every thread agrees
     # (CuTe's partition: the value modes' strides), else nothing.
     value_delta(v,q)=agree(t->copy.map(t,v,q).-copy.map(t,0,q),threads) ? copy.map(0,v,q).-copy.map(0,0,q) : nothing
-    tile=(;cfg,I,AI,Tg,address,X,xo,xr,xk,r0,RT,V,row,kk,origin,base,vec=mode===:vec,direction,rowwise)
+    tile=(;cfg,I,AI,U,Tg,address,X,xo,xr,xk,r0,RT,V,row,kk,origin,base,vec=mode===:vec,direction,rowwise)
     push!(setup.args,planned_block_setup(access,tile))
     # The fetched chunk holding value `v` of repetition `q`.
     fetched(q,v)=Symbol(op,mode,tag,:planv,q,:_,v÷chunk)
@@ -287,11 +288,11 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
         end
         if mode===:plain
             # One base per repetition, each value a constant offset from it: an index into the
-            # operand for elements fetched unbounded, else a 32-bit offset from the block origin.
+            # operand for elements fetched unbounded, else a `U` offset from the block origin.
             eb=Symbol(op,mode,tag,:planelement,rep)
             push!(setup.args,clamped || access isa Interior ?
                 :($eb=+($AI($xo),$AI($r0)*$AI($xr),$AI($rq)*$AI($xr),$AI($kq)*$AI($xk))) :
-                :($eb=$(lane_elements(UniformBase{AI}(),((rq,xr),(kq,xk))))))
+                :($eb=$(offset_elements(U,((rq,xr),(kq,xk))))))
         else
             eb=nothing
         end
@@ -347,7 +348,7 @@ planned_block_setup(::Shifted,t)=t.rowwise ? planned_block_setup(Interior(),t) :
 
 # A block's bounded region: its origin, element (r0, kf), and its byte limit (residue_limit).
 residue_origin(t)=(AI=t.AI; :(pointer($(t.X),$AI($(t.xo))+$AI($(t.r0))*$AI($(t.xr))+$AI(kf)*$AI($(t.xk)))))
-residue_bound(t)=(AI=t.AI; :(residue_limit($AI($(t.RT)-$(t.r0)),$AI(K-kf),$AI($(t.xr)),$AI($(t.xk)),$(sizeof(t.Tg)))))
+residue_bound(t)=(AI=t.AI; :(residue_limit($AI($(t.RT)-$(t.r0)),$AI(K-kf),$AI($(t.xr)),$AI($(t.xk)),$(sizeof(t.Tg)),$(t.U))))
 
 # One wide fetch of a repetition: the lane's offset `lane` and the repetition's uniform
 # `deltas`, as the plan's shared vectors.
@@ -362,11 +363,11 @@ end
 # The repetition's K predicate is its first value's: a vector along K lies wholly before
 # or past K, which the host proved a multiple of its width.
 function planned_vector_fetch(::Residue,t)
-    AI=t.AI; I=t.I; bytes=sizeof(t.Tg)
-    delta=[:(($d*$AI($bytes))%UInt32) for d in uniform_terms(AI,t.deltas)]
-    offset=:(+($(t.lane)%UInt32,$(delta...)))
+    AI=t.AI; I=t.I; U=t.U; bytes=sizeof(t.Tg)
+    delta=[:(($d*$AI($bytes))%$U) for d in uniform_terms(AI,t.deltas)]
+    offset=:(+($(t.lane)%$U,$(delta...)))
     planned_vectors(t,:(Shaders.bounded_load($(planned_vector_type(t)),$(residue_origin(t)),
-        ifelse($(t.kq)<K-kf,$offset,OUTSIDE),$(residue_bound(t)))))
+        ifelse($(t.kq)<K-kf,$offset,$(outside(U))),$(residue_bound(t)))))
 end
 
 # One element fetch: value `value` of repetition `rep`, converted to the staging type: its
@@ -381,20 +382,19 @@ end
 planned_element_fetch(::Interior,t)=:(@inbounds $(stagingtype(t.cfg))($(t.X)[$(planned_element_index(t))]))
 # A shifted or residue element: a bounded load from the block's origin, one per access as
 # CuTe predicates them; rows past the operand read what the limit lets them (they reach only
-# dropped rows of C), a residue element past K reads zero. The host proved the block's span
-# 32-bit, so its offset is 32-bit arithmetic.
+# dropped rows of C), a residue element past K reads zero. Its offset is arithmetic in the
+# block's `bounded_offset_type`, exact for every element inside the operand.
 function planned_element_offset(t)
-    address=UniformBase{t.AI}()
-    t.delta===nothing && return lane_offset(address,lane_elements(address,
+    t.delta===nothing && return byte_offset(t.U,offset_elements(t.U,
         ((t.row(t.value,t.rep),t.xr),(t.kk(t.value,t.rep),t.xk))),sizeof(t.Tg))
-    lane_offset(address,:(+($(t.eb),$(lane_elements(address,((t.delta[1],t.xr),(t.delta[2],t.xk)))))),sizeof(t.Tg))
+    byte_offset(t.U,:(+($(t.eb),$(offset_elements(t.U,((t.delta[1],t.xr),(t.delta[2],t.xk)))))),sizeof(t.Tg))
 end
 planned_element_k(t)=t.delta===nothing ? t.kk(t.value,t.rep) : :($(t.kq)+$(t.I)($(t.delta[2])))
 planned_element_fetch(::Shifted,t)=
     :($(stagingtype(t.cfg))(Shaders.bounded_load($(t.Tg),$(residue_origin(t)),$(planned_element_offset(t)),$(residue_bound(t)))))
 planned_element_fetch(::Residue,t)=
     :($(stagingtype(t.cfg))(Shaders.bounded_load($(t.Tg),$(residue_origin(t)),
-        ifelse($(planned_element_k(t))<K-kf,$(planned_element_offset(t)),OUTSIDE),$(residue_bound(t)))))
+        ifelse($(planned_element_k(t))<K-kf,$(planned_element_offset(t)),$(outside(t.U))),$(residue_bound(t)))))
 
 # Element `i` (from zero) of a fetched shared vector, for a store that gathers several.
 @inline shared_element(v::U4,i)=reinterpret(Float16,(v[(i>>1)+1].value>>(16*(i&1)))%UInt16)
@@ -411,11 +411,12 @@ planned_element_fetch(::Residue,t)=
 end
 
 # UniformA/UniformB: the host proved UniformBase copy addressing for that operand;
-# VectorC: it proved vector_output for the output the launch writes.
-struct PlannedGemmKernel{Plan,UniformA,UniformB,VectorC,AddressIndex} <: Function end
-@generated function (::PlannedGemmKernel{P,UA,UB,VC,AI})(C,A,B,bias,epi,::Val{LA},::Val{LB},::Val{VA},::Val{VB},::Val{SO},::Val{SPLIT},
-        shape,α,β) where {P,UA,UB,VC,AI,LA,LB,VA,VB,SO,SPLIT}
-    body=gemm_body(P,UA,UB,VC,AI,LA,LB,VA,VB,SO,eltype(A),eltype(B),SPLIT)
+# VectorC: it proved vector_output for the output the launch writes; BoundedOffsets: its
+# bounded_offset_types of A's and B's guarded blocks and C's edge tiles.
+struct PlannedGemmKernel{Plan,UniformA,UniformB,VectorC,AddressIndex,BoundedOffsets} <: Function end
+@generated function (::PlannedGemmKernel{P,UA,UB,VC,AI,BO})(C,A,B,bias,epi,::Val{LA},::Val{LB},::Val{VA},::Val{VB},::Val{SO},::Val{SPLIT},
+        shape,α,β) where {P,UA,UB,VC,AI,BO,LA,LB,VA,VB,SO,SPLIT}
+    body=gemm_body(P,UA,UB,VC,AI,BO,LA,LB,VA,VB,SO,eltype(A),eltype(B),SPLIT)
     quote
         $(shape_bindings(shape,params(plan_config(P)).I)...)
         $body

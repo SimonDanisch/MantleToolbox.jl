@@ -85,12 +85,16 @@ function vector_output(plan,output,co,cr,cc,ps)
         Int128(length(output))*sizeof(eltype(output))<=Int128(typemax(UInt32))+1
 end
 
+# The bounded offset types of the launch's host proof (`bounded_offsets`).
+bounded_offsets(::GemmKernel{C,UA,UB,AI,BO}) where {C,UA,UB,AI,BO} = BO
+
 function finish_plan_launch(::Val{P},l,::Val{VA},::Val{VB},::Val{UA},::Val{UB},::Type{AI}) where {P,VA,VB,UA,UB,AI}
     args=Base.setindex(Base.setindex(l.args,Val(VA),8),Val(VB),9)
     mapped_matrix(P) && (args=Base.setindex(args,Val(false),10))
     shape=args[12]
     co,cr,cc,ps=map(launch_value,(shape[4],shape[5],shape[6],shape[14]))
-    kern=vector_output(P,args[1],co,cr,cc,ps) ? PlannedGemmKernel{P,UA,UB,true,AI}() : PlannedGemmKernel{P,UA,UB,false,AI}()
+    BO=bounded_offsets(l.kern)
+    kern=vector_output(P,args[1],co,cr,cc,ps) ? PlannedGemmKernel{P,UA,UB,true,AI,BO}() : PlannedGemmKernel{P,UA,UB,false,AI,BO}()
     KernelLaunch(kern,args,l.ndrange,l.group;workgroup_bound=l.workgroup_bound)
 end
 

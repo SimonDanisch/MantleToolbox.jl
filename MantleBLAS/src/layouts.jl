@@ -665,8 +665,9 @@ atom_bounds(::GlobalStore{W,B}) where {W,B} = B
 `r*xr + k*xk`, the operand's runtime strides `(xr, xk)`."""
 operand_source(shape::NTuple{2,Int}) = Layout(shape, (RuntimeStride{1}(), RuntimeStride{2}()))
 
-"""An offset that a `Shaders.bounded_load` or `bounded_store!` leaves untouched: past every limit."""
-const OUTSIDE = typemax(UInt32)
+"""The offset of type `U` that a `Shaders.bounded_load` or `bounded_store!` leaves untouched:
+past every limit."""
+outside(::Type{U}) where {U<:Unsigned} = typemax(U)
 
 """
     SharedStore(width = nothing)

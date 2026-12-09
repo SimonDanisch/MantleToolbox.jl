@@ -67,7 +67,7 @@ function cpu()
     @testset "kernel generators within 32 nospecialize slots" begin
         cfg = MB.Config{MB.FMA{2,2},2,2,2,2,4,(1,1),true,8,Int32,1}
         plan = MB.GemmPlan(cfg; input_types = (Float32, Float32))
-        for kern in (MB.GemmKernel{cfg,true,true,Int64}(), MB.PlannedGemmKernel{plan,true,true,false,Int64}())
+        for kern in (MB.GemmKernel{cfg,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(), MB.PlannedGemmKernel{plan,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}())
             m = only(methods(kern))
             sparams = 0; sig = m.sig
             while sig isa UnionAll

@@ -148,9 +148,9 @@ function cpu()
         coop = MB.Config{MB.Cooperative{16,16,16},2,2,2,2,2,(0,1),true,4,Int32,MB.Pipeline{1,true,true}}
         guarded = MB.guardedconfig(fma)
         kernels = [
-            ("exact register tile", MB.GemmKernel{fma,true,true,Int64}(), gemm_args(T = Float32), MB.wgsize(fma)),
-            ("exact cooperative-matrix tile", MB.GemmKernel{coop,true,true,Int64}(), gemm_args(T = Float16), MB.wgsize(coop)),
-            ("guarded split register tile", MB.GemmKernel{guarded,false,false,Int64}(), gemm_args(T = Float32, va = false, vb = false, split = true), MB.wgsize(guarded)),
+            ("exact register tile", MB.GemmKernel{fma,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(), gemm_args(T = Float32), MB.wgsize(fma)),
+            ("exact cooperative-matrix tile", MB.GemmKernel{coop,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(), gemm_args(T = Float16), MB.wgsize(coop)),
+            ("guarded split register tile", MB.GemmKernel{guarded,false,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), gemm_args(T = Float32, va = false, vb = false, split = true), MB.wgsize(guarded)),
             ("split-K reduction", MB.splitk_reduce!, Tuple{lavaarr(Float32),lavaarr(Float32, 3),Nothing,typeof(identity),Mantle.FastDiv32,
                                                          Int32,Int32,Int32,Int32,Int32,Float32,Float32}, 256),
             ("split matrix-vector", MB.gemv_kernel!, Tuple{lavaarr(Float32, 3),lavaarr(Float32),lavaarr(Float32),Val{256},
