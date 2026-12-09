@@ -19,105 +19,52 @@ end
 const SHAPES = ((1024,1024,1024), (4096,4096,4096), (2048,1024,1024), (4096,64,512),
                 (1000,3000,40), (129,33,65), (512,512,512))
 
+# Flexible matrix dimensions made every multiple of the granularity up to its maximum legal:
+# tiling each of 27 such shapes like a table shape gave 7281 tuning choices at 1024^3 on an
+# RTX 3070 Laptop, aborted after 80 minutes. The derivation adds one flexible atom per
+# derived tile, the one covering its subgroup tiles.
 function cpu()
     caps = flexiblecaps(1024)
     fixed = Mantle.DeviceCaps(caps; shape_ranges=Mantle.Shaders.MatrixShapeRange[])
-    bound = 6 * 3 * 2   # tiles * depths * policies
-    ringbound = 3 * 3 * 1   # tiles * depths * stages tuned
-    @testset "flexible dimensions give a bounded candidate set" begin
-        for (m,n,k) in SHAPES
-            flexible = MB.flexiblecandidates(caps, m, n, k, Float16, Float16)
-            @test length(flexible) <= bound
-            # Independent of how large the range is, once it holds the 64x64 subgroup tile.
+    @testset "the derived tuning set is a few plans, flexible atoms among them" begin
+        for (m, n, k) in SHAPES
+            op = MB.GemmOperation(m, n, k, Float16, Float16, Float32, (:r, :k), false)
+            plans = MB.derive(op, caps)
+            @test 1 <= length(plans) <= 8
+            # Independent of how large the range is, once it holds the subgroup tiles.
             for maxdim in (64, 4096, 2^20)
-                @test MB.flexiblecandidates(flexiblecaps(maxdim), m, n, k, Float16, Float16) == flexible
+                @test MB.derive(op, flexiblecaps(maxdim)) == plans
             end
-            @test all(c -> MB.params(c).STM == MB.params(c).STN == 1, flexible)
-            @test all(c -> MB.fitsdevice(c, caps, Float16) && MB.legal(c, Float16), flexible)
+            tiles = map(MB.plan_tile, plans)
+            flexible = filter(t -> MB.params(t).STM == MB.params(t).STN == 1 && MB.atom_m(MB.atomof(t)) > 16, tiles)
+            @test isempty(MB.derive(op, fixed) ∩ filter(p -> MB.plan_tile(p) in flexible, plans))
+            # The table shapes: the fp16 entries only; the int8 entries' 16x16x32 extents,
+            # legal for fp16 through the range, are no fp16 instruction.
+            @test all(t -> MB.atomof(t) in (MB.Coop, MB.Cooperative{16,8,16}, MB.Cooperative{16,8,8}) || t in flexible, tiles)
             # Exact tiles only where they divide the problem; ragged problems get guarded ones.
-            @test all(c -> !MB.isexact(c) || m % MB.bm(c) == n % MB.bn(c) == k % MB.bk(c) == 0, flexible)
-            # No block pads a dimension by half a block or more.
-            @test all(c -> 2(cld(n, MB.bn(c)) * MB.bn(c) - n) < MB.bn(c), flexible)
-            @test isempty(MB.flexiblecandidates(fixed, m, n, k, Float16, Float16))
-            @test isempty(MB.flexiblecandidates(caps, m, n, k, Float32, Float32))
-            # The table shapes, the default and the reference plans keep their candidates,
-            # but for guarded tiles whose blocks divide the problem (their exact twins stay).
-            available = MB.tuningcandidates(caps, m, n, k, Float16, Float16, Float32)
-            table = MB.tuningcandidates(fixed, Float16, Float16)
-            divides(c) = m % MB.bm(c) == n % MB.bn(c) == k % MB.bk(c) == 0
-            @test issubset(filter(c -> MB.isexact(c) || !divides(c), table), available)
-            @test !any(c -> c isa Type && !MB.isexact(c) && divides(c), available)
-            @test MB.choose(caps, m, n, k, Float16, Float16; Tc=Float32) in available
-            @test issubset(MB.reference_candidates(), available)
-            @test length(available) <= length(table) + 1 + bound + ringbound + length(MB.reference_candidates())
+            @test all(t -> !MB.isexact(t) || m % MB.bm(t) == n % MB.bn(t) == k % MB.bk(t) == 0, tiles)
+            @test all(p -> MB.shared_bytes(p) <= caps.sharedbudget && MB.wgsize(MB.plan_tile(p)) <= caps.workgrouplimit, plans)
         end
-        # The table candidates come from the fp16 table entries only: the int8 entries'
-        # 16x16x32 extents, legal for fp16 through the range, added 417 more.
-        @test MB.tuningcandidates(caps, Float16, Float16) == MB.tuningcandidates(fixed, Float16, Float16)
-        @test !any(c -> c isa Type && !(MB.atomof(c) in (MB.Coop, MB.Cooperative{16,8,16}, MB.Cooperative{16,8,8})),
-                   MB.tuningcandidates(caps, Float16, Float16))
-        # 7496 candidates on the device before, from 27 tiled flexible instruction shapes.
-        @test length(MB.tuningcandidates(caps, 1024, 1024, 1024, Float16, Float16, Float32)) < 900
-        flexible = MB.flexiblecandidates(caps, 1024, 1024, 1024, Float16, Float16)
-        tiles = Set((MB.bm(c), MB.bn(c), MB.wgsize(c)) for c in flexible)
-        @test tiles == Set(((256,128,256), (128,256,256), (128,128,128), (128,64,128), (64,128,128), (64,64,128)))
-        # The fastest 1024^3 kernels measured on the RTX 3070 Laptop stay reachable: the
-        # fixed-shape tuning winner and the two-buffer 128x128 tile of 64x64 subgroup tiles.
-        available = MB.tuningcandidates(caps, 1024, 1024, 1024, Float16, Float16, Float32)
-        @test MB.Config{MB.Coop,2,4,4,2,1,(2,6),true,8,Int32,1} in available
-        @test MB.Config{MB.Cooperative{64,64,16},1,1,2,2,1,(1,1),true,8,Int32,MB.Pipeline{2,true,false}} in available
-        @test MB.Config{MB.Cooperative{64,64,16},1,1,4,2,2,(1,1),true,8,Int32,MB.Pipeline{1,true,true}} in available
-        ragged = MB.flexiblecandidates(caps, 509, 251, 191, Float16, Float16)
-        @test !isempty(ragged) && all(c -> !MB.isexact(c), ragged)
-        # A narrow product keeps only blocks at most as wide as its 64 columns.
-        @test all(c -> MB.bn(c) == 64, MB.flexiblecandidates(caps, 4096, 64, 512, Float16, Float16))
-        # Shared memory and workgroup limits prune the set.
+        # Shared memory and workgroup limits prune the set: no plan past them.
         small = Mantle.DeviceCaps(caps; sharedbudget=16384, workgrouplimit=128)
-        reduced = MB.flexiblecandidates(small, 1024, 1024, 1024, Float16, Float16)
-        @test !isempty(reduced) && all(c -> MB.smem_bytes(c) <= 16384 && MB.wgsize(c) <= 128, reduced)
-    end
-    @testset "shared rings for the block tiles vendor libraries use" begin
-        ringbound = 3 * 3 * 1
-        for (m,n,k) in SHAPES
-            rings = MB.ringcandidates(caps, m, n, k, Float16, Float16)
-            @test length(rings) <= ringbound
-            # Exact tiles of a ring lowered from the pipeline schedule, within the device.
-            @test all(c -> MB.isexact(c) && m % MB.bm(c) == n % MB.bn(c) == k % MB.bk(c) == 0, rings)
-            # The tuner tries two stages; deeper rings are only reachable explicitly.
-            @test all(c -> MB.params(c).ST == 2 && MB.prefetch_staging(c), rings)
-            @test all(c -> MB.fitsdevice(c, caps, Float16) && MB.legal(c, Float16), rings)
-            @test issubset(rings, MB.tuningcandidates(caps, m, n, k, Float16, Float16, Float32))
-            @test isempty(MB.ringcandidates(fixed, m, n, k, Float16, Float16))
-        end
-        rings = MB.ringcandidates(caps, 1024, 1024, 1024, Float16, Float16; stages=(2,3,4))
-        @test length(rings) <= 3 * 3 * 3
-        ring(WM, WN, KA, pad, n) = MB.Config{MB.Cooperative{64,64,16},1,1,WM,WN,KA,pad,true,8,Int32,MB.Pipeline{n,true,true}}
-        # cuBLAS's tiles in 48 KB: 128x128x32 in three stages only without row padding,
-        # 256x128 in three stages at K 16; 256x128x32 fits no third stage.
-        @test ring(2, 2, 2, (0,0), 3) in rings && !(ring(2, 2, 2, (1,1), 3) in rings)
-        @test ring(4, 2, 1, (1,1), 3) in rings
-        @test !any(c -> MB.bm(c) == 256 && MB.bk(c) == 32 && MB.params(c).ST >= 3, rings)
-        @test all(c -> MB.smem_bytes(c) <= 49152, rings)
+        reduced = MB.derive(MB.GemmOperation(1024, 1024, 1024, Float16, Float16, Float32, (:r, :k), false), small)
+        @test !isempty(reduced) && all(p -> MB.shared_bytes(p) <= 16384 && MB.wgsize(MB.plan_tile(p)) <= 128, reduced)
     end
 end
 
-# Every flexible candidate computes the product, through the public ranking path.
+# Every derived plan computes the product, through the public ranking path.
 function gpu(d)
     caps = Mantle.caps(d)
-    m, n, k = 512, 256, 192
-    flexible = MB.flexiblecandidates(caps, m, n, k, Float16, Float16)
-    # Ragged in every dimension; the guarded tiles carry output scratch.
-    ragged = MB.flexiblecandidates(caps, m - 3, n - 5, k - 1, Float16, Float16)
-    @testset "flexible-dimension tuning candidates" begin
-        fp16ranges = filter(r -> r.granularity.ab === Float16 && r.granularity.acc === Float32, caps.shape_ranges)
-        @test isempty(flexible) == (!caps.coopmat || isempty(fp16ranges))
-        @test all(c -> !MB.isexact(c), ragged)
-        for (M, N, K, pool) in ((m, n, k, flexible), (m - 3, n - 5, k - 1, ragged)), c in pool
-            Ah = rand(Float16, M, K) .- Float16(0.5); Bh = rand(Float16, K, N) .- Float16(0.5)
+    @testset "derived tuning plans" begin
+        for (M, N, K) in ((512, 256, 192), (509, 251, 191)), T in (Float16, Float32)
+            plans = MB.derive(MB.GemmOperation(M, N, K, T, T, Float32, (:r, :k), false), caps)
+            Ah = rand(T, M, K) .- T(0.5); Bh = rand(T, K, N) .- T(0.5)
             A = Mantle.devicearray(d, Ah); B = Mantle.devicearray(d, Bh)
-            C = Mantle.devicearray(d, fill(7f0, M, N))
-            gemm!(C, A, B; ranking=(ExecutionChoice(c, 1),)); KI.synchronize(d)
-            @test Array(C) ≈ Float32.(Ah) * Float32.(Bh) rtol=1e-5
+            for p in plans
+                C = Mantle.devicearray(d, fill(7f0, M, N))
+                gemm!(C, A, B; ranking=(ExecutionChoice(p, 1),)); KI.synchronize(d)
+                @test Array(C) ≈ Float32.(Ah) * Float32.(Bh) rtol=1e-5
+            end
         end
     end
 end

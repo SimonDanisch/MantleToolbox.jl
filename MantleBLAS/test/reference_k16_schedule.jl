@@ -3,6 +3,7 @@ using Test, LinearAlgebra, Random, Mantle
 import Shaders
 import MantleBLAS as MB
 import KernelInterface as KI
+using ..TestSupport
 
 # Source solution55, Tensile 8faffed0f, KernelWriterAssembly.py1344 clamps
 # PrefetchLocalRead=1 to LoopIters-1=0. The independent steady order below follows
@@ -123,12 +124,10 @@ function cpu()
 end
 
 function supported(d)
-    plan=MB.reference_plan(depth=16,stagger=0);caps=Mantle.caps(d)
+    plan=knownplan(depth=16,stagger=0);caps=Mantle.caps(d)
     shape=Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope())
-    MB.supported(MB.Coop,caps,Float16,Float16) && Shaders.supports_coopmat_mapped(d,shape) &&
-        Shaders.supports_compiler_phase_boundary(d) &&
-        caps.workgrouplimit>=256 && MB.wgsize(MB.plan_config(plan))<=128 &&
-        MB.recipe_shared_bytes(plan)<=caps.sharedbudget
+    Mantle.supports(caps,shape) && caps.mapped_matrix && caps.coopmatsubgroup==32 &&
+        caps.workgrouplimit>=256 && MB.shared_bytes(plan)<=caps.sharedbudget
 end
 
 # Pass ReferencePipelineKernelTests.check from the normal test entry. That
@@ -137,8 +136,8 @@ end
 function gpu(d,checkcase)
     @testset "one-phase K16 reference pipeline" begin
         @test supported(d)
-        plan=MB.reference_plan(depth=16,stagger=0)
-        @test MB.bounded_reference_pipeline(plan)
+        plan=knownplan(depth=16,stagger=0)
+        @test MB.mapped_matrix(plan) && MB.pipeline_params(plan.pipeline).phases==1
         @testset "K=$k transpose=$ta/$tb" for (k,ta,tb) in
             ((0,false,false),(16,false,false),(32,true,false),(48,false,true),(112,true,true))
             checkcase(d,plan,128,128,k;ta,tb)

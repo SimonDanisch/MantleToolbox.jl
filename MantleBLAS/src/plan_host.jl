@@ -128,6 +128,7 @@ function plan_refusal(plan::GemmPlan,C,A,B,splits,facts,β)
     reason=launch_refusal(plan,M,N,K,c,β,splits,facts)
     reason===nothing || return reason
     AI=facts.address_index; I=params(tile).I
+    atomof(tile)<:Cooperative && !(eltype(A)===eltype(B)===Float16) && return "a matrix atom multiplies half inputs"
     eltype(C) in (Float16,Float32) || !mapped_matrix(plan) || return "mapped matrix output must be Float16 or Float32"
     all(x->typemin(I)<=x<=typemax(I),(size(A)...,size(B)...,size(C)...,
         a[2:4]...,b[2:4]...,c[2:4]...)) || return "shape, stride or offset exceeds the kernel argument index type"

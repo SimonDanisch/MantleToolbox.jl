@@ -2,6 +2,7 @@ module GuardedEdgeTests
 using Test, Random, Mantle, Shaders
 import KernelInterface as KI
 import MantleBLAS as MB
+using ..TestSupport
 
 # Guarded (EXACT=false) tiles at the edges of C. Their copies lower per K block: shifted
 # blocks of edge tiles read only inside the operand, the residue block past K reads zero
@@ -74,7 +75,7 @@ access_name(::MB.Residue) = :residue
 `offsets`, evaluated on the CPU for every lane: the fetched elements and the ones expected at
 the coordinates its copy map names."""
 function plan_block(p, op, mode, access, X, xo, strides, origin, extent, address; offsets=UInt32)
-    cfg = MB.plan_config(p); I = MB.params(cfg).I
+    cfg = MB.plan_tile(p); I = MB.params(cfg).I
     copy = op === :A ? p.copy_a : p.copy_b
     (; setup, fetches) = MB.planned_copy_program(p, op, :r, mode, eltype(X), address, Int64, access, offsets)
     chunk = min(MB.copy_width(copy), MB.sharedwidth(cfg)); W = MB.copy_width(copy) ÷ chunk
@@ -113,13 +114,18 @@ function blocks(f, access, R, BK; pad=3, multiple=1)
     end
 end
 
-const OUTER = MB.Config{MB.OuterProduct{8,4,8,8},2,2,2,2,8,(1,1),false,8,Int32,1}
-const GUARDED = (MB.Config{MB.FMA{2,2},2,2,2,2,4,(1,1),false,8,Int32,1},
-                 MB.Config{MB.OuterFMA{4,4},2,2,2,2,8,(1,1),false,8,Int32,1},
-                 MB.Config{MB.OuterProduct{4,8,8,4},2,2,2,2,16,(1,1),false,8,Int32,MB.Pipeline{1,false,true}})
-# Cooperative-matrix tiles: four halves per shared vector, and eight packed in pairs.
-const COOPERATIVE = (MB.Config{MB.Coop,6,4,2,2,2,(2,2),false,8,Int32,1},
-                     MB.Config{MB.Cooperative{16,16,16},2,4,2,2,4,(1,1),false,8,Int32,MB.Pipeline{1,true,true}})
+# Guarded register tiles (64 x 64 x 16, 128 x 128 x 8 and 128 x 128 x 16) and cooperative-matrix
+# tiles (a 192-row tile whose copy passes do not cover whole rows of blocks, and a 64 x 128 one).
+const OUTER = MB.GemmTile{MB.OuterProduct{8,4,8,8},2,2,2,2,8,64,false,Int32}
+const GUARDED = (MB.GemmTile{MB.OuterProduct{4,4,8,8},1,1,2,2,16,64,false,Int32},
+                 MB.GemmTile{MB.OuterProduct{4,4,8,8},2,2,2,2,8,64,false,Int32},
+                 MB.GemmTile{MB.OuterProduct{4,8,8,4},2,2,2,2,16,32,false,Int32})
+const COOPERATIVE = (MB.GemmTile{MB.Coop,6,4,2,2,2,32,false,Int32},
+                     MB.GemmTile{MB.Coop,2,4,2,2,4,32,false,Int32})
+const FACTS = Mantle.DeviceCaps(true,16,32,32,65536,1024,20,32)
+elementtype(tile) = MB.atomof(tile) <: MB.Cooperative ? Float16 : Float32
+"A tile's plans walking either input dimension first (a matrix tile's shared minor dimensions follow)."
+layoutplans(tile, facts=FACTS) = (testplan(tile, facts; layouts=(:r, :k)), testplan(tile, facts; layouts=(:k, :r)))
 
 function cpu()
     @testset "bounded loads and stores (the vocabulary's definition)" begin
@@ -189,6 +195,7 @@ function cpu()
         @test MB.bounded_offset_type(0, 0, (1, 1), 2) === UInt32
         @test_throws ArgumentError MB.bounded_offset_type(2, 2, (1, -1), 4)
         cfg = first(GUARDED); BM, BN, BK = MB.bm(cfg), MB.bn(cfg), MB.bk(cfg)
+        @test (BM, BN, BK) == (64, 64, 16)
         dense(m, n) = (nothing, 1, 1, m)
         @test MB.bounded_offsets(cfg, (100, 100, 100), dense(100, 100), dense(100, 100), dense(100, 100), Float32, Float32, Float32) ===
             Tuple{UInt32,UInt32,UInt32}
@@ -204,7 +211,7 @@ function cpu()
             Tuple{UInt32,UInt32,UInt64}
         @test MB.bounded_offsets(cfg, (3, 64, 20), dense(3, 20), (nothing, 1, 1, 1 << 30), dense(3, 64), Float32, Float32, Float32) ===
             Tuple{UInt32,UInt64,UInt32}
-        exact = MB.Config{MB.FMA{2,2},2,2,2,2,4,(1,1),true,8,Int32,1}
+        exact = MB.GemmTile{MB.OuterProduct{4,4,8,8},1,1,2,2,16,64,true,Int32}
         @test MB.bounded_offsets(exact, (M, 64, 32), dense(M, 32), (nothing, 1, 1, 1 << 30), dense(M, 64), Float32, Float32, Float32) ===
             Tuple{UInt32,UInt32,UInt32}
         @test MB.output_offset(Int32(BM - 1), Int32(BN - 1), Int32(1), Int32(1 << 25), Float32, UInt64) ===
@@ -215,14 +222,12 @@ function cpu()
         rng = MersenneTwister(11)
         address = MB.BlockBase{Int64}()
         for access in (MB.Shifted(), MB.Residue())
-            # Element loads of register and cooperative-matrix tiles: the plans of Config launches
-            # walking either dimension first, and the canonical plans. The 192-row Coop tile's
+            # Element loads of register and cooperative-matrix tiles: their plans walking either
+            # input dimension first. The 192-row Coop tile's
             # passes do not cover whole rows of blocks (its partition composes at run time).
             for cfg in (GUARDED..., COOPERATIVE...), op in (:A, :B)
-                T = MB.atomof(cfg) <: MB.Cooperative ? Float16 : Float32
-                plans = (MB.config_launch_plan(cfg, Val(:r), Val(:k), Val(false), Val(false), T, T),
-                         MB.config_launch_plan(cfg, Val(:k), Val(:r), Val(false), Val(false), T, T),
-                         MB.GemmPlan(cfg; input_types=(T, T)), MB.GemmPlan(cfg; input_types=(T, T), copy_order=(:k, :r)))
+                T = elementtype(cfg)
+                plans = layoutplans(cfg)
                 blocks(access, op === :A ? MB.bm(cfg) : MB.bn(cfg), MB.bk(cfg)) do strides, origin, extent, _
                     X = operand_memory(rng, T, extent..., 5, strides)
                     for p in plans
@@ -232,11 +237,12 @@ function cpu()
             end
             # 16-byte loads along the operand's contiguous dimension, its extent along them
             # a multiple of the vector, as the host requires; both copy addresses.
-            for cfg in (GUARDED..., COOPERATIVE...), op in (:A, :B), address in (MB.BlockBase{Int64}(), MB.UniformBase{Int64}())
-                T = MB.atomof(cfg) <: MB.Cooperative ? Float16 : Float32; V = 16 ÷ sizeof(T)
-                vd = MB.vecdim(cfg, Val(op))
-                MB.staginglegal(cfg, op, V) || continue
-                p = MB.config_launch_plan(cfg, Val(MB.vecdim(cfg, Val(:A))), Val(MB.vecdim(cfg, Val(:B))), Val(true), Val(true), T, T)
+            for cfg in (GUARDED..., COOPERATIVE...), p in layoutplans(cfg), op in (:A, :B),
+                address in (MB.BlockBase{Int64}(), MB.UniformBase{Int64}())
+                T = elementtype(cfg); V = 16 ÷ sizeof(T)
+                copy = op === :A ? p.copy_a : p.copy_b
+                vd = MB.copy_access_metadata(copy).direction
+                MB.copy_width(copy) == V || continue
                 blocks(access, op === :A ? MB.bm(cfg) : MB.bn(cfg), MB.bk(cfg); pad=V, multiple=V) do strides, origin, extent, contiguous
                     contiguous === vd || return
                     X = operand_memory(rng, T, extent..., 1 + V, strides)
@@ -244,9 +250,9 @@ function cpu()
                 end
             end
             # The guarded reference recipes: four halves per copy, or eight packed in pairs.
-            for p in (MB.reference_plan(depth=16, stagger=0, exact=false), MB.reference_plan(depth=32, stagger=0, exact=false)),
+            for p in (knownplan(depth=16, stagger=0, exact=false), knownplan(depth=32, stagger=0, exact=false)),
                 op in (:A, :B), mode in (:plain, :vec)
-                cfg = MB.plan_config(p); width = MB.copy_width(op === :A ? p.copy_a : p.copy_b)
+                cfg = MB.plan_tile(p); width = MB.copy_width(op === :A ? p.copy_a : p.copy_b)
                 direction = MB.copy_access_metadata(op === :A ? p.copy_a : p.copy_b).direction
                 blocks(access, op === :A ? MB.bm(cfg) : MB.bn(cfg), MB.bk(cfg); pad=width, multiple=mode === :vec ? width : 1) do strides, origin, extent, contiguous
                     mode === :vec && contiguous !== direction && return
@@ -265,16 +271,15 @@ function cpu()
         rng = MersenneTwister(12)
         far = 1 << 29
         for access in (MB.Shifted(), MB.Residue()), cfg in (GUARDED..., COOPERATIVE...), op in (:A, :B)
-            T = MB.atomof(cfg) <: MB.Cooperative ? Float16 : Float32; V = 16 ÷ sizeof(T)
+            T = elementtype(cfg); V = 16 ÷ sizeof(T)
             R, BK = op === :A ? MB.bm(cfg) : MB.bn(cfg), MB.bk(cfg)
             for (mode, step) in ((:plain, 1), (:vec, V)), contiguous in (:r, :k)
                 if mode === :vec
-                    contiguous === MB.vecdim(cfg, Val(op)) && MB.staginglegal(cfg, op, V) || continue
-                    p = MB.config_launch_plan(cfg, Val(MB.vecdim(cfg, Val(:A))), Val(MB.vecdim(cfg, Val(:B))), Val(true), Val(true), T, T)
-                    plans = (p,)
+                    plans = filter(p -> (c = op === :A ? p.copy_a : p.copy_b;
+                        MB.copy_width(c) == V && MB.copy_access_metadata(c).direction === contiguous), layoutplans(cfg))
+                    isempty(plans) && continue
                 else
-                    plans = (MB.config_launch_plan(cfg, Val(:r), Val(:k), Val(false), Val(false), T, T),
-                             MB.config_launch_plan(cfg, Val(:k), Val(:r), Val(false), Val(false), T, T))
+                    plans = layoutplans(cfg)
                 end
                 # A ragged edge at (R, BK): whole K blocks for a shifted block, a K tail for a residue one.
                 r0, kf = R, BK
@@ -296,14 +301,12 @@ function cpu()
     # block's rows are clamped once in its setup (Tensile's graShift) and fetched as interior
     # ones; an element is its repetition's base plus a constant (CuTe's value strides).
     @testset "shifted rows clamp in the setup, elements offset one base" begin
-        cfg = MB.Config{MB.Coop,6,4,2,2,2,(2,2),false,8,Int32,1}
-        p = MB.config_launch_plan(cfg, Val(:r), Val(:k), Val(true), Val(true), Float16, Float16)
+        p, q = layoutplans(first(COOPERATIVE))
         for op in (:A, :B), address in (MB.UniformBase{Int64}(), MB.BlockBase{Int64}())
             prog = MB.planned_copy_program(p, op, :r, :vec, Float16, address, Int64, MB.Shifted())
             @test occursin("min(", string(prog.setup)) && !occursin("min(", string(Expr(:block, prog.fetches...)))
             @test !occursin("bounded_load", string(Expr(:block, prog.fetches...)))
         end
-        q = MB.config_launch_plan(cfg, Val(:k), Val(:r), Val(false), Val(false), Float16, Float16)
         for access in (MB.Interior(), MB.Shifted(), MB.Residue())
             prog = MB.planned_copy_program(q, :A, :k, :plain, Float16, MB.BlockBase{Int64}(), Int64, access)
             fetches = string(Expr(:block, prog.fetches...))
@@ -311,11 +314,11 @@ function cpu()
         end
     end
     @testset "an unguarded copy has only interior blocks" begin
-        p = MB.GemmPlan(MB.Config{MB.FMA{2,2},2,2,2,2,4,(1,1),true,8,Int32,1}; input_types=(Float32, Float32))
+        p = testplan(MB.GemmTile{MB.OuterProduct{4,4,8,8},1,1,2,2,16,64,true,Int32}, FACTS)
         @test MB.copy_bounds(p.copy_a) === MB.Unguarded()
         @test_throws MB.UnsupportedPlan MB.planned_copy_program(p, :A, :r, :plain, Float32, MB.BlockBase{Int64}(), Int64, MB.Residue())
-        @test MB.copy_bounds(MB.GemmPlan(first(GUARDED); input_types=(Float32, Float32)).copy_a) === MB.Guarded()
-        @test MB.copy_bounds(MB.reference_plan(depth=16, stagger=0, exact=false).copy_b) === MB.Guarded()
+        @test MB.copy_bounds(first(layoutplans(first(GUARDED))).copy_a) === MB.Guarded()
+        @test MB.copy_bounds(knownplan(depth=16, stagger=0, exact=false).copy_b) === MB.Guarded()
         @test MB.atom_bounds(MB.output_store(first(GUARDED))) === MB.Guarded()
     end
     @testset "guarded tiles compile without per-element branches" begin
@@ -331,30 +334,28 @@ function cpu()
         # throws, and it enters with 42 and 19, the register tile with 53 and 26 (2026-12-09,
         # grid_division.jl). A bounded store becomes its own selection only after
         # structurization; per-element stores would add 256.
-        outer = structurization_input(MB.GemmKernel{OUTER,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), kernelargs(va=true), MB.wgsize(OUTER))
-        exact = MB.Config{MB.OuterProduct{8,4,8,8},2,2,2,2,8,(1,1),true,8,Int32,1}
-        twin = structurization_input(MB.GemmKernel{exact,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), kernelargs(va=true), MB.wgsize(exact))
+        guarded = testplan(OUTER, FACTS)
+        outer = structurization_input(MB.GemmKernel{guarded,true,false,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), kernelargs(va=true), MB.wgsize(OUTER))
+        # The exact twin copies each tile before multiplying it, as the guarded tile does.
+        exact = testplan(MB.GemmTile{MB.OuterProduct{8,4,8,8},2,2,2,2,8,64,true,Int32}, (0,1,8))
+        twin = structurization_input(MB.GemmKernel{exact,true,false,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), kernelargs(va=true), MB.wgsize(OUTER))
         @test twin.branches <= 40
         @test outer.blocks - twin.blocks <= 100
         @test outer.branches - twin.branches <= 50
         @test outer.phis <= 1500
         @test outer.seconds < 60
-        coop = MB.Config{MB.Coop,4,4,2,2,2,(2,2),false,8,Int32,1}
-        matrix = structurization_input(MB.GemmKernel{coop,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(), kernelargs(Ta=Float16, va=true, vb=true), MB.wgsize(coop))
+        coop = testplan(MB.GemmTile{MB.Coop,4,4,2,2,2,32,false,Int32}, FACTS)
+        matrix = structurization_input(MB.GemmKernel{coop,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), kernelargs(Ta=Float16, va=true, vb=true), 128)
         @test matrix.blocks <= 800
         @test matrix.branches <= 400
         @test matrix.seconds < 60
     end
-    @testset "tuning leaves out guarded twins of exactly tiled problems" begin
-        caps = Mantle.DeviceCaps(true,16,32,32,65536,1024,20,32)
-        divides(c, m, n, k) = m % MB.bm(c) == n % MB.bn(c) == k % MB.bk(c) == 0
+    @testset "derived tiles are guarded exactly where the problem is ragged" begin
+        divides(t, m, n, k) = m % MB.bm(t) == n % MB.bn(t) == k % MB.bk(t) == 0
         for T in (Float32, Float16), (m, n, k) in ((512, 512, 512), (1024, 1024, 1024), (509, 251, 191))
-            available = MB.tuningcandidates(caps, m, n, k, T, T, T)
-            configs = filter(c -> c isa Type, available)
-            @test !any(c -> !MB.isexact(c) && divides(c, m, n, k), configs)
-            @test MB.choose(caps, m, n, k, T, T; Tc=T) in available
-            # A guarded tile stays where its blocks do not divide the problem.
-            m == 509 && @test any(c -> !MB.isexact(c), configs)
+            tiles = map(MB.plan_tile, MB.derive(MB.GemmOperation(m, n, k, T, T, T, (:r, :k), false), FACTS))
+            @test all(t -> MB.isexact(t) == divides(t, m, n, k), tiles)
+            m == 509 && @test all(t -> !MB.isexact(t), tiles)
         end
     end
 end
@@ -386,12 +387,10 @@ function structurization_input(kern, tt, group)
 end
 
 "The kernel of a launch, with 64-bit bounded offsets whatever the host chose."
-widened(::MB.GemmKernel{C,UA,UB,AI}) where {C,UA,UB,AI} = MB.GemmKernel{C,UA,UB,AI,Tuple{UInt64,UInt64,UInt64}}()
-widened(::MB.PlannedGemmKernel{P,UA,UB,VC,AI}) where {P,UA,UB,VC,AI} =
-    MB.PlannedGemmKernel{P,UA,UB,VC,AI,Tuple{UInt64,UInt64,UInt64}}()
+widened(::MB.GemmKernel{P,UA,UB,VC,AI}) where {P,UA,UB,VC,AI} = MB.GemmKernel{P,UA,UB,VC,AI,Tuple{UInt64,UInt64,UInt64}}()
 
-"""A guarded product of `cfg` and of its plan with the bounded offsets the host chose and with
-64-bit ones, which only address differently: the same values bit for bit, and the product."""
+"""A guarded product of `cfg`'s plans with the bounded offsets the host chose and with 64-bit
+ones, which only address differently: the same values bit for bit, and the product."""
 function check_widened(d, cfg, (M, N, K); T, Tc=Float32, ta=false, tb=false, β=0.5f0, splits=1)
     rng = MersenneTwister(M + N + K)
     ah = T.(rand(rng, Float32, M, K) .- 0.5f0); bh = T.(rand(rng, Float32, K, N) .- 0.5f0)
@@ -400,7 +399,7 @@ function check_widened(d, cfg, (M, N, K); T, Tc=Float32, ta=false, tb=false, β=
     B = KI.allocate(d, T, tb ? (N, K) : (K, N)); copyto!(B, tb ? permutedims(bh) : bh)
     a = ta ? transpose(A) : A; b = tb ? transpose(B) : B
     reference = Float32.(ah) * Float32.(bh) .+ β .* Float32.(ch)
-    for recipe in (cfg, MB.GemmPlan(cfg; input_types=(T, T)))
+    for recipe in layoutplans(cfg, Mantle.caps(d))
         results = map((identity, widened)) do kernel
             C = KI.allocate(d, Tc, (M, N)); copyto!(C, ch)
             if splits == 1
@@ -443,7 +442,7 @@ sampled(C, rows) = reduce(hcat, [Array(view(C, rows .+ 1, j)) for j in 1:size(C,
 The guarded products the host refused before 64-bit bounded offsets, on Float32 register tiles
 with K blocks of 16: a K-strided A whose blocks span 4.6 GB (rows 76.8e6, K values that far
 apart, so a block's last two K values and a residue's last lie past 4 GiB), copied by element
-(FMA{2,2}, 64 x 64) and by 16-byte vector (OuterProduct, 128 x 128), and an output whose
+(M not a multiple of four, 64 x 64) and by 16-byte vector (128 x 128), and an output whose
 64-column edge tiles span 6.4 GB (columns 43 to 63 past 4 GiB). They need 6 to 10 GB, so they
 run only where the device takes the largest operand in one allocation and has room for all
 three, a capability like any other. Sampled rows of the first, a middle and the last row block
@@ -452,16 +451,17 @@ own choice.
 """
 function past_4gib(d)
     caps = Mantle.caps(d)
-    fma, outer = GUARDED[1], GUARDED[3]
-    # (config, M, N, K, offsets the host must choose): A's copy by element, by vector (M a
+    small, outer = GUARDED[1], GUARDED[3]
+    # (tile, M, N, K, offsets the host must choose): A's copy by element, by vector (M a
     # multiple of four), and the output.
-    cases = ((fma, 76_800_002, 3, 31, Tuple{UInt64,UInt32,UInt32}),
+    cases = ((small, 76_800_002, 3, 31, Tuple{UInt64,UInt32,UInt32}),
              (outer, 76_800_004, 3, 31, Tuple{UInt64,UInt32,UInt32}),
-             (fma, 3 * (1 << 23) + 8, 64, 3, Tuple{UInt32,UInt32,UInt64}))
+             (small, 3 * (1 << 23) + 8, 64, 3, Tuple{UInt32,UInt32,UInt64}))
     for (cfg, M, N, K, offsets) in cases
         BM = MB.bm(cfg)
+        plan = testplan(cfg, caps)
         bytes = 4 .* (M * K, K * N, M * N)
-        room = MB.fitsdevice(cfg, caps, Float32) && Mantle.maxalloc(d) >= maximum(bytes) &&
+        room = fits(plan, caps) && Mantle.maxalloc(d) >= maximum(bytes) &&
             Mantle.capacity(d) >= sum(bytes) + (1 << 30)
         @testset "a guarded $(M)x$(N)x$K product past 4 GiB $(typeof(d))" begin
             if room
@@ -472,9 +472,10 @@ function past_4gib(d)
                 rows = (0:BM+2, M÷2:M÷2+2, M-BM-3:M-1)
                 want(r, β) = [Float32(sum(Float64(pattern(i, k)) * bh[k+1, j+1] for k in 0:K-1) + β * pattern(i, j))
                               for i in r, j in 0:N-1]
-                l = MB.launch(cfg, C, A, B; β=0.5f0, static=false)
-                @test MB.bounded_offsets(l.kern) === offsets
-                @test l.args[8] === Val(cfg === outer)
+                l = MB.launch(plan, C, A, B; β=0.5f0, static=false)
+                @test typeof(l.kern).parameters[end] === offsets
+                # A register tile's A copies run along M: whole 16-byte vectors where M is a multiple of four.
+                @test l.args[8] === Val(M % 4 == 0)
                 MB.launch!(d, (l,)); KI.synchronize(d)
                 foreach(r -> @test(sampled(C, r) == want(r, 0.5f0)), rows)
                 MB.gemm!(C, A, B); KI.synchronize(d)
@@ -489,9 +490,11 @@ end
 
 function gpu(d, checkcase)
     @testset "guarded tiles with 64-bit bounded offsets $(typeof(d))" begin
-        for cfg in (GUARDED..., COOPERATIVE...)
-            T = MB.atomof(cfg) <: MB.Cooperative ? Float16 : Float32
-            MB.fitsdevice(cfg, Mantle.caps(d), T) || (@test_skip MB.fitsdevice(cfg, Mantle.caps(d), T); continue)
+        caps = Mantle.caps(d)
+        cooperative = Mantle.supports(caps, Mantle.MatrixShape(Float16,Float32,16,16,16,Mantle.SubgroupScope()))
+        for cfg in (GUARDED..., (cooperative ? COOPERATIVE : ())...)
+            T = elementtype(cfg)
+            all(p -> fits(p, caps), layoutplans(cfg, caps)) || (@test_skip all(p -> fits(p, caps), layoutplans(cfg, caps)); continue)
             m, n, k = MB.bm(cfg), MB.bn(cfg), MB.bk(cfg)
             check_widened(d, cfg, (m - 3, n + 5, 2k + 1); T)
             # Extents that are multiples of a 16-byte vector: the residue blocks copy with wide loads.
@@ -502,31 +505,33 @@ function gpu(d, checkcase)
     past_4gib(d)
     @testset "guarded register tiles at 0, 1 and ragged extents $(typeof(d))" begin
         for cfg in GUARDED
-            MB.fitsdevice(cfg, Mantle.caps(d), Float32) || (@test_skip MB.fitsdevice(cfg, Mantle.caps(d), Float32); continue)
+            plans = layoutplans(cfg, Mantle.caps(d))
             m, n, k = MB.bm(cfg), MB.bn(cfg), MB.bk(cfg)
             for shape in ((m - 3, n + 5, 2k + 1), (1, 1, 1), (1, n + 1, k - 1), (m + 1, 1, 3), (2, 3, 0), (0, n, k), (m, 0, k))
-                checkcase(d, cfg, shape; input=Float32, α=0.75f0, β=0.25f0, bias=true, offset=true)
+                checkcase(d, plans, shape; input=Float32, α=0.75f0, β=0.25f0, bias=true, offset=true)
             end
-            checkcase(d, cfg, (m + 7, n - 1, 3k + 2); input=Float32, ta=true, tb=true, splits=3)
+            checkcase(d, plans, (m + 7, n - 1, 3k + 2); input=Float32, ta=true, tb=true, splits=3)
             # Extents that are multiples of a 16-byte vector: the edge blocks copy with wide loads.
-            checkcase(d, cfg, (m + 4, n + 12, 2k + 4); input=Float32, β=0.5f0)
-            checkcase(d, cfg, (m - 4, 2n + 4, k + 8); input=Float32, ta=true, tb=true)
+            checkcase(d, plans, (m + 4, n + 12, 2k + 4); input=Float32, β=0.5f0)
+            checkcase(d, plans, (m - 4, 2n + 4, k + 8); input=Float32, ta=true, tb=true)
         end
     end
     @testset "guarded cooperative-matrix tiles $(typeof(d))" begin
+        caps = Mantle.caps(d)
+        Mantle.supports(caps, Mantle.MatrixShape(Float16,Float32,16,16,16,Mantle.SubgroupScope())) || return nothing
         for cfg in COOPERATIVE
-            MB.fitsdevice(cfg, Mantle.caps(d), Float16) || (@test_skip MB.fitsdevice(cfg, Mantle.caps(d), Float16); continue)
+            plans = layoutplans(cfg, caps)
             m, n, k = MB.bm(cfg), MB.bn(cfg), MB.bk(cfg)
             for shape in ((m - 3, n + 5, 2k + 1), (1, 1, 1), (m + 8, n - 8, k + 8), (2, 3, 0), (0, n, k))
-                checkcase(d, cfg, shape; input=Float16, output=Float16, α=0.75f0, β=0.25f0, bias=true, offset=true)
+                checkcase(d, plans, shape; input=Float16, output=Float16, α=0.75f0, β=0.25f0, bias=true, offset=true)
             end
-            checkcase(d, cfg, (m + 8, n + 16, 3k + 8); input=Float16, output=Float32)
-            checkcase(d, cfg, (m - 5, n + 3, 2k - 1); input=Float16, output=Float32, ta=true, tb=true, splits=2)
+            checkcase(d, plans, (m + 8, n + 16, 3k + 8); input=Float16, output=Float32)
+            checkcase(d, plans, (m - 5, n + 3, 2k - 1); input=Float16, output=Float32, ta=true, tb=true, splits=2)
         end
     end
     @testset "tune prints one line per compiled candidate $(typeof(d))" begin
-        cfg = first(GUARDED)
-        if MB.fitsdevice(cfg, Mantle.caps(d), Float32)
+        cfg = first(layoutplans(first(GUARDED), Mantle.caps(d)))
+        if fits(cfg, Mantle.caps(d))
             A = KI.allocate(d, Float32, (67, 35)); copyto!(A, rand(Float32, 67, 35))
             B = KI.allocate(d, Float32, (35, 71)); copyto!(B, rand(Float32, 35, 71))
             C = KI.allocate(d, Float32, (67, 71))
@@ -542,7 +547,7 @@ function gpu(d, checkcase)
             @test all(l -> endswith(l, " s elapsed"), printed)
             @test isempty(last(lines(false)))
         else
-            @test_skip MB.fitsdevice(cfg, Mantle.caps(d), Float32)
+            @test_skip fits(cfg, Mantle.caps(d))
         end
     end
     nothing

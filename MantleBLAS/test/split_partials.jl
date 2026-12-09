@@ -2,6 +2,7 @@ module SplitPartialTests
 using Test, MantleBLAS, Mantle
 import KernelInterface as KI
 import MantleBLAS as MB
+using ..TestSupport
 
 # Split-K programs of one shape once took their partials from a module-global cache
 # keyed by device and shape, so two programs shared one buffer. Interleaved as
@@ -27,9 +28,9 @@ function gpu(d)
     caps = Mantle.caps(d)
     @testset "split programs own their partials" begin
         M, N, K = 64, 64, 8192
-        cfg = MB.Config{MB.FMA{2,2},2,2,2,2,4,(1,1),true,8,Int32,1}
-        @test MB.fitsdevice(cfg, caps, Float32) && MB.legal(cfg, Float32)
-        choice = ExecutionChoice(cfg, 4)
+        plan = testplan(testtile(MB.register_atom(MB.register_lanes(caps)),1,1,1,1,16; facts=caps), caps)
+        @test fits(plan, caps)
+        choice = ExecutionChoice(plan, 4)
         A = [Mantle.devicearray(d, fill(Float32(v), M, K)) for v in 1:2]
         B = Mantle.devicearray(d, ones(Float32, K, N))
         C = [Mantle.devicearray(d, zeros(Float32, M, N)) for _ in 1:2]

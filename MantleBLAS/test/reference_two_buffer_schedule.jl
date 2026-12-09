@@ -3,6 +3,7 @@ using Test, LinearAlgebra, Random, Mantle
 import Shaders
 import MantleBLAS as MB
 import KernelInterface as KI
+using ..TestSupport
 
 # Source solution71, Tensile 8faffed0f: 1LDSBuffer=0, ScheduleIterAlg=1, effective
 # PrefetchLocalRead 0. The independent steady order below follows the saved
@@ -252,19 +253,19 @@ function cpu()
         @test_throws ArgumentError MB.pipeline_body(s,0,Int32,emitters)
     end
     @testset "two-buffer plan, arena and copy bases" begin
-        plan=MB.reference_plan(depth=32,buffers=2)
-        cfg=MB.plan_config(plan);p=MB.params(cfg)
+        plan=knownplan(depth=32,buffers=2)
+        cfg=MB.plan_tile(plan);p=MB.params(cfg)
         @test MB.validate_plan(plan)
-        @test MB.bounded_reference_pipeline(plan)
-        @test (p.KA,p.ST,p.EXACT,p.G)==(2,2,true,1)
+        @test MB.mapped_matrix(plan)
+        @test (p.KA,MB.plan_buffers(plan),p.EXACT)==(2,2,true)
         @test MB.traversal_params(plan.traversal)==(;group=1,stagger=0,stagger_stride=0)
-        @test MB.pipeline_params(plan.pipeline)==(;buffers=2,phases=2,operand_slots=1,prefetch=true)
+        @test MB.pipeline_params(plan.pipeline)==(;depth=1,store_stage=0,phases=2,operand_slots=1)
         # Tensile solution71: LdsOffsetB 4096, LdsOffsetA_Blk 16384, LdsOffsetB_Blk 20480,
         # LdsNumElements 25088 halves = 50176 bytes.
         arena=MB.plan_placement(plan)
         @test arena===MB.SharedArena(25088,(4096,4608),((0,4096),(16384,20480)))
         @test MB.plan_storage(plan)==(4096,4608)
-        @test MB.recipe_shared_bytes(plan)==50176
+        @test MB.shared_bytes(plan)==50176
         @test [MB.shared_offset(arena,op,b) for op in (:A,:B),b in 0:1]==[0 16384;4096 20480]
         @test MB.shared_offset_code(arena,:B,1,2,Int32;unit=8)==:($Int32(2560))
         selected=MB.shared_offset_code(arena,:B,:buffer,2,Int32)
@@ -272,22 +273,18 @@ function cpu()
         @test_throws MB.UnsupportedPlan MB.shared_offset_code(arena,:A,2,2,Int32)
         @test_throws ArgumentError MB.SharedArena(25088,(4096,4608),((0,4096),(4096,20480)))
         @test_throws ArgumentError MB.SharedArena(25087,(4096,4608),((0,4096),(16384,20480)))
-        # An arena requires the bounded lowering and one region per buffer.
-        unbounded=MB.GemmPlan(cfg,plan.copy_a,plan.copy_b;matrix=plan.matrix,
-            pipeline=MB.PipelinePlan(buffers=2,phases=2,operand_slots=2,prefetch=false),
-            traversal=plan.traversal,storage_elements=arena)
-        @test_throws MB.UnsupportedPlan MB.validate_plan(unbounded)
+        # An arena places one region per buffer.
         single=MB.GemmPlan(cfg,plan.copy_a,plan.copy_b;matrix=plan.matrix,pipeline=plan.pipeline,
             traversal=plan.traversal,storage_elements=MB.SharedArena(8704,(4096,4608),((0,4096),)))
         @test_throws MB.UnsupportedPlan MB.validate_plan(single)
         separate=MB.GemmPlan(cfg,plan.copy_a,plan.copy_b;matrix=plan.matrix,pipeline=plan.pipeline,
             traversal=plan.traversal,storage_elements=(4096,4608))
         @test MB.validate_plan(separate)
-        @test MB.recipe_shared_bytes(separate)==2*(4096+4608)*2
+        @test MB.shared_bytes(separate)==2*(4096+4608)*2
         # Global loads, not buffer loads: a lane offset per repetition (Tensile's VGPR
         # global read offsets).
         @test MB.copy_repetitions(plan.copy_a)===MB.copy_repetitions(plan.copy_b)===MB.LaneRepetitions()
-        @test MB.copy_repetitions(MB.reference_plan(depth=32).copy_a)===MB.LaneRepetitions()
+        @test MB.copy_repetitions(knownplan(depth=32).copy_a)===MB.LaneRepetitions()
         # Shared copy bases of uniform repetitions: one lane offset per operand. B keeps
         # Tensile's write offsets 0/576/1152/1728 bytes; paired A stores 8-byte register
         # pairs of two rows, one block per fragment (offsets in elements from the first store).
@@ -309,22 +306,20 @@ function cpu()
         @test occursin("Avecplansi3 = Avecplansi1 + (Int32)(1024)",setup)
         @test !occursin("Avecplanlo1",setup)
         # Split K stays a single-buffered capability.
-        legal(splits)=MB.executionlegal(MB.ExecutionChoice(plan,splits),Mantle.DeviceCaps(true,16,32,32,65536,1024,20,32),
-            512,512,512,Float16,Float16,false;Tc=Float32,mapped_supported=true,phase_supported=true)
+        facts=Mantle.DeviceCaps(Mantle.DeviceCaps(true,16,32,32,65536,1024,20,32);mapped_matrix=true,scheduling_barrier=true)
+        a=RecordedMatrix{Float16}((512,512)); c=RecordedMatrix{Float32}((512,512))
+        legal(splits;f=facts)=MB.plan_refusal(plan,c,a,a,splits,f,0f0)===nothing
         @test legal(1)
         @test !legal(2)
-        @test !MB.executionlegal(MB.ExecutionChoice(plan,1),Mantle.DeviceCaps(true,16,32,32,50175,1024,20,32),
-            512,512,512,Float16,Float16,false;Tc=Float32,mapped_supported=true,phase_supported=true)
+        @test !legal(1;f=Mantle.DeviceCaps(facts;sharedbudget=50175))
     end
 end
 
 function supported(d)
-    plan=MB.reference_plan(depth=32,buffers=2);caps=Mantle.caps(d)
+    plan=knownplan(depth=32,buffers=2);caps=Mantle.caps(d)
     shape=Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope())
-    MB.supported(MB.Coop,caps,Float16,Float16) && Shaders.supports_coopmat_mapped(d,shape) &&
-        Shaders.supports_compiler_phase_boundary(d) &&
-        caps.workgrouplimit>=256 && MB.wgsize(MB.plan_config(plan))<=128 &&
-        MB.recipe_shared_bytes(plan)<=caps.sharedbudget
+    Mantle.supports(caps,shape) && caps.mapped_matrix && caps.coopmatsubgroup==32 &&
+        caps.workgrouplimit>=256 && MB.shared_bytes(plan)<=caps.sharedbudget
 end
 
 # Pass ReferencePipelineKernelTests.check from the normal test entry. Its CPU
@@ -334,8 +329,8 @@ end
 function gpu(d,checkcase)
     @testset "two-buffer K32 reference pipeline" begin
         @test supported(d)
-        plan=MB.reference_plan(depth=32,buffers=2)
-        @test MB.bounded_reference_pipeline(plan)
+        plan=knownplan(depth=32,buffers=2,slots=Mantle.caps(d).scheduling_barrier ? 1 : 2)
+        @test MB.mapped_matrix(plan)
         @testset "K=$k transpose=$ta/$tb" for (k,ta,tb) in
             ((0,false,false),(32,false,false),(64,true,false),(96,false,true),(128,true,true),(160,false,false))
             checkcase(d,plan,128,128,k;ta,tb)

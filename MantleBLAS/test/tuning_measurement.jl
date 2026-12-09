@@ -2,6 +2,7 @@ module TuningMeasurementTests
 using Test, Mantle, MantleBLAS
 import KernelInterface as KI
 const MB = MantleBLAS
+using ..TestSupport
 
 # Relative clock of a device under a long search, shaped like a gfx1151 APU under tune's
 # former loop: full clock until a power limit `drop` lower takes over at `step` seconds,
@@ -316,18 +317,18 @@ end
 
 function gpu(d)
     caps = Mantle.caps(d)
-    cooperative = MB.supported(MB.Coop, caps, Float16, Float16)
-    cfg = cooperative ? MB.Config{MB.Coop,2,2,2,2,2,(0,1),true,4,Int32,MB.Pipeline{1,true,true}} :
-                        MB.Config{MB.FMA{2,2},2,2,2,2,4,(1,1),true,8,Int32,1}
+    cooperative = Mantle.supports(caps, Mantle.MatrixShape(Float16,Float32,16,16,16,Mantle.SubgroupScope()))
+    cfg = testplan(cooperative ? testtile(MB.Coop,2,2,2,2,2; facts=caps) :
+                                 testtile(MB.register_atom(MB.register_lanes(caps)),1,1,2,2,16; facts=caps), caps)
     T = cooperative ? Float16 : Float32
-    MB.fitsdevice(cfg, caps, T) || return
+    fits(cfg, caps) || return
     @testset "tune measures against the untuned choice" begin
         ah = rand(T, 256, 256) .- T(0.5); bh = rand(T, 256, 256) .- T(0.5)
         A = KI.allocate(d, T, size(ah)); copyto!(A, ah)
         B = KI.allocate(d, T, size(bh)); copyto!(B, bh)
         C = KI.allocate(d, Float32, (256, 256)); fill!(C, 7f0)
         clear_tuning!(d)
-        untuned = MB.defaultexecution(d, C, A, B, 256, 256, 256)
+        untuned = MB.derivedexecution(d, C, A, B)
         @test untuned == MB.selectexecution(d, C, A, B, 256, 256, 256)
         result = tune(C, A, B; configs=(ExecutionChoice(cfg, 1), untuned), rounds=3, target_seconds=0.001, verbose=false)
         @test untuned in result.ranking

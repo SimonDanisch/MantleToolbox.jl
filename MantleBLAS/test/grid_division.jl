@@ -1,6 +1,7 @@
 module GridDivisionTests
 using Test, Random, Mantle
 import MantleBLAS as MB
+using ..TestSupport
 
 # A launch divides its workgroup index into a split and an output tile by run-time
 # divisors (`MB.grid_tile`), the matrix-vector kernels into a split and a row block, and the
@@ -67,10 +68,11 @@ end
 """Whether `MB.grid_tile` with the host's divisors, as values and as a static shape's
 constants, maps the workgroups of an `M x N` product in `splits` onto every split and tile
 once, as `reference_tile` does."""
-function grid_matches(cfg, M, N, splits)
-    BM, BN, G = MB.bm(cfg), MB.bn(cfg), MB.params(cfg).G
+function grid_matches(plan, M, N, splits)
+    tile = MB.plan_tile(plan)
+    BM, BN, G = MB.bm(tile), MB.bn(tile), MB.traversal_params(plan.traversal).group
     nbm, nbn = cld(M, BM), cld(N, BN)
-    divisors = MB.grid_divisors(cfg, M, N, splits)
+    divisors = MB.grid_divisors(plan, M, N, splits)
     fast = map(x -> Mantle.FastDiv32(Int32(x)), divisors)
     constant = map(Int32, divisors)
     seen = falses(splits, nbm, nbn)
@@ -117,40 +119,42 @@ function cpu()
         end
         @test isempty(mismatches(pairs))
     end
+    caps = recordedcaps().legion
+    register = testplan(testtile(MB.register_atom(64),2,2,2,2,8; facts=caps), caps)
+    coop = testplan(testtile(MB.Coop,2,2,2,2,2; facts=caps), caps)
+    flexible = MB.derived_plan(testtile(MB.Cooperative{32,32,16},1,1,2,2,2; facts=caps), MB.StridedOperands(), Val((:r,:k)),
+                               Float16, Float16, coop.pipeline, MB.TraversalPlan(group = 1))
     @testset "workgroups map onto every split and tile once" begin
-        configs = (MB.Config{MB.FMA{2,2},2,2,2,2,8,(1,1),true,8,Int32,1},
-                   MB.Config{MB.Cooperative{16,16,16},2,2,2,2,2,(0,1),true,4,Int32,MB.Pipeline{1,true,true}},
-                   MB.Config{MB.Cooperative{32,32,16},1,1,2,2,2,(1,1),true,1,Int32,MB.Pipeline{1,true,true}})
         rng = MersenneTwister(9)
-        for cfg in configs
-            BM, BN, G = MB.bm(cfg), MB.bn(cfg), MB.params(cfg).G
+        for plan in (register, coop, flexible)
+            tile = MB.plan_tile(plan)
+            BM, BN, G = MB.bm(tile), MB.bn(tile), MB.traversal_params(plan.traversal).group
             # Every width of the last column group, one and several row blocks, ragged edges.
             shapes = vcat([(BM * m, BN * (G * 3 + w)) for m in (1, 5) for w in 0:G-1],
                           [(rand(rng, 1:40BM), rand(rng, 1:40BN)) for _ in 1:12])
-            @test all(grid_matches(cfg, M, N, splits) for (M, N) in shapes for splits in (1, 3))
+            @test all(grid_matches(plan, M, N, splits) for (M, N) in shapes for splits in (1, 3))
         end
     end
     @testset "the host checks the division's domain" begin
-        cfg = MB.Config{MB.FMA{2,2},2,2,2,2,8,(1,1),true,8,Int32,1}
-        BM, BN = MB.bm(cfg), MB.bn(cfg)
-        @test MB.grid_divisors(cfg, 3BM, 13BN, 2) == (39, 24, 5)
+        plan = register; BM, BN = MB.bm(MB.plan_tile(plan)), MB.bn(MB.plan_tile(plan))
+        @test MB.traversal_params(plan.traversal).group == 8
+        @test MB.grid_divisors(plan, 3BM, 13BN, 2) == (39, 24, 5)
         # An empty grid runs no workgroup; its divisors are 1.
-        @test MB.grid_divisors(cfg, 0, 5BN, 1) == (1, 1, 5)
-        @test MB.grid_divisors(cfg, 3BM, 0, 1) == (1, 24, 8)
+        @test MB.grid_divisors(plan, 0, 5BN, 1) == (1, 1, 5)
+        @test MB.grid_divisors(plan, 3BM, 0, 1) == (1, 24, 8)
         # Grid indices past typemax(Int32) are outside it: 2^30 tiles in one split, not two.
-        @test MB.grid_divisors(cfg, (1 << 15) * BM, (1 << 15) * BN, 1) == (1 << 30, 8 << 15, 8)
-        @test_throws ArgumentError MB.grid_divisors(cfg, (1 << 15) * BM, (1 << 15) * BN, 2)
+        @test MB.grid_divisors(plan, (1 << 15) * BM, (1 << 15) * BN, 1) == (1 << 30, 8 << 15, 8)
+        @test_throws ArgumentError MB.grid_divisors(plan, (1 << 15) * BM, (1 << 15) * BN, 2)
     end
     @testset "kernels have no integer division or throw by run-time values" begin
         # Lava gives a compute kernel's push constants a second word, the exception flag's
         # address, only when something in it can throw: 8 bytes means nothing does.
-        fma = MB.Config{MB.FMA{2,2},2,2,2,2,8,(1,1),true,8,Int32,1}
-        coop = MB.Config{MB.Cooperative{16,16,16},2,2,2,2,2,(0,1),true,4,Int32,MB.Pipeline{1,true,true}}
-        guarded = MB.guardedconfig(fma)
+        guarded = testplan(MB.guardedtile(MB.plan_tile(register)), caps)
+        group(p) = MB.wgsize(MB.plan_tile(p))
         kernels = [
-            ("exact register tile", MB.GemmKernel{fma,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(), gemm_args(T = Float32), MB.wgsize(fma)),
-            ("exact cooperative-matrix tile", MB.GemmKernel{coop,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(), gemm_args(T = Float16), MB.wgsize(coop)),
-            ("guarded split register tile", MB.GemmKernel{guarded,false,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), gemm_args(T = Float32, va = false, vb = false, split = true), MB.wgsize(guarded)),
+            ("exact register tile", MB.GemmKernel{register,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), gemm_args(T = Float32), group(register)),
+            ("exact cooperative-matrix tile", MB.GemmKernel{coop,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), gemm_args(T = Float16), group(coop)),
+            ("guarded split register tile", MB.GemmKernel{guarded,false,false,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), gemm_args(T = Float32, va = false, vb = false, split = true), group(guarded)),
             ("split-K reduction", MB.splitk_reduce!, Tuple{lavaarr(Float32),lavaarr(Float32, 3),Nothing,typeof(identity),Mantle.FastDiv32,
                                                          Int32,Int32,Int32,Int32,Int32,Float32,Float32}, 256),
             ("split matrix-vector", MB.gemv_kernel!, Tuple{lavaarr(Float32, 3),lavaarr(Float32),lavaarr(Float32),Val{256},

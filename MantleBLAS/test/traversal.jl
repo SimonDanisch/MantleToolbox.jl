@@ -3,6 +3,8 @@ using Test
 import Shaders
 import MantleBLAS as B
 import KernelInterface as KI
+import Mantle
+using ..TestSupport
 
 # Independent source reference: pinned Tensile ContractionSolution.cpp170–195
 # and KernelWriterAssembly.py6355–6435; see reference-k-stagger.txt provenance.
@@ -58,40 +60,41 @@ function cpu()
         # Read-only emitter audit: traversal_setup receives `bi`, after the
         # shared gemm_body tile mapping; the common read_global callback applies
         # traversal_source_k to both operands. GPU cases exercise that wiring.
-        @test B.validate_plan(B.reference_plan(depth=32))
-        @test B.validate_plan(B.reference_plan(depth=32,stagger=0))
-        @test_throws B.UnsupportedPlan B.validate_plan(B.reference_plan(depth=32,stagger=3))
+        @test B.validate_plan(knownplan(depth=32))
+        @test B.validate_plan(knownplan(depth=32,stagger=0))
+        @test_throws B.UnsupportedPlan B.validate_plan(knownplan(depth=32,stagger=3))
     end
-    # Every recipe of the reference pipeline lowering staggers: rocBLAS's K16 solution 38
-    # (1024x1024x4096 on gfx1151) is the K16 one-buffer recipe with tile order 1 and K
-    # stagger 32. The Config K loop applies no traversal and keeps rejecting it.
-    @testset "K stagger on every reference recipe" begin
+    # Every exact plan's K loop reads source K through the traversal: rocBLAS's K16 solution
+    # 38 (1024x1024x4096 on gfx1151) is the K16 one-buffer recipe with tile order 1 and K
+    # stagger 32. A guarded tile's residue block at the end of K refuses a rotation.
+    @testset "K stagger on every exact plan" begin
         for (depth,buffers) in ((16,1),(32,1),(32,2))
-            plan=B.reference_plan(;depth,buffers,group=1,stagger=32)
+            plan=knownplan(;depth,buffers,group=1,stagger=32)
             @test B.validate_plan(plan)
             body=string(B.gemm_body(plan,true,true,true,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false))
             @test occursin("rotate_k",body) && occursin("krotation",body)
         end
-        @test !occursin("rotate_k",string(B.gemm_body(B.reference_plan(depth=16,stagger=0),
+        @test !occursin("rotate_k",string(B.gemm_body(knownplan(depth=16,stagger=0),
             true,true,true,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false)))
-        cfg=B.Config{B.Coop,4,4,2,2,1,(0,1),true,2,Int32,B.Pipeline{1,true,true}}
-        config=B.GemmPlan(cfg)
-        staggered=B.GemmPlan(cfg,config.copy_a,config.copy_b;traversal=B.TraversalPlan(group=2,stagger=32,stagger_stride=256))
-        @test_throws B.UnsupportedPlan B.validate_plan(staggered)
+        tile=B.GemmTile{B.Coop,4,4,2,2,1,32,true,Int32}
+        opaque=testplan(tile,(1,1,1);group=2,stagger=32)
+        @test B.validate_plan(opaque)
+        @test occursin("rotate_k",string(B.gemm_body(opaque,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false)))
+        @test_throws B.UnsupportedPlan B.validate_plan(testplan(B.guardedtile(tile),(0,1,1);group=2,stagger=32))
     end
 end
 
 "Run stagger-specific product cases through the maintained mapped GEMM checker."
 function gpu(d,checkcase)
-    qualified=Shaders.supports_compiler_phase_boundary(d) &&
-        Shaders.supports_coopmat_mapped(d,Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope()))
+    qualified=Mantle.caps(d).mapped_matrix &&
+        Mantle.supports(Mantle.caps(d),Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope()))
     @testset "Exact K-stagger backend $(typeof(d))" begin
         if !qualified
             @test_skip qualified
             return nothing
         end
         @testset "K$depth $buffers-buffer" for (depth,buffers,group) in ((32,1,8),(16,1,8),(16,1,1),(32,2,1))
-            plan=B.reference_plan(;depth,buffers,group,stagger=32)
+            plan=knownplan(;depth,buffers,group,stagger=32)
             @testset "zero K" checkcase(d,plan,(128,128,0))
             @testset "multiple rotated M tiles K=$k" for k in (256,512,1120)
                 checkcase(d,plan,(512,256,k);ta=k==1120,tb=k==1120,

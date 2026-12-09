@@ -490,6 +490,17 @@ struct PlanSpec
     pipeline::PipelinePlan
     traversal::TraversalPlan
 end
+"""Whether a specification's workgroup, shared buffers and epilogue scratch fit the device:
+the check a tile derived for one atom does not make for another one (a flexible atom's
+guarded epilogue stages its whole accumulator through scratch)."""
+function fits(spec::PlanSpec, facts)
+    q = pipeline_params(spec.pipeline)
+    bytes = multibuffer_bytes(known_or_rule_bytes(spec.contract, spec.tile, spec.layouts), q.depth, q.store_stage)
+    wgsize(spec.tile) <= facts.workgrouplimit && bytes + epilogue_scratch(spec.contract, spec.tile) <= facts.sharedbudget
+end
+# A mapped epilogue stores each fragment through its map, without scratch.
+epilogue_scratch(contract, tile) = scratch_bytes(tile)
+epilogue_scratch(::MappedOperands, tile) = 0
 build(spec::PlanSpec, op::GemmOperation) = derived_plan(spec.tile, spec.contract, Val(spec.layouts), op.Ta, op.Tb,
                                                        spec.pipeline, spec.traversal)
 
@@ -591,7 +602,7 @@ end
 only the first, the default."""
 function plan_specs(op::GemmOperation, facts; alternatives::Bool=true)
     specs = PlanSpec[]
-    add(spec) = spec === nothing || spec in specs || push!(specs, spec)
+    add(spec) = spec === nothing || spec in specs || !fits(spec, facts) || push!(specs, spec)
     known = known_layout_tile(op, facts)
     known === nothing || add(tile_spec(known, MappedOperands(), op, facts))
     alternatives || isempty(specs) || return specs

@@ -2,6 +2,7 @@ module RingScheduleTests
 using Test, Random, Mantle
 import MantleBLAS as MB
 import KernelInterface as KI
+using ..TestSupport
 
 # Rings of three or more shared buffers (CUTLASS's MainloopSm80CpAsync): tile t copies
 # tile t+N-1 into the buffer the previous rendezvous released, one rendezvous per tile,
@@ -314,19 +315,23 @@ end
 # rotations, exact output, the public path with an explicit ranking.
 function gpu(d)
     caps=Mantle.caps(d)
-    flexible=MB.flexibleatom(caps,64,64,Float16)
-    configs=flexible===nothing ?
-        [MB.Config{MB.Coop,4,4,2,2,KA,(1,1),true,8,Int32,MB.Pipeline{N,true,true}} for (KA,N) in ((1,3),(2,3),(1,4))] :
-        [MB.Config{AT,1,1,2,2,KA,(1,1),true,8,Int32,MB.Pipeline{N,true,true}}
-         for (AT,KA,N) in ((flexible,1,3),(flexible,1,4),(MB.Cooperative{32,32,16},2,3))]
-    configs=filter(c->MB.fitsdevice(c,caps,Float16) && MB.legal(c,Float16),configs)
+    ringplan(tile,KA,N)=MB.derived_plan(tile,MB.StridedOperands(),Val((:r,:k)),Float16,Float16,
+        MB.PipelinePlan(;depth=N-1,store_stage=0,phases=KA,operand_slots=1),MB.TraversalPlan(group=8))
+    coop=Mantle.supports(caps,Mantle.MatrixShape(Float16,Float32,16,16,16,Mantle.SubgroupScope()))
+    flexible=Mantle.supports(caps,Mantle.MatrixShape(Float16,Float32,64,64,16,Mantle.SubgroupScope()))
+    plans=!coop ? [] : !flexible ?
+        [ringplan(testtile(MB.Coop,4,4,2,2,KA;facts=caps),KA,N) for (KA,N) in ((1,3),(2,3),(1,4))] :
+        [ringplan(testtile(AT,1,1,2,2,KA;facts=caps),KA,N)
+         for (AT,KA,N) in ((MB.Cooperative{64,64,16},1,3),(MB.Cooperative{64,64,16},1,4),(MB.Cooperative{32,32,16},2,3))]
+    plans=filter(p->fits(p,caps),plans)
     @testset "shared ring kernels" begin
-        @test MB.supported(MB.Coop,caps,Float16,Float16) <= !isempty(configs)
-        for c in configs,tiles in (1,2,3,4,5,9)
-            M,N,K=2MB.bm(c),3MB.bn(c),tiles*MB.bk(c)
+        @test coop <= !isempty(plans)
+        for p in plans,tiles in (1,2,3,4,5,9)
+            tile=MB.plan_tile(p)
+            M,N,K=2MB.bm(tile),3MB.bn(tile),tiles*MB.bk(tile)
             Ah=rand(Float16,M,K).-Float16(0.5); Bh=rand(Float16,K,N).-Float16(0.5)
             A=Mantle.devicearray(d,Ah); B=Mantle.devicearray(d,Bh); C=Mantle.devicearray(d,fill(NaN32,M,N))
-            MB.gemm!(C,A,B;ranking=(MB.ExecutionChoice(c,1),)); KI.synchronize(d)
+            MB.gemm!(C,A,B;ranking=(MB.ExecutionChoice(p,1),)); KI.synchronize(d)
             @test Array(C)≈Float32.(Ah)*Float32.(Bh) rtol=1e-5
         end
     end

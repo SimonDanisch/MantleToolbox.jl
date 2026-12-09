@@ -2,6 +2,7 @@ module ReferencePipelineKernelTests
 using Test, LinearAlgebra, Random, Mantle, MantleBLAS
 import Shaders
 import KernelInterface as KI
+using ..TestSupport
 const MB=MantleBLAS
 
 function devicecopy(d,x)
@@ -41,19 +42,17 @@ end
 
 # The suite uses both the 128-thread main kernel and a 256-thread split reduction.
 function supported(d)
-    plan=MB.reference_plan(depth=32,stagger=0)
-    cfg=MB.plan_config(plan);caps=Mantle.caps(d)
+    plan=knownplan(depth=32,stagger=0)
+    caps=Mantle.caps(d)
     shape=Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope())
-    MB.supported(MB.Coop,caps,Float16,Float16) &&
-        Shaders.supports_coopmat_mapped(d,shape) &&
-        Shaders.supports_compiler_phase_boundary(d) &&
-        MB.wgsize(cfg)<=128<=caps.workgrouplimit && caps.workgrouplimit>=256 &&
-        MB.recipe_shared_bytes(plan)<=caps.sharedbudget
+    Mantle.supports(caps,shape) && caps.mapped_matrix && caps.coopmatsubgroup==32 &&
+        caps.workgrouplimit>=256 && MB.shared_bytes(plan)<=caps.sharedbudget
 end
 
+# The one-slot plan where the device keeps its phases apart with a scheduling barrier, the
+# same layouts loading one phase ahead (two slots) elsewhere.
 function gpu(d)
-    @test Shaders.supports_compiler_phase_boundary(d)
-    plan=MB.reference_plan(depth=32,stagger=0)
+    plan=knownplan(depth=32,stagger=0,slots=Mantle.caps(d).scheduling_barrier ? 1 : 2)
     @test MB.validate_plan(plan)
     @testset "Reference K32 bounded pipeline" begin
         @testset "K=$K transpose=$ta/$tb" for K in (0,32,64,96),ta in (false,true),tb in (false,true)

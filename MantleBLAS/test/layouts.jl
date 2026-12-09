@@ -1,6 +1,7 @@
 module LayoutTests
 using Test
 import MantleBLAS as MB
+using ..TestSupport
 
 L(s,d)=MB.Layout(s,d)
 offsets(l)=[l(i) for i in 0:MB.layout_size(l)-1]
@@ -194,7 +195,7 @@ function cpu()
         @test MB.thread_order_shape(MB.Layout((32,4),(4,1)))==(4,32)
         @test_throws ArgumentError MB.subgroup_shape(MB.Layout((3,8)),32)
         for depth in (16,32)
-            ref=MB.reference_plan(;depth,stagger=0); w=depth÷4
+            ref=knownplan(;depth,stagger=0); w=depth÷4
             @test ref.copy_a.map===(depth==16 ? MB.LogicalMap(L(((32,4),4,4),((4,512),1,128)),(128,16)) :
                 MB.LogicalMap(L((((16,2),4),8,(2,2)),(((8,256),1024),1,(128,512))),(128,32)))
             @test ref.copy_b.map===MB.LogicalMap(L((((4,8),4),w,4),(((128w,1),32),128,8)),(128,depth))
@@ -225,26 +226,25 @@ function cpu()
         # Against 90cc4b1a's coverage equations: the same function. The walk's composition
         # coalesces it (CuTe), so the modes may differ; the lowering evaluates the copy's
         # partitions (`copy_partition_layouts`), which compose the modes apart again.
-        function coverage(cfg,op,V,order)
+        function coverage(cfg,op,V,order,vd)
             R=op===:A ? MB.bm(cfg) : MB.bn(cfg); K=MB.bk(cfg); WG=MB.wgsize(cfg)
-            vd=MB.vecdim(cfg,Val(op)); nr,nk=vd===:r ? (R÷V,K) : (R,K÷V)
+            nr,nk=vd===:r ? (R÷V,K) : (R,K÷V)
             rs,ks=vd===:r ? (V,R) : (1,R*V)
             fast,slow,fs,ss=order===:r ? (nr,nk,rs,ks) : (nk,nr,ks,rs)
             ts,td,reps,rd=WG<=fast ? (WG,fs,(fast÷WG,slow),(WG*fs,ss)) : ((fast,WG÷fast),(fs,ss),slow÷(WG÷fast),(WG÷fast)*ss)
             L((ts,V,reps),(td,vd===:r ? 1 : R,rd))
         end
-        C=MB.Config; P=MB.Pipeline
-        for cfg in (C{MB.Coop,4,4,2,2,2,(2,2),true,8,Int32,1},C{MB.Coop,2,4,2,2,1,(0,1),true,4,Int32,P{1,true,true}},
-                    C{MB.Coop,3,4,4,2,4,(0,1),true,8,Int32,P{1,true,true}},C{MB.Cooperative{64,64,16},1,1,2,2,2,(1,1),true,8,Int32,1},
-                    C{MB.FMA{2,2},2,2,2,2,4,(1,1),true,8,Int32,1},C{MB.OuterFMA{4,4},2,2,2,2,32,(1,1),true,8,Int32,1}),
-            op in (:A,:B),V in (4,8),order in (:r,:k)
-            MB.staginglegal(cfg,op,V) || continue
+        T(AT,STM,STN,WM,WN,KA,L)=MB.GemmTile{AT,STM,STN,WM,WN,KA,L,true,Int32}
+        for cfg in (T(MB.Coop,4,4,2,2,2,32),T(MB.Coop,2,4,2,2,1,32),T(MB.Coop,3,4,4,2,4,32),T(MB.Cooperative{64,64,16},1,1,2,2,2,32),
+                    T(MB.OuterProduct{4,4,8,8},2,2,2,2,8,64),T(MB.OuterProduct{4,4,8,8},2,2,2,2,32,64)),
+            vd in (:r,:k),op in (:A,:B),V in (4,8),order in (:r,:k)
             R=op===:A ? MB.bm(cfg) : MB.bn(cfg); WG=MB.wgsize(cfg)
-            blocks=MB.vecdim(cfg,Val(op))===:r ? (R÷V,MB.bk(cfg)) : (R,MB.bk(cfg)÷V)
+            MB.copy_divides(R,MB.bk(cfg),V,vd,WG) || continue
+            blocks=vd===:r ? (R÷V,MB.bk(cfg)) : (R,MB.bk(cfg)÷V)
             fast,slow=order===:r ? blocks : reverse(blocks)
             WG<=fast ? fast%WG==0 : WG%fast==0 && slow%(WG÷fast)==0 || continue
-            old=coverage(cfg,op,V,order)
-            derived=MB.config_copy_ownership(cfg,op,V;order).layout
+            old=coverage(cfg,op,V,order,vd)
+            derived=MB.tile_copy_ownership(cfg,op,V,vd;order).layout
             @test offsets(MB.flatten(derived))==offsets(MB.flatten(old))
             @test MB.layout_shape(MB.layout_mode(derived,2))==V
         end

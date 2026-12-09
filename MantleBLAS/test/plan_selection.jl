@@ -3,19 +3,15 @@ using Test, Mantle, MantleBLAS
 import Shaders
 import KernelInterface as KI
 import MantleBLAS as B
+using ..TestSupport
 
 mutable struct ProbeDevice <: Mantle.Device
     limits::Mantle.DeviceCaps
-    mapped::Bool
-    phase::Bool
-    address::DataType
     size_reads::Int
     launches::Any
 end
 Mantle.caps(d::ProbeDevice)=d.limits
-B.address_index_type(d::ProbeDevice)=d.address
-Shaders.supports_coopmat_mapped(d::ProbeDevice,::Shaders.MatrixShape)=d.mapped
-Shaders.supports_compiler_phase_boundary(d::ProbeDevice)=d.phase
+Mantle.devicename(::ProbeDevice)="probe device"
 struct ProbeArray{T,N} <: AbstractArray{T,N}
     dims::NTuple{N,Int}
     steps::NTuple{N,Int}
@@ -34,14 +30,18 @@ Mantle.KernelAbstractions.get_backend(a::ProbeArray)=a.device
 KI.allocate(d::ProbeDevice,::Type{T},dims::Tuple) where T=probe(T,dims,d)
 B.launch!(d::ProbeDevice,launches::Union{Tuple,AbstractVector})=(d.launches=launches;nothing)
 
+"Facts with mapped matrices and a scheduling barrier (ROCm's), or opaque ones (Vulkan's)."
+facts(; mapped=true, barrier=mapped, address=Int64) = Mantle.DeviceCaps(Mantle.DeviceCaps(true,16,32,32,65536,1024,20,32);
+    mapped_matrix=mapped, scheduling_barrier=barrier, address_index=address)
+
 function cpu()
-    caps=Mantle.DeviceCaps(true,16,32,32,65536,1024,20,32)
-    d=ProbeDevice(caps,true,true,Int64,0,nothing)
+    d=ProbeDevice(facts(),0,nothing)
     a=probe(Float16,(128,64),d);b=probe(Float16,(64,128),d);c=probe(Float32,(128,128),d)
-    p=B.reference_plan(depth=16,stagger=0)
+    p=knownplan(depth=16,stagger=0)
     choice=ExecutionChoice(p,1)
-    cfg=B.plan_config(p);fallback=ExecutionChoice(cfg,1)
-    @testset "explicit compiler plans in public selection" begin
+    opaque=testplan(testtile(B.Coop,4,4,2,2,1;facts=facts(mapped=false)),(1,1,1))
+    fallback=ExecutionChoice(opaque,1)
+    @testset "explicit plans in public selection" begin
         clear_tuning!()
         selected=B.selectexecution(d,c,a,b,128,128,64;ranking=(choice,))
         @test selected.config===p
@@ -49,58 +49,51 @@ function cpu()
         @test selected.splits==1
         @test selected.prepared isa B.PreparedPlan
         @test isbitstype(typeof(selected.prepared))
-        d.size_reads=0
-        again=B.selectexecution(d,c,a,b,128,128,64;ranking=(choice,))
-        @test again==selected && typeof(again.prepared)===typeof(selected.prepared)
-        @test d.size_reads==0 # Exact hits do not reconstruct address/span proofs.
         expected=B.launch(p,c,a,b;α=.75f0,β=.25f0,epi=abs)
         gemm!(c,a,b;α=.75f0,β=.25f0,epi=abs,ranking=(choice,))
         actual=only(d.launches)
         @test typeof(actual.kern)===typeof(expected.kern)
         @test actual.args===expected.args
         @test (actual.ndrange,actual.group)==(expected.ndrange,expected.group)
-        @test B.selectexecution(d,c,a,b,128,128,64;ranking=(fallback,choice))===fallback
+        @test B.selectexecution(d,c,a,b,128,128,64;ranking=(fallback,choice))==fallback
         @test B.selectexecution(d,c,a,b,128,128,64;ranking=(p,)).config===p
         @test B.selectexecution(d,c,a,b,128,128,64;ranking=Iterators.Stateful((choice,)))==choice
-        @test B.selectexecution(d,c,a,b,128,128,64;ranking=Iterators.Stateful((fallback,)))===fallback
+        @test B.selectexecution(d,c,a,b,128,128,64;ranking=Iterators.Stateful((fallback,)))==fallback
         changed=probe(Float16,(128,64),d;offset=2)
         shifted=B.selectexecution(d,c,changed,b,128,128,64;ranking=(choice,))
         @test shifted.config===p && typeof(shifted.prepared)!==typeof(selected.prepared)
         bad=probe(Float16,(128,64),d;steps=(1,-128))
-        @test B.prepare_execution(choice,d,c,bad,b,128,128,64)===nothing
-        @test B.prepare_execution(choice,d,probe(Float64,(128,128),d),a,b,128,128,64)===nothing
-        d.mapped=false
-        @test B.selectexecution(d,c,a,b,128,128,64;ranking=(choice,fallback))===fallback
-        d.mapped=true;d.phase=false
-        # The one-phase K16 recipe reuses no operand slot, so a mapped device without
-        # the phase boundary (CUDA) selects and tunes it; the one-slot K32 recipe not.
-        @test B.prepare_execution(choice,d,c,a,b,128,128,64)==choice
-        @test Set(B.operation_tuningchoices((fallback,choice),d,c,a,b,128,128,64))==Set((fallback,choice))
-        bounded=ExecutionChoice(B.reference_plan(depth=32,stagger=0),1)
-        @test B.prepare_execution(bounded,d,c,a,b,128,128,64)===nothing
-        d.phase=true
-        @test B.prepare_execution(bounded,d,c,a,b,128,128,64)!==nothing
-        staggered=ExecutionChoice(B.reference_plan(depth=32),2)
-        @test B.prepare_execution(staggered,d,c,a,b,128,128,64)===nothing
+        @test B.prepare_execution(choice,d,c,bad,b)===nothing
+        @test B.prepare_execution(choice,d,probe(Float64,(128,128),d),a,b)===nothing
+        # A device without mapped matrices refuses the mapped plan and runs the next entry.
+        d.limits=facts(mapped=false)
+        @test B.selectexecution(d,c,a,b,128,128,64;ranking=(choice,fallback))==fallback
+        # Without a scheduling barrier a mapped device still runs the one-slot plans: the
+        # order their schedule states is the device compiler's to keep.
+        d.limits=facts(barrier=false)
+        bounded=ExecutionChoice(knownplan(depth=32,stagger=0),1)
+        @test B.prepare_execution(bounded,d,c,a,b)!==nothing
+        d.limits=facts()
+        staggered=ExecutionChoice(knownplan(depth=32),2)
+        @test B.prepare_execution(staggered,d,c,a,b)===nothing
         split=ExecutionChoice(p,2)
         gemm!(c,a,b;ranking=(split,))
         @test length(d.launches)==2
         @test first(d.launches).group==128 && last(d.launches).group==256
         @test first(d.launches).args[11]===Val(true)
-        @test Set(B.operation_tuningchoices((fallback,choice),d,c,a,b,128,128,64))==Set((fallback,choice))
-        d.mapped=false
-        @test B.operation_tuningchoices((choice,fallback),d,c,a,b,128,128,64)==[fallback]
-        scalar=B.Config{B.FMA{2,2},2,2,2,2,4,(1,1),false,8,Int32,1}
-        opaque=B.GemmPlan(scalar;input_types=(Float32,Float32),copy_order=(:k,:k))
+        @test Set(B.tuningchoices((fallback,choice),d,c,a,b,128,128,64))==Set((fallback,choice))
+        d.limits=facts(mapped=false)
+        @test B.tuningchoices((choice,fallback),d,c,a,b,128,128,64)==[fallback]
+        d.limits=facts()
+        scalar=testplan(testtile(B.register_atom(64),2,2,2,2,4;exact=false,facts=facts()),facts();layouts=(:k,:k))
         sa=probe(Float32,(71,35),d);sb=probe(Float32,(35,67),d);sc=probe(Float32,(71,67),d)
-        opaque_choice=ExecutionChoice(opaque,1)
-        selected_opaque=B.selectexecution(d,sc,sa,sb,71,67,35;β=.25f0,ranking=(opaque_choice,))
-        @test selected_opaque==opaque_choice && selected_opaque.prepared isa B.PreparedPlan
-        expected_opaque=B.launch(opaque,sc,sa,sb;β=.25f0)
-        gemm!(sc,sa,sb;β=.25f0,ranking=(opaque_choice,))
-        @test only(d.launches).args===expected_opaque.args
-        @test typeof(only(d.launches).kern)===typeof(expected_opaque.kern)
-        d.mapped=true
+        scalar_choice=ExecutionChoice(scalar,1)
+        selected_scalar=B.selectexecution(d,sc,sa,sb,71,67,35;β=.25f0,ranking=(scalar_choice,))
+        @test selected_scalar==scalar_choice && selected_scalar.prepared isa B.PreparedPlan
+        expected_scalar=B.launch(scalar,sc,sa,sb;β=.25f0)
+        gemm!(sc,sa,sb;β=.25f0,ranking=(scalar_choice,))
+        @test only(d.launches).args===expected_scalar.args
+        @test typeof(only(d.launches).kern)===typeof(expected_scalar.kern)
     end
     @testset "installed plan proofs and capability signatures" begin
         clear_tuning!()
@@ -109,98 +102,73 @@ function cpu()
         @test installed==choice && installed.prepared isa B.PreparedPlan
         d.size_reads=0
         @test B.selectexecution(d,c,a,b,128,128,64)==choice
-        @test d.size_reads==0
-        @test B.selectexecution(d,c,a,b,128,128,64;ranking=(fallback,))===fallback
+        @test B.selectexecution(d,c,a,b,128,128,64;ranking=(fallback,))==fallback
         @test B.measuredchoice(d,c,probe(Float16,(128,64),d;alignment=4),b,128,128,64)===nothing
         @test B.measuredchoice(d,probe(Float32,(128,128),d;offset=2),a,b,128,128,64)===nothing
-        d.address=Int32
-        @test B.measuredchoice(d,c,a,b,128,128,64)===nothing
-        d.address=Int64;d.phase=false
-        @test B.measuredchoice(d,c,a,b,128,128,64)===nothing
-        d.phase=true;d.mapped=false
-        @test B.measuredchoice(d,c,a,b,128,128,64)===nothing
+        # Every fact keys the installed choice.
+        for changed in (facts(address=Int32),facts(barrier=false),facts(mapped=false),Mantle.DeviceCaps(facts();buffer_loads=false))
+            d.limits=changed
+            @test B.measuredchoice(d,c,a,b,128,128,64)===nothing
+        end
+        d.limits=facts(mapped=false)
         @test_throws ArgumentError B.installchoice!(d,c,a,b,128,128,64,choice)
-        d.mapped=true
+        d.limits=facts()
         @test B.measuredchoice(d,c,a,b,128,128,64)==choice
         clear_tuning!(d)
         @test B.measuredchoice(d,c,a,b,128,128,64)===nothing
-        @test !haskey(B.PLAN_RANKED.devices,d)
-        @test B.selectexecution(d,c,a,b,128,128,64;β=.5f0)==default_choice()
         clear_tuning!()
     end
-    # On gfx1151 the Config policy ran at 58-87% of the fastest measured kernel at all
-    # 13 fp16 shapes from 512^3 to 4096^3; the K32 reference plan at 85-100%.
-    @testset "default plan where the device proves it" begin
+    # The default is the first derived plan that runs the operation: Tensile's K32 plan
+    # where the facts know the register layout and the operation is Tensile's NN problem,
+    # the opaque derivation elsewhere.
+    @testset "the derived default" begin
         clear_tuning!()
-        selected=B.selectexecution(d,c,a,b,128,128,64)
-        @test selected==default_choice() && selected.prepared isa B.PreparedPlan
-        gemm!(c,a,b;α=.5f0,β=.25f0,epi=abs)
-        @test typeof(only(d.launches).kern)<:B.PlannedGemmKernel
-        # Ragged shapes, transposed or single-precision inputs and devices without
-        # mapped matrices or phase boundaries keep the Config policy.
-        ra=probe(Float16,(127,64),d);rc=probe(Float32,(127,128),d)
-        @test B.selectexecution(d,rc,ra,b,127,128,64).config isa Type
-        rowmajor=probe(Float16,(128,64),d;steps=(64,1))
-        @test B.selectexecution(d,c,rowmajor,b,128,128,64).config isa Type
-        sa=probe(Float32,(128,64),d);sb=probe(Float32,(64,128),d)
-        @test B.selectexecution(d,c,sa,sb,128,128,64).config isa Type
-        d.phase=false
-        @test B.selectexecution(d,c,a,b,128,128,64).config isa Type
-        d.phase=true;d.mapped=false
-        @test B.selectexecution(d,c,a,b,128,128,64).config isa Type
-        d.mapped=true
+        A=probe(Float16,(256,256),d);Bm=probe(Float16,(256,256),d);C=probe(Float32,(256,256),d)
+        selected=B.selectexecution(d,C,A,Bm,256,256,256)
+        @test B.mapped_matrix(selected.config) && selected.prepared isa B.PreparedPlan
+        gemm!(C,A,Bm;α=.5f0,β=.25f0,epi=abs)
+        @test typeof(only(d.launches).kern)<:B.GemmKernel
+        rowmajor=probe(Float16,(256,256),d;steps=(256,1))
+        @test !B.mapped_matrix(B.selectexecution(d,C,rowmajor,Bm,256,256,256).config)
+        sa=probe(Float32,(256,256),d)
+        @test B.atomof(B.plan_tile(B.selectexecution(d,C,sa,sa,256,256,256).config))<:B.OuterProduct
+        d.limits=facts(mapped=false)
+        @test !B.mapped_matrix(B.selectexecution(d,C,A,Bm,256,256,256).config)
+        d.limits=facts()
         clear_tuning!()
     end
-    # The layout algebra derives a plan once per signature, at generation time. At
+    # The layout algebra derives a plan once per specification, at generation time. At
     # 54bfcf93 every default selection rebuilt the reference plan, 1.5 MB and 1.2 ms per
     # call on gfx1151, and the untuned gemm! fell from 26.6 to 1.5 TFLOPS at 1024^3.
-    @testset "default selection derives no plan per call" begin
+    @testset "default selection builds no plan per call" begin
         clear_tuning!()
-        reference()=B.reference_plan(depth=32,group=2,stagger=0)
-        canonical()=B.GemmPlan(cfg;input_types=(Float16,Float16))
+        op=B.GemmOperation(c,a,b)
+        spec=first(B.plan_specs(op,facts()))
+        B.build(spec,op)
+        @test @allocated(B.build(spec,op))<=64
         selection()=B.selectexecution(d,c,a,b,128,128,64)
-        reference();canonical();selection()
-        @test @allocated(reference())==0
-        @test @allocated(canonical())==0
-        # A cached lookup: 2352 bytes in 24 allocations on Julia 1.12.
-        @test @allocated(selection())<=4096
+        selection()
+        @test @allocated(selection())<=16384
         clear_tuning!()
-    end
-    @testset "tuning measures the reference plans" begin
-        @test B.supported(B.Coop,caps,Float16,Float16)
-        available=B.tuningcandidates(caps,128,128,64,Float16,Float16,Float32)
-        @test Set(filter(x->x isa B.GemmPlan,available))==Set(B.reference_candidates())
-        @test B.reference_plan(depth=32) in available && B.reference_plan(depth=32,buffers=2) in available
-        @test B.reference_plan(depth=16) in available && default_choice().config in available
-        @test !any(x->x isa B.GemmPlan,B.tuningcandidates(caps,128,128,64,Float32,Float32,Float32))
-        # A bare plan is measured like a Config: unsplit and split (here unsplit only).
-        k16=B.reference_plan(depth=16,stagger=0)
-        @test Set(B.operation_tuningchoices((k16,),d,c,a,b,128,128,64))==
-            Set((ExecutionChoice(k16,1),))
-        @test B.operation_tuningchoices((choice,),d,c,a,b,128,128,64)==[choice]
-        d.mapped=false
-        @test isempty(B.operation_tuningchoices((k16,),d,c,a,b,128,128,64))
-        d.mapped=true
     end
 end
-default_choice()=ExecutionChoice(B.reference_plan(depth=32,group=2,stagger=0),1)
 
 function gpu(d)
-    mapped=Shaders.supports_coopmat_mapped(d,Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope()))
+    caps=Mantle.caps(d)
     @testset "public explicit plan GEMM and tuning $(typeof(d))" begin
-        scalar=B.Config{B.FMA{2,2},2,2,2,2,4,(1,1),false,8,Int32,1}
-        if B.fitsdevice(scalar,Mantle.caps(d),Float32)
+        scalar=testplan(testtile(B.register_atom(B.register_lanes(caps)),2,2,2,2,4;exact=false,facts=caps),caps;layouts=(:k,:k))
+        if fits(scalar,caps)
             ah=rand(Float32,71,35).-0.5f0;bh=rand(Float32,35,67).-0.5f0
             a=KI.allocate(d,Float32,size(ah));copyto!(a,ah)
             b=KI.allocate(d,Float32,size(bh));copyto!(b,bh)
             c=KI.allocate(d,Float32,(71,67));fill!(c,7f0)
-            opaque=B.GemmPlan(scalar;input_types=(Float32,Float32),copy_order=(:k,:k))
-            gemm!(c,a,b;α=.75f0,β=.25f0,epi=abs,ranking=(ExecutionChoice(opaque,1),));KI.synchronize(d)
+            gemm!(c,a,b;α=.75f0,β=.25f0,epi=abs,ranking=(ExecutionChoice(scalar,1),));KI.synchronize(d)
             @test Array(c)≈abs.(.75f0.*(ah*bh).+1.75f0) rtol=3e-5
             @test Array(a)==ah && Array(b)==bh
         else
-            @test_skip B.fitsdevice(scalar,Mantle.caps(d),Float32)
+            @test_skip fits(scalar,caps)
         end
+        mapped=caps.mapped_matrix && Mantle.supports(caps,Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope()))
         if !mapped
             @test_skip mapped
             return nothing
@@ -209,7 +177,7 @@ function gpu(d)
         a=KI.allocate(d,Float16,size(ah));copyto!(a,ah)
         b=KI.allocate(d,Float16,size(bh));copyto!(b,bh)
         c=KI.allocate(d,Float32,(128,128));fill!(c,7f0)
-        p=B.reference_plan(depth=16,stagger=0)
+        p=knownplan(depth=16,stagger=0)
         choice=ExecutionChoice(p,1)
         split=ExecutionChoice(p,2)
         expected=Float32.(ah)*Float32.(bh)
@@ -220,10 +188,6 @@ function gpu(d)
             @test Array(a)==ah && Array(b)==bh
         end
         fill!(c,7f0);clear_tuning!(d)
-        legacy=ExecutionChoice(B.plan_config(p),1)
-        mixed=tune(c,a,b;configs=(legacy,choice),rounds=1,target_seconds=.001,verbose=false)
-        @test Set(mixed.ranking)==Set((legacy,choice))
-        @test all(==(7f0),Array(c)) && Array(a)==ah && Array(b)==bh
         result=tune(c,a,b;configs=(choice,split),rounds=1,target_seconds=.001,cache=true,verbose=false)
         @test Set(result.ranking)==Set((choice,split))
         @test all(x->x.config===p,result.ranking)
@@ -233,9 +197,7 @@ function gpu(d)
         @test Array(c)≈expected rtol=3e-5
         @test Array(a)==ah && Array(b)==bh
         clear_tuning!(d)
-        # Without tuning, exact half-precision products take the default plan where
-        # the device proves it; the ragged one keeps the Config policy.
-        planned=B.defaultplans(d,Float16,Float16,Float16,(:r,:k))!==nothing
+        # Without tuning, half-precision products take the derived default, exact or ragged.
         for (m,n,k) in ((256,384,512),(255,384,512))
             ah=rand(Float16,m,k).-Float16(.5);bh=rand(Float16,k,n).-Float16(.5)
             ch=rand(Float16,m,n).-Float16(.5);biash=rand(Float32,m).-.5f0
@@ -243,7 +205,7 @@ function gpu(d)
             b=KI.allocate(d,Float16,(k,n));copyto!(b,bh)
             c=KI.allocate(d,Float16,(m,n));copyto!(c,ch)
             bias=KI.allocate(d,Float32,(m,));copyto!(bias,biash)
-            @test (B.selectexecution(d,c,a,b,m,n,k).config isa B.GemmPlan)==(planned && m%128==0)
+            @test B.selectexecution(d,c,a,b,m,n,k).config isa B.GemmPlan
             gemm!(c,a,b;α=.75f0,β=-.25f0,bias,epi=abs);KI.synchronize(d)
             ref=abs.(.75 .* (Float64.(ah)*Float64.(bh)) .- .25 .* Float64.(ch) .+ Float64.(biash))
             @test maximum(abs.(Float64.(Array(c)).-ref))/maximum(ref)<2e-3

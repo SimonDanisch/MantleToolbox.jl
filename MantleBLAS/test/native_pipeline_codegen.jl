@@ -4,12 +4,13 @@ import Shaders
 using Mantle, MantleBLAS
 import KernelInterface as KI
 const MB=MantleBLAS
+using ..TestSupport
 
 # Offline contract: a bounded two-phase recipe must retain its compiler boundary.
 # This fixture uses only KI operations; the backend selects instruction lowering.
 struct PhaseKernel{Hint} <: Function end
 @generated function (::PhaseKernel{Hint})(C,A,B) where Hint
-    plan=MB.reference_plan(depth=32)
+    plan=knownplan(depth=32)
     la=QuoteNode(MB.operand_memory_layout(plan,:A));lb=QuoteNode(MB.operand_memory_layout(plan,:B))
     output=MB.output_map_type(plan.matrix,Int32)
     phases=Expr(:block)
@@ -140,17 +141,17 @@ function cpu(;artifact_dir=nothing)
     config=gc.CompilerConfig(target,amd.Compiler.HIPCompilerParams(false,true,true);kernel=true,always_inline=true)
     half=amd.ROCDeviceArray{Float16,1,amd.AS.Global}
     single=amd.ROCDeviceArray{Float32,1,amd.AS.Global}
-    # The Config prefetch kernel's global copies keep the schedule's place among the
+    # An opaque prefetch kernel's global copies keep the schedule's place among the
     # WMMAs whatever the copy addressing: 56362f22's 32-bit lane offsets moved all four
     # from after the eighth WMMA to before the first, and cost 4% at 1024^3.
-    @testset "Native Config prefetch cadence" begin
-        cfg=MB.Config{MB.Coop,4,4,2,2,1,(0,1),true,2,Int32,MB.Pipeline{1,true,true}}
+    @testset "Native opaque prefetch cadence" begin
+        cfg=testplan(MB.GemmTile{MB.Coop,4,4,2,2,1,32,true,Int32},(1,1,1);group=2)
         matrix=amd.ROCDeviceArray{Float16,2,amd.AS.Global}
         tt=Tuple{matrix,matrix,matrix,Nothing,typeof(identity),Val{:r},Val{:k},Val{true},Val{true},Val{false},Val{false},
                  Tuple{ntuple(Returns(Int32),14)...,ntuple(Returns(Mantle.FastDiv32),3)...},Float32,Float32}
         for uniform in (true,false)
             world=Base.get_world_counter()
-            job=gc.CompilerJob(gc.methodinstance(MB.GemmKernel{cfg,uniform,uniform,Int64,Tuple{UInt32,UInt32,UInt32}},tt,world),config,world)
+            job=gc.CompilerJob(gc.methodinstance(MB.GemmKernel{cfg,uniform,uniform,false,Int64,Tuple{UInt32,UInt32,UInt32}},tt,world),config,world)
             asm=sprint(io->gc.code_native(io,job))
             artifact_dir===nothing || write(joinpath(mkpath(artifact_dir),"config-prefetch-$(uniform ? "uniform" : "blockbase").s"),asm)
             @test main_loop(asm)==(;wmma=16,loads=[0,1,2,3],stores=[15,15,15,15],barriers=[14,16])
@@ -170,9 +171,9 @@ function cpu(;artifact_dir=nothing)
     # 1e47f87c fenced every copy of the 512^3 tuned pick on its own: the two copies before
     # each of phase 0's first six updates issued one by one, each behind its address
     # arithmetic, and the kernel lost 2.5%. A run of copies is one region and one clause.
-    @testset "Native Config copy runs issue as clauses" begin
-        cfg=MB.Config{MB.Coop,2,4,2,2,4,(1,3),true,8,Int32,MB.Pipeline{1,true,true}}
-        asm=gemm_asm(MB.GemmKernel{cfg,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"config-tuned512-copies")
+    @testset "Native copy runs issue as clauses" begin
+        cfg=testplan(MB.GemmTile{MB.Coop,2,4,2,2,4,32,true,Int32},(1,1,1))
+        asm=gemm_asm(MB.GemmKernel{cfg,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}(),"tuned512-copies")
         @test main_loop(asm).loads==[0,0,1,1,2,2,3,3,4,4,5,5]
         loop=main_loop_lines(asm)
         loads=findall(startswith("global_load"),loop)
@@ -190,8 +191,8 @@ function cpu(;artifact_dir=nothing)
     # 16-bit reads that fill one register.
     @testset "Native reference A fragments read whole registers" begin
         for depth in (16,32)
-            plan=MB.reference_plan(;depth)
-            asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k$depth-paired")
+            plan=knownplan(;depth)
+            asm=gemm_asm(MB.GemmKernel{plan,true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k$depth-paired")
             loop=main_loop_lines(asm)
             @test main_loop(asm).wmma==depth
             @test !any(l->startswith(l,"ds_load_u16") || startswith(l,"ds_load_b64") || startswith(l,"ds_load_2addr_b64"),loop)
@@ -206,7 +207,7 @@ function cpu(;artifact_dir=nothing)
     # keeps its register pairs (its store atom is the default, as wide as they fill).
     @testset "Native K16 reference interleaves A pairs in shared memory" begin
         for depth in (16,32)
-            asm=gemm_asm(MB.PlannedGemmKernel{MB.reference_plan(;depth),true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k$depth-stores")
+            asm=gemm_asm(MB.GemmKernel{knownplan(;depth),true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k$depth-stores")
             loop=main_loop_lines(asm)
             elements=count(l->startswith(l,"ds_store_b16 ") || startswith(l,"ds_store_b16_d16_hi "),loop)
             moves=count(startswith("v_mov_b16"),loop)
@@ -215,11 +216,11 @@ function cpu(;artifact_dir=nothing)
         # With uniform repetition offsets (`UniformRepetitions`, Tensile's SGPR offsets, which
         # it takes for buffer loads) the four copies of each operand share one lane offset and
         # the copies' deltas are uniform bases: one vector address operation per operand.
-        k16=MB.reference_plan(depth=16)
-        uniform=MB.GemmPlan(MB.plan_config(k16),MB.with_repetitions(k16.copy_a,MB.UniformRepetitions()),
+        k16=knownplan(depth=16)
+        uniform=MB.GemmPlan(MB.plan_tile(k16),MB.with_repetitions(k16.copy_a,MB.UniformRepetitions()),
             MB.with_repetitions(k16.copy_b,MB.UniformRepetitions());matrix=k16.matrix,pipeline=k16.pipeline,
             traversal=k16.traversal,storage_elements=MB.plan_storage(k16))
-        loop=main_loop_lines(gemm_asm(MB.PlannedGemmKernel{uniform,true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k16-uniform-offsets"))
+        loop=main_loop_lines(gemm_asm(MB.GemmKernel{uniform,true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k16-uniform-offsets"))
         @test count(l->startswith(l,"v_") && !startswith(l,"v_wmma"),loop)==2
         @test count(startswith("global_load_b64 "),loop)==8
     end
@@ -236,19 +237,19 @@ function cpu(;artifact_dir=nothing)
     # divisions could throw; with `griddivrem` nothing throws (grid_division.jl), and Julia
     # 1.13 leaves 64 ne + 41 eq.
     @testset "Native reference epilogue stores proven bundles as vectors" begin
-        plan=MB.reference_plan(depth=32,stagger=0)
+        plan=knownplan(depth=32,stagger=0)
         for vector in (false,true)
-            asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,vector,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k32-output-$(vector ? "proven" : "checked")")
+            asm=gemm_asm(MB.GemmKernel{plan,true,true,vector,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k32-output-$(vector ? "proven" : "checked")")
             @test count(r"(?m)^\s*global_store_b64 ",asm)==32
             @test count(r"(?m)^\s*global_store_b16 ",asm)==(vector ? 0 : 64)
             @test count(r"(?m)^\s*v_cmp_(?:eq|ne)_u64",asm)==(vector ? 0 : 105)
         end
         # α = 1 launches pass UnitScale: the epilogue multiplies by nothing.
         unit=Tuple{gemm_tt.parameters[1:end-2]...,MB.UnitScale,Float32}
-        asm=gemm_asm(MB.PlannedGemmKernel{plan,true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k32-output-unit-alpha";tt=unit)
+        asm=gemm_asm(MB.GemmKernel{plan,true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k32-output-unit-alpha";tt=unit)
         vector_multiply=r"v_(?:dual_)?mul_f32"
         @test !occursin(vector_multiply,asm) && count(r"(?m)^\s*global_store_b64 ",asm)==32
-        @test occursin(vector_multiply,gemm_asm(MB.PlannedGemmKernel{plan,true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k32-output-proven"))
+        @test occursin(vector_multiply,gemm_asm(MB.GemmKernel{plan,true,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(),"reference-k32-output-proven"))
     end
     tt=Tuple{single,half,half}
     @testset "Native compiler operand phase boundary" begin

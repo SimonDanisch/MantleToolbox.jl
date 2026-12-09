@@ -27,7 +27,6 @@ function cpu()
     plain = ProbeDevice()
     args = (1, 2f0)
     @testset "KernelInterface launches" begin
-        @test MB.address_index_type(plain) === MB.address_index_type(Mantle.Device) === Int32
         # A sequence is ordinary launches in order, here a GEMM and its reduction.
         MB.launch!(plain, (MB.KernelLaunch(identity, args, 300, 128),
                            MB.KernelLaunch(MB.splitk_reduce!, args, 256, 256)))
@@ -49,30 +48,16 @@ function cpu()
     # marks only the first 32 `@nospecialize`: with fourteen shape arguments the GEMM
     # kernels had 38 and 39, and every precompile printed a warning per slot past 32.
     @testset "kernel generators within 32 nospecialize slots" begin
-        cfg = MB.Config{MB.FMA{2,2},2,2,2,2,4,(1,1),true,8,Int32,1}
-        plan = MB.GemmPlan(cfg; input_types = (Float32, Float32))
-        for kern in (MB.GemmKernel{cfg,true,true,Int64,Tuple{UInt32,UInt32,UInt32}}(), MB.PlannedGemmKernel{plan,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}())
-            m = only(methods(kern))
-            sparams = 0; sig = m.sig
-            while sig isa UnionAll
-                sparams += 1; sig = sig.body
-            end
-            @test m.generator !== nothing
-            @test sparams + m.nargs <= 32
+        caps = Mantle.caps(plain)
+        plan = MB.derive(MB.GemmOperation(128,128,128,Float32,Float32,Float32,(:r,:k),false), caps)[1]
+        kern = MB.GemmKernel{plan,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}()
+        m = only(methods(kern))
+        sparams = 0; sig = m.sig
+        while sig isa UnionAll
+            sparams += 1; sig = sig.body
         end
-    end
-    @testset "backend answers by device type" begin
-        if isdefined(Mantle, :LavaDevice)
-            @test MB.address_index_type(Mantle.LavaDevice) === Int64
-        end
-        # Mantle's native devices, from the types alone: no device is made.
-        for (mantle, blas, name) in ((:MantleROCmExt, :MantleBLASROCmExt, :ROCmDevice),
-                                     (:MantleCUDAExt, :MantleBLASCUDAExt, :CUDADevice))
-            ext = Base.get_extension(Mantle, mantle)
-            ext === nothing && continue
-            @test Base.get_extension(MantleBLAS, blas) !== nothing
-            @test MB.address_index_type(getglobal(ext, name)) === Int64
-        end
+        @test m.generator !== nothing
+        @test sparams + m.nargs <= 32
     end
 end
 end

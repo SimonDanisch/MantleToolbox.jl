@@ -4,6 +4,7 @@ import Shaders
 using Random, Mantle
 import KernelInterface as KI
 import MantleBLAS as MB
+using ..TestSupport
 
 # Independent equations from the pinned SourceSwap=1 reference. These tests
 # exercise production logical maps, not native lane/component reconstruction.
@@ -37,42 +38,45 @@ end
 
 function cpu(B=MB)
     # 80099d69 multiplied a mapped plan's prefetch loop with Config's own a_i/b_j fragments.
+    # One operand slot: every fragment of the first K step is read before the compiler
+    # boundary, the products after it. Two slots: the second step's fragments, slot 1's
+    # own variables, load before the first step's products, and no boundary separates them.
     @testset "Prefetch loop multiplies with the plan's fragments" begin
-        original=B.reference_plan(depth=32,stagger=0)
-        p=B.GemmPlan(B.plan_config(original),original.copy_a,original.copy_b;
-            matrix=original.matrix,traversal=original.traversal,
-            pipeline=B.PipelinePlan(buffers=1,phases=2,operand_slots=2,prefetch=true),
-            storage_elements=B.plan_storage(original))
-        @test B.prefetch_staging(B.plan_config(p)) && !B.bounded_reference_pipeline(p)
-        body=macroexpand(B,B.gemm_body(p,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false))
-        loop,seq,ordered=prefetch_loop(body,(:physical_a_4,:physical_b_4),:c_1_1)
+        one=knownplan(depth=32,stagger=0)
+        body=macroexpand(B,B.gemm_body(one,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false))
+        loop,seq,ordered=prefetch_loop(body,(:physical_a_4_slot0,:physical_b_4_slot0),:c_1_1)
         @test ordered
         @test count(==(:coopmat_load_mapped),seq)==2*(4+4)
         # The next block's copies follow the first phase's fragment reads.
-        @test findfirst(==(:readonly16),seq)>findfirst(==(:physical_a_4),seq)
-        @test !any(in(seq),(:a_1,:b_1))
-        cfg=B.Config{B.Coop,2,4,2,2,1,(0,1),true,4,Int32,B.Pipeline{1,true,true}}
-        @test B.prefetch_staging(cfg)
-        body=macroexpand(B,B.config_gemm_body(cfg,true,true,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false))
-        loop,seq,ordered=prefetch_loop(body,(:a_2,:b_4),:c_1_1)
-        @test ordered
+        @test findfirst(==(:readonly16),seq)>findfirst(==(:physical_a_4_slot0),seq)
+        @test !any(in(seq),(:a_1,:b_1,:a_1_slot0))
+        two=knownplan(depth=32,stagger=0,slots=2)
+        seq=events(only(loops(macroexpand(B,B.gemm_body(two,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false)))))
+        @test findfirst(==(:physical_a_4_slot1),seq)<findfirst(==(:c_1_1),seq)
+        @test count(==(:coopmat_load_mapped),seq)==2*(4+4)
+        # An opaque matrix tile multiplies its own fragments, one slot loaded at its phase.
+        caps=Mantle.DeviceCaps(true,16,32,32,65536,1024,20,32)
+        opaque=testplan(testtile(B.Coop,2,4,2,2,1;facts=caps),(1,1,1))
+        body=macroexpand(B,B.gemm_body(opaque,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false))
+        seq=events(only(loops(body)))
+        @test findfirst(==(:b_4_slot0),seq)<findfirst(==(:c_1_1),seq)
         @test count(==(:muladd),seq)==2*4 && !(:coopmat_load_mapped in seq)
-        # The plain multiply keeps interleaving each B fragment with its products:
-        # reading every fragment first cost this config 24 VGPRs on gfx1151.
-        plain=B.Config{B.Coop,4,4,2,2,2,(2,2),true,8,Int32,1}
-        @test !B.prefetch_staging(plain)
-        seq=events(only(loops(macroexpand(B,B.config_gemm_body(plain,true,true,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false)))))
-        @test findfirst(==(:c_1_1),seq)<findfirst(==(:b_2),seq)<findfirst(==(:c_1_2),seq)
+        # Without prefetch the multiply interleaves each B fragment with its products:
+        # reading every fragment first cost a 128x128 tile 24 VGPRs on gfx1151.
+        plain=testplan(testtile(B.Coop,4,4,2,2,2;facts=caps),(0,1,2))
+        seq=events(only(loops(macroexpand(B,B.gemm_body(plain,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false)))))
+        @test findfirst(==(:c_1_1),seq)<findfirst(==(:b_2_slot0),seq)<findfirst(==(:c_1_2),seq)
     end
 
     # 56362f22 issued the four copies of the next K16 block after one compiler boundary and
     # left their place among the 16 updates to the backend: on gfx1151 it put them ahead of
     # the first update or after 8, 10 or 14, and the speed moved with it. The loop now pins
     # the one-buffer reference cadence of rocBLAS solution 55.
-    @testset "Config prefetch loop issues the reference cadence" begin
-        cfg=B.Config{B.Coop,4,4,2,2,1,(0,1),true,2,Int32,B.Pipeline{1,true,true}}
-        for (ua,ub,ai) in ((true,true,Int64),(false,false,Int64))
-            body=macroexpand(B,B.config_gemm_body(cfg,ua,ub,ai,Tuple{UInt32,UInt32,UInt32},:r,:k,true,true,false,Float16,Float16,false))
+    @testset "prefetch loop issues the reference cadence" begin
+        caps=Mantle.DeviceCaps(true,16,32,32,65536,1024,20,32)
+        tile=testtile(B.Coop,4,4,2,2,1;facts=caps)
+        for layouts in ((:r,:k),(:k,:r)), (ua,ub,ai) in ((true,true,Int64),(false,false,Int64))
+            body=macroexpand(B,B.gemm_body(testplan(tile,(1,1,1);layouts),ua,ub,false,ai,Tuple{UInt32,UInt32,UInt32},layouts...,true,true,false,Float16,Float16,false))
             seq=filter(in((:readonly16,:muladd,:barrier,:compiler_phase_boundary)),events(only(loops(body))))
             bounded=[:compiler_phase_boundary,:readonly16,:compiler_phase_boundary]
             @test seq==[bounded...,:muladd,bounded...,:muladd,bounded...,:muladd,bounded...,fill(:muladd,11)...,
@@ -81,8 +85,8 @@ function cpu(B=MB)
         end
         # Copies outnumbering a phase's updates share them evenly; a two-phase tile keeps
         # one operand slot and releases shared storage only after the last phase's reads.
-        for (rows,columns,phases,copies) in ((1,1,2,8),(2,4,4,12),(3,4,4,10),(4,4,1,4))
-            s=B.reference_pipeline_schedule(;phases,buffers=1,rows,columns,copies_a=copies÷2,copies_b=copies-copies÷2)
+        for (rows,columns,phases,copies) in ((1,1,2,8),(2,4,4,12),(3,4,4,10),(4,4,1,4)), slots in (1,phases)
+            s=B.reference_pipeline_schedule(;phases,buffers=1,rows,columns,copies_a=copies÷2,copies_b=copies-copies÷2,operand_slots=slots)
             @test B.validate_pipeline_schedule(s)
             updates=findall(x->x isa B.MatrixUpdate{0},s.steady)
             reads=findall(x->x isa B.ReadGlobal,s.steady)
@@ -93,7 +97,7 @@ function cpu(B=MB)
 
     # The operand and output maps are derived from the recipes' tiled MMA; these
     # tests hold them to the independent equations above.
-    mma(depth)=B.reference_plan(;depth,stagger=0).matrix
+    mma(depth)=knownplan(;depth,stagger=0).matrix
     amap(layout,wave,fragment,phase,base)=B.MatrixMemoryMap(layout,(wave,fragment,phase),base)
     output(m,wave,i,j,offset,rs,cs)=B.output_map_type(m,Int64)(Int64(0),Int64(0),Int64(wave%2),Int64(wave÷2),
         Int64(i),Int64(j),Int64(offset),Int64(rs),Int64(cs))
@@ -129,7 +133,7 @@ function cpu(B=MB)
             @test wide(Int32(1),Int32(2)) isa Int64
             # The recipes' paired shared A (K pairs together, one block per fragment)
             # composes through the generic coordinate layout.
-            plan=B.reference_plan(;depth)
+            plan=knownplan(;depth)
             paired=plan.copy_a.destination
             cp=B.operand_memory_layout(plan,:A)
             @test cp isa B.CoordinateLayout && B.layout_shape(cp)==((2,8),16,2,(2,2),depth÷16)
@@ -177,7 +181,7 @@ function cpu(B=MB)
         lb=B.compose_layout(B.BlockPad(64,8),B.Layout((128,depth),(depth,1)))
         # Row-contiguous shared A and the recipes' paired one.
         actual=zeros(Float32,128*128)
-        for la in (B.Layout((128,depth),(1,128)),B.reference_plan(;depth).copy_a.destination)
+        for la in (B.Layout((128,depth),(1,128)),knownplan(;depth).copy_a.destination)
             sa=zeros(Float32,B.layout_span(la)); sb=zeros(Float32,B.layout_span(lb))
             for m in 0:127,k in 0:depth-1; sa[la((m,k))+1]=a[m+1,k+1]; end
             for n in 0:127,k in 0:depth-1; sb[lb((n,k))+1]=b[k+1,n+1]; end
@@ -217,10 +221,8 @@ end
 # `vector`: the epilogue's expected host proof (vector_output), checked when given.
 function gpu_case(d,p,shape;output=Float32,ta=false,tb=false,β=.25f0,offset=true,splits=1,vector=nothing)
     m,n,k=shape; α=.75f0; epi=abs
-    cfg=MB.plan_config(p)
-    bytes=MB.params(cfg).ST*sum(MB.plan_storage(p))*sizeof(MB.stagingtype(cfg))+MB.plan_scratch_bytes(p)
-    if bytes>Mantle.caps(d).sharedbudget || MB.wgsize(cfg)>Mantle.caps(d).workgrouplimit
-        @test_skip bytes<=Mantle.caps(d).sharedbudget && MB.wgsize(cfg)<=Mantle.caps(d).workgrouplimit
+    if !fits(p,Mantle.caps(d))
+        @test_skip fits(p,Mantle.caps(d))
         return nothing
     end
     rng=MersenneTwister(3100+m+n+k)
@@ -253,14 +255,15 @@ function gpu_case(d,p,shape;output=Float32,ta=false,tb=false,β=.25f0,offset=tru
 end
 
 function gpu(d)
-    supported=Shaders.supports_coopmat_mapped(d,Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope()))
+    supported=Mantle.caps(d).mapped_matrix &&
+        Mantle.supports(Mantle.caps(d),Shaders.MatrixShape(Float16,Float32,16,16,16,Shaders.SubgroupScope()))
     @testset "Mapped reference backend $(typeof(d))" begin
         if !supported
             @test_skip supported
             return nothing
         end
-        exact=MB.reference_plan(depth=16,stagger=0)
-        guarded=MB.reference_plan(depth=16,stagger=0,exact=false)
+        exact=knownplan(depth=16,stagger=0)
+        guarded=knownplan(depth=16,stagger=0,exact=false)
         @testset "K16 exact $output $ta $tb" for output in (Float16,Float32),ta in (false,true),tb in (false,true)
             gpu_case(d,exact,(128,128,64);output,ta,tb)
         end
@@ -277,27 +280,15 @@ function gpu(d)
         # vector proof; an output at an odd offset keeps the run-time checked store.
         @testset "K$depth proven vector output $output offset=$offset" for depth in (16,32),
                 output in (Float16,Float32),offset in (false,true)
-            plan=MB.reference_plan(;depth,stagger=0)
-            # The one-slot K32 schedule needs the operand-phase boundary; the vector
-            # store does not, so a device without the boundary checks it under the
-            # two-slot control the layout-only cases below use.
-            if MB.reuses_operand_slot(plan) && !Shaders.supports_compiler_phase_boundary(d)
-                plan=MB.GemmPlan(MB.plan_config(plan),plan.copy_a,plan.copy_b;
-                    matrix=plan.matrix,traversal=plan.traversal,
-                    pipeline=MB.PipelinePlan(buffers=1,phases=2,operand_slots=2,prefetch=true),
-                    storage_elements=MB.plan_storage(plan))
-            end
+            # The one-slot schedule where the device keeps its phases apart, two slots elsewhere.
+            plan=knownplan(;depth,stagger=0,slots=Mantle.caps(d).scheduling_barrier ? 1 : depth÷16)
             gpu_case(d,plan,(256,384,2depth);output,offset,vector=!offset)
             gpu_case(d,plan,(256,384,2depth);output,offset,β=0f0,splits=2,vector=true)
         end
         @testset "K32 layout only exact=$isexact" for isexact in (false,true)
-            original=MB.reference_plan(depth=32,stagger=0,exact=isexact)
             # This explicit two-slot control isolates the mapped layout from
-            # the bounded one-slot operand schedule.
-            p=MB.GemmPlan(MB.plan_config(original),original.copy_a,original.copy_b;
-                matrix=original.matrix,traversal=original.traversal,
-                pipeline=MB.PipelinePlan(buffers=1,phases=2,operand_slots=2,prefetch=isexact),
-                storage_elements=MB.plan_storage(original))
+            # the one-slot operand schedule.
+            p=knownplan(depth=32,stagger=0,exact=isexact,slots=2)
             gpu_case(d,p,isexact ? (128,128,64) : (137,131,35);output=isexact ? Float16 : Float32)
         end
     end
