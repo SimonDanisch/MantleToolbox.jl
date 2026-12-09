@@ -107,10 +107,10 @@ global_reads(o::ReferenceOperations,tile)=
     [operations(i->ReadGlobal{:A,i,tile}(),0:o.copies_a-1);operations(i->ReadGlobal{:B,i,tile}(),0:o.copies_b-1)]
 shared_writes(o::ReferenceOperations,buffer,tile)=
     [operations(i->WriteShared{:A,i,buffer,tile}(),0:o.copies_a-1);operations(i->WriteShared{:B,i,buffer,tile}(),0:o.copies_b-1)]
-operand_loads(o::ReferenceOperations,phase)=
-    [operations(i->LoadOperand{:A,phase,i,0,0}(),0:o.rows-1);operations(j->LoadOperand{:B,phase,j,0,0}(),0:o.columns-1)]
-matrix_updates(o::ReferenceOperations,phase)=
-    operations(((i,j),)->MatrixUpdate{phase,i,j,0}(),((i,j) for j in 0:o.columns-1 for i in 0:o.rows-1))
+operand_loads(o::ReferenceOperations,phase,slot)=
+    [operations(i->LoadOperand{:A,phase,i,slot,0}(),0:o.rows-1);operations(j->LoadOperand{:B,phase,j,slot,0}(),0:o.columns-1)]
+matrix_updates(o::ReferenceOperations,phase,slot)=
+    operations(((i,j),)->MatrixUpdate{phase,i,j,slot}(),((i,j) for j in 0:o.columns-1 for i in 0:o.rows-1))
 
 """One phase of a schedule whose phases each own an operand slot (slot = phase), its
 loads interleaved with its products: every fragment of the held operand, then each
@@ -179,11 +179,19 @@ function register_ahead_schedule(;phases=1,rows=1,columns=1,copies_a=1,copies_b=
     schedule
 end
 
-"""Known reference schedules with one operand slot, expressed using logical operations,
-for `rows` A and `columns` B fragments per subgroup and `phases` K steps per tile.
+"""Known reference schedules with register prefetch, expressed using logical operations,
+for `rows` A and `columns` B fragments per subgroup and `phases` K steps per tile, the
+operand fragments of phase `p` in slot `p % operand_slots`; the drain issues no next-tile copy.
 
-Every phase loads complete operand fragments into the same slot (Tensile clamps
-PrefetchLocalRead to LoopIters-1), and the drain issues no next-tile copy.
+One operand slot: every phase loads complete operand fragments into the same slot, after
+the previous phase's matrix updates (Tensile clamps PrefetchLocalRead to LoopIters-1); a
+compiler phase boundary keeps the loads there, so it needs a device whose facts have a
+scheduling barrier. Two or more slots: Tensile's double-buffered local read
+(PrefetchLocalRead=1, min(PLR+1, LoopIters) operand buffers, Common.py 608-636): phase 0's
+operands load first, then each phase loads the next phase's operands into the next slot
+before its own matrix updates, so no phase reuses a slot an unfinished phase holds and the
+order needs no barrier (the MLIR pipeliner likewise expresses stages by the order of a
+peeled prologue, kernel and epilogue alone, LoopPipelining.cpp 76-94).
 
 One shared buffer follows Tensile ScheduleIterAlg 3 (solutions 55 and 99): the
 first phase interleaves next tile copies with its matrix updates, one before each
@@ -204,20 +212,22 @@ which the next tile's copies fill. Without an asynchronous copy the copies stage
 through registers, so a tile's shared writes follow its global reads within the
 tile; the buffers between hold tiles t+1 to t+buffers-2, already published.
 """
-function reference_pipeline_schedule(;phases=2,buffers=1,rows=4,columns=4,copies_a=4,copies_b=4,compiler_order=true,kwargs...)
+function reference_pipeline_schedule(;phases=2,buffers=1,rows=4,columns=4,copies_a=4,copies_b=4,operand_slots=1,
+                                     compiler_order=true,kwargs...)
     phases>0 && rows>0 && columns>0 || throw(ArgumentError("phases and fragment counts must be positive"))
     buffers>0 || throw(ArgumentError("shared buffers must be positive"))
     copies_a>0 && copies_b>0 || throw(ArgumentError("global copies must be positive"))
+    0<operand_slots<=phases || throw(ArgumentError("operand slots must lie between one and the phases"))
     o=ReferenceOperations(phases,rows,columns,copies_a,copies_b)
     prologue=reference_prologue(o,buffers)
     drain=PipelineOperation[]
     for phase in 0:phases-1
-        append!(drain,operand_loads(o,phase))
-        append!(drain,matrix_updates(o,phase))
-        push!(drain,FinishOperandPhase{phase,0}())
+        append!(drain,phase_loads(o,phase,operand_slots))
+        append!(drain,matrix_updates(o,phase,phase%operand_slots))
+        push!(drain,FinishOperandPhase{phase,phase%operand_slots}())
     end
-    schedule=PipelineSchedule(prologue,reference_steady(Val(buffers),o;kwargs...),drain,
-        phases,rows,columns,1,buffers,copies_a,copies_b)
+    schedule=PipelineSchedule(prologue,reference_steady(Val(buffers),o,operand_slots;kwargs...),drain,
+        phases,rows,columns,operand_slots,buffers,copies_a,copies_b)
     validate_pipeline_schedule(schedule)
     compiler_order ? constrain_pipeline_cadence(schedule) : schedule
 end
@@ -237,15 +247,24 @@ function reference_prologue(o::ReferenceOperations,buffers)
     ops
 end
 
-function reference_steady(::Val{1},o::ReferenceOperations)
+"""The operand loads a phase issues before its matrix updates: with one slot its own, with
+more the next phase's into the next slot, and phase 0 also its own first."""
+function phase_loads(o::ReferenceOperations,phase,slots)
+    slots==1 && return operand_loads(o,phase,0)
+    ops=phase==0 ? operand_loads(o,0,0) : PipelineOperation[]
+    phase+1<o.phases && append!(ops,operand_loads(o,phase+1,(phase+1)%slots))
+    ops
+end
+
+function reference_steady(::Val{1},o::ReferenceOperations,slots)
     nextreads=global_reads(o,1)
     nextwrites=shared_writes(o,0,1)
     updates=o.rows*o.columns
     per=cld(length(nextreads),updates)
     ops=PipelineOperation[]
     for phase in 0:o.phases-1
-        append!(ops,operand_loads(o,phase))
-        for (q,update) in enumerate(matrix_updates(o,phase))
+        append!(ops,phase_loads(o,phase,slots))
+        for (q,update) in enumerate(matrix_updates(o,phase,phase%slots))
             phase==0 && append!(ops,nextreads[min((q-1)*per+1,end+1):min(q*per,end)])
             if phase==o.phases-1
                 q==max(updates-1,1) && push!(ops,ReleaseShared{0}())
@@ -253,7 +272,7 @@ function reference_steady(::Val{1},o::ReferenceOperations)
             end
             push!(ops,update)
         end
-        push!(ops,FinishOperandPhase{phase,0}())
+        push!(ops,FinishOperandPhase{phase,phase%slots}())
     end
     push!(ops,PublishShared{0,1}())
     ops
@@ -268,17 +287,17 @@ end
 # fragments issued before the copies: solution 71 issues 36 of its 72 LDS reads,
 # two whole A fragments and four scalar reads of a third (kernel-512.asm 359–398).
 # A ring of N buffers copies tile t+N-1 where solution 71's two copy tile t+1.
-function reference_steady(::Val{N},o::ReferenceOperations;loads_before_copies=2) where N
+function reference_steady(::Val{N},o::ReferenceOperations,slots;loads_before_copies=2) where N
     # A keyword call reaches this method for one buffer too: Val{1}'s takes no keywords.
     N>=2 || throw(ArgumentError("a single shared buffer has no operand loads before copies"))
-    0<=loads_before_copies<=o.rows+o.columns ||
-        throw(ArgumentError("operand loads before copies must lie within one phase's loads"))
     ahead=N-1
     nextwrites=shared_writes(o,ahead,ahead)
     writes=length(nextwrites); first_write_phase=max(0,o.phases-writes); written=0
     ops=PipelineOperation[]
     for phase in 0:o.phases-1
-        loads=operand_loads(o,phase)
+        loads=phase_loads(o,phase,slots)
+        0<=loads_before_copies<=length(loads) || phase>0 ||
+            throw(ArgumentError("operand loads before copies must lie within the first phase's loads"))
         if phase==0
             append!(ops,loads[1:loads_before_copies])
             append!(ops,global_reads(o,ahead))
@@ -289,8 +308,8 @@ function reference_steady(::Val{N},o::ReferenceOperations;loads_before_copies=2)
         share=phase<first_write_phase ? 0 : phase<o.phases-1 ? 1 : writes-written
         append!(ops,nextwrites[written+1:written+share])
         written+=share
-        append!(ops,matrix_updates(o,phase))
-        push!(ops,FinishOperandPhase{phase,0}())
+        append!(ops,matrix_updates(o,phase,phase%slots))
+        push!(ops,FinishOperandPhase{phase,phase%slots}())
     end
     push!(ops,SharedRendezvous(PublishShared{ahead,ahead}(),ReleaseShared{0}()))
     ops
