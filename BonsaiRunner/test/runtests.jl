@@ -33,6 +33,13 @@ end
     @test ids == [256]
     @test decode(tk,ids) == "hi"
     @test occursin("<|im_start|>user\nhello<|im_end|>", chatprompt(["user"=>"hello"]))
+
+    delete!(md, "tokenizer.ggml.bos_token_id")
+    empty!(md["tokenizer.ggml.merges"])
+    tk = BonsaiTokenizer(file)
+    @test tk.bos == -1
+    @test length(encode(tk, "hi")) == 2
+    @test encode(tk, "hi"; ignore_merges=true) == [256]
 end
 
 

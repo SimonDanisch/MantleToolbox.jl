@@ -80,19 +80,11 @@ const GDN_LANES = 4
      VecElement(muladd(decay, s4[3].value, k4[3].value * delta)),
      VecElement(muladd(decay, s4[4].value, k4[4].value * delta)))
 
-function gated_delta_net_kernel!(out, state,
-        q, k, v, alpha, beta,
-        dt_bias, a, z, norm_weight,
-        eps::Float32, nheads::Int32, nkeyheads::Int32, ::Val{L}) where {L}
+@inline function gdn_decode_column!(state, q, k, v, alpha, beta, dt_bias, a, eps,
+                                    nkeyheads::Int32, head::Int32, col::Int32,
+                                    lane::Int32, l::Int32, ::Val{L}) where {L}
     V4 = NTuple{4,VecElement{Float32}}
     runs = Val(32 ÷ L)
-    sh = KI.localmemory(Float32, Val((128,)))
-    sg = Int32(KI.get_sub_group_size())
-    lane = Int32(KI.get_sub_group_local_id() - 1)
-    slot = Int32(KI.get_sub_group_id() - 1) * sg + lane
-    col = slot ÷ Int32(L)
-    l = slot % Int32(L)
-    head = Int32(KI.get_group_id().x - 1)
     keyhead = head % nkeyheads
 
     q4 = _gdn_runs(reinterpret(V4, q), keyhead * Int32(32) + l, runs, Val(L))
@@ -117,26 +109,80 @@ function gated_delta_net_kernel!(out, state,
     @inbounds for j in 1:(32 ÷ L)
         s4[sbase + Int32(L * (j - 1)) + Int32(1)] = s2[j]
     end
-    y = _gdn_lanesum(sum(map(_gdn_dot4, s2, qn)), lane, Val(L)) *
+    return _gdn_lanesum(sum(map(_gdn_dot4, s2, qn)), lane, Val(L)) *
         0.08838834764831845f0 # inv(sqrt(128))
+end
+
+@inline function gdn_output_rms(values, l, lane, eps, ::Val{L}) where {L}
+    ss = 0f0
+    @inbounds for j in Int32(0):Int32(128 ÷ L - 1)
+        value = values[l + Int32(L) * j + Int32(1)]
+        ss = muladd(value, value, ss)
+    end
+    return inv(sqrt(_gdn_lanesum(ss, lane, Val(L)) / 128f0 + eps))
+end
+
+function gated_delta_net_kernel!(out, state,
+        q, k, v, alpha, beta,
+        dt_bias, a, z, norm_weight,
+        eps::Float32, nheads::Int32, nkeyheads::Int32, ::Val{L},
+        output_gate::F = _silu_f32) where {L,F}
+    sh = KI.localmemory(Float32, Val((128,)))
+    sg = Int32(KI.get_sub_group_size())
+    lane = Int32(KI.get_sub_group_local_id() - 1)
+    slot = Int32(KI.get_sub_group_id() - 1) * sg + lane
+    col = slot ÷ Int32(L)
+    l = slot % Int32(L)
+    head = Int32(KI.get_group_id().x - 1)
+    y = gdn_decode_column!(state, q, k, v, alpha, beta, dt_bias, a, eps, nkeyheads,
+                           head, col, lane, l, Val(L))
     l == Int32(0) && (@inbounds sh[col + Int32(1)] = y)
     KI.barrier()
 
     # Every column's lanes read the same 128 ÷ L of the head's outputs, so each
     # arrives at the same sum of squares without a second barrier.
-    ss = 0f0
-    @inbounds for i in Int32(0):Int32(128 ÷ L - 1)
-        yi = sh[l + Int32(L) * i + Int32(1)]
-        ss = muladd(yi, yi, ss)
-    end
-    invrms = inv(sqrt(_gdn_lanesum(ss, lane, Val(L)) / 128f0 + eps))
+    invrms = gdn_output_rms(sh, l, lane, eps, Val(L))
     if l == Int32(0)
+        voff = head * Int32(128)
         @inbounds begin
             gated = y * invrms * Float32(norm_weight[col + Int32(1)])
-            gated *= _silu_f32(Float32(z[voff + col + Int32(1)]))
+            gated *= output_gate(Float32(z[voff + col + Int32(1)]))
             out[voff + col + Int32(1)] = eltype(out)(gated)
         end
     end
+    return nothing
+end
+
+"""Compute the recurrent update with four independent workgroups per value head."""
+function gated_delta_net_columns_kernel!(raw, state, q, k, v, alpha, beta,
+                                         dt_bias, a, eps::Float32, nkeyheads::Int32,
+                                         ::Val{L}) where {L}
+    sg = Int32(KI.get_sub_group_size())
+    lane = Int32(KI.get_sub_group_local_id() - 1)
+    slot = Int32(KI.get_sub_group_id() - 1) * sg + lane
+    group = Int32(KI.get_group_id().x - 1)
+    head = group ÷ Int32(4)
+    col = (group % Int32(4)) * Int32(32) + slot ÷ Int32(L)
+    l = slot % Int32(L)
+    y = gdn_decode_column!(state, q, k, v, alpha, beta, dt_bias, a, eps, nkeyheads,
+                           head, col, lane, l, Val(L))
+    l == 0 && (@inbounds raw[head * Int32(128) + col + Int32(1)] = y)
+    return nothing
+end
+
+function gated_delta_net_output_kernel!(out, raw, z, norm_weight, eps::Float32,
+                                        ::Val{L}, output_gate::F) where {L,F}
+    values = KI.localmemory(Float32, Val((128,)))
+    col = Int32(KI.get_local_id().x)
+    i = Int32(KI.get_global_id().x)
+    lane = Int32(KI.get_sub_group_local_id() - 1)
+    l = lane % Int32(L)
+    y = @inbounds raw[i]
+    @inbounds values[col] = y
+    KI.barrier()
+    # Match the accumulation order of the single-workgroup kernel.
+    invrms = gdn_output_rms(values, l, lane, eps, Val(L))
+    @inbounds out[i] = y * invrms * Float32(norm_weight[col]) * output_gate(Float32(z[i]))
     return nothing
 end
 
@@ -156,7 +202,8 @@ in the native one. `alpha`, `beta`, `z` and `out` hold one column per token.
 """
 function gated_delta_net_chunk_kernel!(out, state, conv, alpha, beta,
         dt_bias, a, z, norm_weight,
-        eps::Float32, nheads::Int32, nkeyheads::Int32, n::Int32, ::Val{L}, ::Val{TILED}) where {L,TILED}
+        eps::Float32, nheads::Int32, nkeyheads::Int32, n::Int32, ::Val{L}, ::Val{TILED},
+        output_gate::F = _silu_f32) where {L,TILED,F}
     V4 = NTuple{4,VecElement{Float32}}
     runs = Val(32 ÷ L)
     sh = KI.localmemory(Float32, Val((128,)))
@@ -207,7 +254,7 @@ function gated_delta_net_chunk_kernel!(out, state, conv, alpha, beta,
             @inbounds begin
                 o = j * Int32(128) * nheads + voff + col + Int32(1)
                 gated = y * invrms * nw
-                gated *= _silu_f32(Float32(z[o]))
+                gated *= output_gate(Float32(z[o]))
                 out[o] = eltype(out)(gated)
             end
         end

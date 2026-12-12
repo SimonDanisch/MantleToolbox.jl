@@ -231,7 +231,91 @@ end
 
 include("moe_quant_qwen35.jl")
 
-for (kernel,writes) in ((router!,(1,2,3)),(combine!,(1,)),(routed_gemv!,(1,)),(swiglu_packed!,(1,)),
+const BUCKET_TILE=2048           # selections staged at a time
+
+"""
+    bucket_experts!(order, offsets, selected, status, ne, slots, Val(TOPK))
+
+The slots `token*TOPK + k` that chose each expert, in slot order: expert `e`'s
+are `order[offsets[e+1]+1 : offsets[e+2]]`. One thread an expert, each counting
+its own over the selections staged in shared memory 2048 at a time: no atomics,
+so the order and every result after it are the same on every run. Slots of a
+token the router refused (status not 0) are in no list; the combine writes that
+token as NaN without reading them.
+"""
+function bucket_experts!(order,offsets,selected,status,ne::Int32,slots::Int32,::Val{TOPK}) where TOPK
+    counts=KI.localmemory(Int32,Val((257,)))
+    tile=KI.localmemory(Int32,Val((BUCKET_TILE,)))
+    e=Int32(KI.get_local_id().x)-Int32(1)
+    c=Int32(0)
+    t0=Int32(0)
+    while t0<slots
+        stagechoices!(tile,selected,status,t0,slots,e,Val(TOPK))
+        KI.barrier()
+        if e<ne
+            for i in Int32(1):min(Int32(BUCKET_TILE),slots-t0)
+                c+=@inbounds(tile[i])==e ? Int32(1) : Int32(0)
+            end
+        end
+        KI.barrier()
+        t0+=Int32(BUCKET_TILE)
+    end
+    @inbounds counts[e+Int32(1)]=c
+    KI.barrier()
+    if e==Int32(0)
+        acc=Int32(0)
+        for i in Int32(1):Int32(256)
+            @inbounds begin v=counts[i];counts[i]=acc;acc+=v;end
+        end
+        @inbounds counts[257]=acc
+    end
+    KI.barrier()
+    at=@inbounds counts[e+Int32(1)]
+    e<ne && (@inbounds offsets[e+Int32(1)]=at)
+    e==Int32(0) && (@inbounds offsets[ne+Int32(1)]=counts[257])
+    t0=Int32(0)
+    while t0<slots
+        stagechoices!(tile,selected,status,t0,slots,e,Val(TOPK))
+        KI.barrier()
+        if e<ne
+            for i in Int32(1):min(Int32(BUCKET_TILE),slots-t0)
+                if @inbounds(tile[i])==e
+                    @inbounds order[at+Int32(1)]=t0+i-Int32(1);at+=Int32(1)
+                end
+            end
+        end
+        KI.barrier()
+        t0+=Int32(BUCKET_TILE)
+    end
+    nothing
+end
+# The expert of each slot t0 .. t0+BUCKET_TILE-1, or -1 for a refused token or
+# past the last slot; 256 threads, coalesced.
+@inline function stagechoices!(tile,selected,status,t0::Int32,slots::Int32,e::Int32,::Val{TOPK}) where TOPK
+    i=e
+    while i<Int32(BUCKET_TILE)
+        s=t0+i
+        v=Int32(-1)
+        if s<slots
+            @inbounds v=status[s÷Int32(TOPK)+Int32(1)]==Int32(0) ? selected[s+Int32(1)] : Int32(-1)
+        end
+        @inbounds tile[i+Int32(1)]=v
+        i+=Int32(256)
+    end
+    nothing
+end
+
+function declare_expert_buckets!(g, selected, status, ne; name)
+    topk, tokens = size(selected)
+    ne <= 256 || throw(ArgumentError("expert buckets take at most 256 experts"))
+    order = Mantle.Transient.Buffer(g, Int32, (topk*tokens,))
+    offsets = Mantle.Transient.Buffer(g, Int32, (ne+1,))
+    kerneldispatch!(g, bucket_experts!, (order, offsets, selected, status, Int32(ne),
+                    Int32(topk*tokens), Val(topk)), 256; group=256, name)
+    return order, offsets
+end
+
+for (kernel,writes) in ((router!,(1,2,3)),(combine!,(1,)),(routed_gemv!,(1,)),(swiglu_packed!,(1,)),(bucket_experts!,(1,2)),
                         (checked_q8act!,(1,2)),(routed_q4_gemv!,(1,)))
     @eval DNNKernels.kernelresults(::typeof($kernel))=$writes
 end
