@@ -2,10 +2,8 @@
 Spectral front ends: the STFT and the mel spectrogram every audio model here
 starts with.
 
-The transform itself lives in Lava (`Lava.fft!`, `Mantle.rfft`, `Mantle.stft`,
-ported from VkFFT) for the same reason `mul!` does — it is an array primitive,
-not a neural-network one, and the graphics side wants it too. What is here is the
-model-facing layer: the entry points take a `Ctx`, so they compose with the rest
+Mantle provides the transform through its FFTL extension. The model-facing
+entry points take a `Ctx`, so they compose with the rest
 of the kernel library, and the mel filterbank, which is a property of the model
 rather than of the device.
 

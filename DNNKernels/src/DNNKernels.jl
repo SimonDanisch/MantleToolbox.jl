@@ -21,6 +21,7 @@ using Lava
 # is a `Mantle.Buffer` or a `Mantle.Transient.Buffer`, and every dispatch is
 # declared into a `Mantle.Graph`.
 import Mantle
+import FFTL
 import MantleBLAS
 const M = Mantle
 # `runonce!` is Mantle's verb for one-shot work — declare a graph, plan it, run
