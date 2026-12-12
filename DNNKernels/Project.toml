@@ -26,6 +26,7 @@ julia = "1.12"
 Vulkan = "0.7"
 VulkanCore = "2"
 [sources]
+MantleBLAS = {path = "../MantleBLAS"}
 Lava = {url = "https://github.com/SimonDanisch/Lava.jl", rev = "main"}
 Mantle = {url = "https://github.com/SimonDanisch/Mantle.jl", rev = "main", subdir = "Mantle"}
 

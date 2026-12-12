@@ -71,12 +71,13 @@ function convplan(dev, x, w, b, stride, pad, dil, act)
     igemm = [d for pp in plan.passes for d in pp.pass.dispatches
              if d.kernel === DK.conv2d_igemm_ki!]
     calls = [d for pp in plan.passes for d in pp.pass.dispatches if !(d.kernel isa Function)]
+    generated = any(d.kernel isa DK.MantleBLAS.GemmKernel for pp in plan.passes for d in pp.pass.dispatches)
     MC.run!(plan)
     MC.waitidle(dev)
     got = Array(MC.storage(res["y"]))
     MC.free!(plan)
     foreach(MC.free!, values(res))
-    return got, igemm, calls
+    return got, igemm, calls, generated
 end
 
 @testset "convindex" begin
@@ -111,13 +112,11 @@ function declaredconv(be)
             x = 0.2f0 .* randn(Float32, W, H, Cin, N)
             w = 0.2f0 .* randn(Float32, K, K, Cin, Cout)
             b = hasbias ? 0.2f0 .* randn(Float32, Cout) : nothing
-            got, igemm, calls = convplan(dev, x, w, b, stride, pad, dil, act)
+            got, igemm, calls, generated = convplan(dev, x, w, b, stride, pad, dil, act)
             want = convref(x, w, b, stride, pad, dil, act)
             @test size(got) == size(want)
             @test maximum(abs.(Float64.(got) .- want)) <= 1e-5 * maximum(abs, want) * sqrt(Cin * K^2)
-            # The convolution went to the implicit GEMM or to a library call, and
-            # where it is the implicit GEMM, its extents are `Int32`.
-            @test !isempty(igemm) || !isempty(calls)
+            @test generated || !isempty(igemm) || !isempty(calls)
             for d in igemm
                 @test all(a -> a isa Int32, d.args[end-8:end])
             end

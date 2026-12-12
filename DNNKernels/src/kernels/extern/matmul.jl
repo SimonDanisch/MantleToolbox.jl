@@ -143,45 +143,33 @@ densematrix(::Type{T}, ::Type{<:M.ResourceView{T,2}}) where {T} = true
 astranspose(a) = a
 astranspose(a::PermutedDimsArray{T,2,(2, 1)}) where {T} = transpose(parent(a))
 
-"""
-    matmul!(ctx, out, A, B, bias=nothing)
+generated_gemm_operand(x) = eltype(x) <: Union{Float16,Float32} &&
+    applicable(MantleBLAS.gemmstrides, x) && MantleBLAS.gemmstrides(x) !== nothing
 
-`out[i, j] = Σ_k A[i, k] B[k, j]`, plus `bias` broadcast over the output.
+packed_matmul_plan(::Type{<:ConvRotQInt8Matrix}) = MMConvRotInt8Plan()
+packed_matmul_plan(::Type{<:QInt8Matrix}) = MMInt8Plan()
+packed_matmul_plan(::Type{<:KQuantMatrix}) = MMKQuantPlan()
+packed_matmul_plan(::Type) = Decline(:unpacked)
 
-Takes the cooperative-matrix path when `mm_coopmat_plan` returns one, and
-`LinearAlgebra.mul!` otherwise.
-
-This function *does* know tensor cores exist: the predicate below checks
-`Mantle.coopmat_gemm_available(ctx)` and `Mantle.GEMM_TILE`, and gates on
-`Mantle.LavaArray{Float16,2}`, so the fast path is reachable only on Lava. An
-earlier docstring here claimed the opposite; it described a design that was
-replaced.
-
-What *is* device-independent is which device takes it. The tile and the
-availability are queried per device, so the same source picks cooperative
-matrices on Ada (subgroup 32) and on RDNA 3.5 (subgroup 64, `16x16x16` Float16)
-with no vendor branch anywhere.
-
-`gemm` is forwarded to `Mantle.coopmat_gemm!` as keywords — `staged`, `vec2`,
-`narrow_ok`, `tiling`. It exists so a benchmark can pick a kernel **for one
-call** instead of mutating a process-wide `Ref`; the defaults are the measured
-winners and no shipping path passes it. Ignored by the paths that have no
-cooperative-matrix kernel to select, which take it and drop it rather than
-erroring, so a caller sweeping shapes does not have to know which path each one
-lands on.
-"""
+"""Multiply in Mantle layout, with an optional row bias and output activation."""
 function matmul!(ctx, out, A, B, bias=nothing; epi=identity, gemm=NamedTuple())
-    # A backend with a native dense GEMM owns this product.  The immediate path
-    # reaches it through `mul!`; the declared path asks
-    # `native_gemm_dispatch!` before consulting the portable planner.  Without
-    # this guard a native backend whose capability record also says
-    # `coopmat=true` enters the Vulkan staged-GEMM planner below.  Besides making
-    # the two execution modes disagree, that planner's padding policy is not a
-    # generic cooperative-matrix primitive (`gemm_padn` belongs to Mantle's
-    # Vulkan implementation), so interpreted Metal failed before launching.
-    plan = M.native_gemm_available(ctx.backend, eltype(A), eltype(B), eltype(out)) ?
-           Decline(:native) : mmplan(ctx.dev, out, A, B, bias)
-    matmul!(ctx, plan, out, A, B, bias, epi; gemm)
+    plan = packed_matmul_plan(typeof(A))
+    if plan isa Decline && !ctx.runscalls &&
+       !M.native_gemm_available(ctx.backend, eltype(A), eltype(B), eltype(out)) &&
+       all(generated_gemm_operand, (out, A, B))
+        return generated_matmul!(out, A, B, bias, epi)
+    end
+    return matmul!(ctx, plan, out, A, B, bias, epi; gemm)
+end
+
+function generated_matmul!(out, A, B, bias, epi)
+    rowbias = bias !== nothing && biasfoldable(bias, size(out, 1)) ? bias : nothing
+    if rowbias === nothing && bias !== nothing
+        MantleBLAS.gemm!(out, A, B)
+        out .= epi.(out .+ bias)
+        return out
+    end
+    return MantleBLAS.gemm!(out, A, B; bias=rowbias, epi)
 end
 
 """
@@ -322,7 +310,7 @@ function matmul!(ctx, ::MMInt8Plan, out, A, B, bias, epi; gemm=NamedTuple())
     # for that operand like any other. Re-planning rather than assuming a path,
     # because which one applies depends on the dequantised extents.
     W = q8dequant(ctx, A)
-    matmul!(ctx, mmplan(ctx.dev, out, W, B, bias), out, W, B, bias, epi; gemm)
+    matmul!(ctx, out, W, B, bias; epi, gemm)
 end
 
 """K-quant weight: the int8-activation GEMV up to eight columns, the K-quant GEMM
@@ -336,7 +324,7 @@ function matmul!(ctx, ::MMKQuantPlan, out, A, B, bias, epi; gemm=NamedTuple())
     W = scratch!(ctx.ws, ctx.backend, Float16, m, k)
     harnesslaunch!(ctx.backend, kqdequant_kernel(A), W, map(Mantle.storage, kqarrays(A))...,
                    Int32(m), Int32(k ÷ QK_K); ndrange = m * (k ÷ QK_K) * 8, workgroupsize = 256)
-    matmul!(ctx, mmplan(ctx.dev, out, W, B, bias), out, W, B, bias, epi; gemm)
+    matmul!(ctx, out, W, B, bias; epi, gemm)
 end
 
 """ConvRot is an orthogonal, group-wise activation transform preceding INT8 GEMM."""
@@ -346,10 +334,9 @@ function matmul!(ctx, ::MMConvRotInt8Plan, out, A, B, bias, epi; gemm=NamedTuple
             bias, epi; gemm)
 end
 
-"""`Mantle.gemv!`: the M = 1 path, with the bias and activation in its store."""
+"""Run the generated matrix-vector product with its bias and activation."""
 function matmul!(ctx, ::MMGemvPlan, out, A, B, bias, epi; gemm=NamedTuple())
-    Mantle.gemv!(out, B, transpose(A); bias, epilogue = epi)
-    return out
+    return generated_matmul!(out, A, B, bias, epi)
 end
 
 """`LinearAlgebra.mul!`, which is Lava's scalar kernel — always available."""
@@ -364,69 +351,18 @@ function matmul!(ctx, ::Decline, out, A, B, bias, epi; gemm=NamedTuple())
 end
 
 
-"""
-    mm_coopmat_plan(dev, out, A, B) -> MMCoopMatPlan | Decline
-
-Whether `matmul!` can take the tensor-core path.
-
-`Lava.mul!` has its own cooperative-matrix path but only for an fp32
-destination, and under autocast every `addmm` in this model writes fp16 — so
-without this the graph's 48 matmuls all landed on the scalar kernel. The
-accumulate-and-convert is done here rather than there because the bias add
-belongs in the same epilogue and `mul!` has no bias.
-
-`N` is padded internally; `M` and `K` are the operands' own extents and are
-required to land on the tile.
-
-**The padding target is the staged kernel's block, not the tile** — see
-`Mantle.gemm_padn`. Rounding to `dev.tile` is enough to make the cooperative-matrix
-*instruction* legal and not enough to make the fast kernel applicable, and the
-difference is a factor of several: Whisper's 1500 tokens round to 1504, which no
-tiling's 64- or 128-wide block divides, so every one of its 160 matmuls ran on
-the register-blocked kernel. Rounding to 1536 costs 2.4% more arithmetic.
-
-**Which block, though, and `gemm_padn` takes the smallest.** Measured on this
-device at `M = 65536, K = 2592`, sweeping the column count alone:
-
-    N        16    32    48    64    96   128   144   160   192   256   288   384
-    TFLOP/s 0.83  2.28  0.70  8.09  1.24 16.40  0.47  1.26  9.32 16.15  1.27 17.29
-
-The 128-wide tiling is about 1.85x the 64-wide one PER COLUMN, so the least
-padding is not the fastest padding: `N = 288` pads to 320 at 9.32 where 384
-would run at 17.29, which is 12.97 against 8.39 for the columns that are real.
-`conv_coopmat_plan` scores by tile width for exactly this reason — see
-[`convcoutpad`](@ref) — and this path does not, because reaching 384 needs more
-slack than `GEMM_PAD_SLACK` allows and that constant is tuned across models this
-repository cannot measure in one session. What is here is the measurement, not
-the change.
-"""
+"""Check whether dense FP16 operands qualify for a 16-wide matrix tile."""
 mm_coopmat_plan(dev::M.DeviceCaps, out, A, B) =
     mm_coopmat_plan(dev, typeof(out), typeof(A), typeof(B), size(A), size(B))
 
 function mm_coopmat_plan(dev::M.DeviceCaps, ::Type{Tout}, ::Type{Ta}, ::Type{Tb},
                          sa::Dims, sb::Dims) where {Tout,Ta,Tb}
     densematrix(Float16, Ta) && densematrix(Float16, Tb) || return Decline(:operands)
-    # A MATRIX-VECTOR PRODUCT IS NOT A TENSOR-CORE SHAPE. One column of `B` has
-    # no reuse to amortise a 16-wide tile over, and `gemm_padn` rounds `N = 1` up
-    # to the staged kernel's block, so the cooperative-matrix path does the whole
-    # product at the block's width and throws away all but one column.
-    #
-    # This is the entire autoregressive decode path: under fp16 the operands
-    # satisfy every test above, and `mm_gemv_plan` below asks for fp32, so
-    # nothing else catches them. On K2 Horizon
-    # 32B's 449 decode GEMVs it cost **733 ms per token against 380** for
-    # `mul!`'s split-K GEMV, which is bandwidth-bound and the right kernel here.
+    # A single column uses the generated GEMV.
     sb[2] == 1 && return Decline(:notmatrix)
-    # BEFORE the extent test, which divides by `dev.tile`. A device with no
-    # matrix hardware reports no tile, and the extent test would then throw a
-    # DivideError instead of declining.
-    #
-    # `coopmatkernels` and not `dev.coopmat`, for the reason given there: this plan
-    # is a promise to call `coopmat_gemm_shape`, which exists only where the
-    # staged kernels do.
     coopmatkernels(dev) || return Decline(:nocoopmat)
     sa[1] % dev.tile == 0 && sa[2] % dev.tile == 0 || return Decline(:extent)
-    MMCoopMatPlan(Mantle.gemm_padn(sa[1], sb[2], sa[2]; tile = dev.tile), dev.tile)
+    MMCoopMatPlan(sb[2], dev.tile)
 end
 
 """Copy `B` into the leading `N` columns of a `K x NP` scratch, zeroing the rest."""
@@ -485,44 +421,8 @@ end
 # output differ by at most 0.5 ulp of fp16. Maximum error against a Float64
 # reference is the same to four significant figures on every shape.
 
-function matmul_coopmat!(ctx, out, plan::MMCoopMatPlan, A, B, bias, epi;
-                         gemm=NamedTuple())
-    M, K = size(A)
-    N = size(B, 2)
-    NP = plan.NP
-    backend = ctx.backend
-
-    Bp = B
-    if NP != N
-        Bp = scratch!(ctx, Float16, K, NP)
-        harnesslaunch!(backend, padcols_kernel!, Bp, B, Val(K), N; ndrange = (K, NP))
-    end
-    blk_split = Mantle.coopmat_gemm_shape(M, NP, K)
-    splitk = blk_split[2]
-    # Nothing to reduce: the GEMM can start its accumulators from the bias and
-    # convert to `out`'s type as it stores, so there is no fp32 scratch and no
-    # second pass. `mm_epilogue_kernel!` was 23% of matmul time on exactly these
-    # shapes — `splitk == 1` for every one an encoder runs — and all it did was
-    # read `M x N` fp32 back and write fp16.
-    #
-    # A padded `N` does not force the epilogue back. The destination is
-    # column-major, so **columns 1..N of an `M x NP` buffer are its first `M*N`
-    # elements, contiguously** — the GEMM can write the padded width into scratch
-    # of `out`'s own type and the discard is a linear copy, not a gather. Against
-    # the fp32 route that is 11.6 MB of traffic instead of 19.6 on Whisper's
-    # attention shape and 46 instead of 78 on its `fc1`, and the bias and the
-    # activation stay fused in the GEMM's store where the unpadded path has them.
-    if splitk == 1
-        dst = NP == N ? out : scratch!(ctx, eltype(out), M, NP)
-        Mantle.coopmat_gemm!(dst, A, Bp, M, NP, K; blk_split, bias, epilogue = epi, gemm...)
-        NP == N || copyto!(out, 1, dst, 1, M * N)
-        return out
-    end
-    C = scratch!(ctx, Float32, M, NP, max(splitk, 1))
-    Mantle.coopmat_gemm!(C, A, Bp, M, NP, K; blk_split, partials = C, reduce = false, gemm...)
-    harnesslaunch!(backend, mm_epilogue_kernel!, out, C, bias, epi, Val(M), Val(splitk), M * NP, M * N;
-                                 ndrange = M * N)
-    out
+function matmul_coopmat!(ctx, out, plan::MMCoopMatPlan, A, B, bias, epi; gemm=NamedTuple())
+    return generated_matmul!(out, A, B, bias, epi)
 end
 
 """
@@ -621,40 +521,14 @@ for a model run and not for the dispatch count.
 @inline function planewise_worth(caps, out, A, B, dense::Bool)
     size(out, 3) == 1 && return true
     M, N = size(out, 1), size(out, 2)
-    (M >= Mantle.SGEMM_BM && N >= Mantle.SGEMM_BN) || return false
+    # Small planes are cheaper in one batched launch.
+    M >= 64 && N >= 64 || return false
     t = caps.tile
-    # A plane of a DENSE fp16 operand is a `LavaArray{T,2}`, so the parent type
-    # settles this without building the view — the views are not free at this
-    # call rate.
-    if caps.coopmat && eltype(A) === Float16 && eltype(B) === Float16 && dense &&
-       size(A, 1) % t == 0 && size(A, 2) % t == 0
+    if coopmatkernels(caps) && eltype(A) === Float16 && eltype(B) === Float16 &&
+       dense && size(A, 1) % t == 0 && size(A, 2) % t == 0
         return true
     end
-    # ── The tile-count clause applies to BOTH dtypes.
-    #
-    # NOT `eltype(out) === Float32 || return false`: an fp16 plane that misses
-    # the branch above still has somewhere to go per-plane, because `matmul!`
-    # pads a plane onto a real kernel, where the flat `mm3` it falls back to
-    # instead is roughly a 1 TF/s path.
-    #
-    # It cost Depth Anything's autocast export a factor of **3.75 end to end**,
-    # invisibly, because every extent it has is 1370 (37x37 patches + cls) and
-    # 1370 % 16 = 10. Measured on its own `QK^T`, (1370,64,6) x (64,1370,6):
-    #
-    #     fp16 via mm3        1.440 ms   1.00 TF/s     <- what this line caused
-    #     fp32 planewise      0.400      3.60
-    #     fp16 planewise      0.209      7.29
-    #
-    # So the fp16 arm was 3.6x SLOWER than the fp32 one for a dtype that should
-    # win, which is what made the whole export look like a dead end.
-    #
-    # MatAnyone — the model the clause below was added to protect, whose 16x32
-    # fp16 planes lose 14.5% when routed per plane — is unaffected: those planes
-    # are already rejected by the `M >= SGEMM_BM && N >= SGEMM_BN` test above,
-    # which is dtype-independent and fires first.
-    tm, tn = cld(M, Mantle.SGEMM_BM), cld(N, Mantle.SGEMM_BN)
-    return tm * tn >= Mantle.SGEMM_MINTILES &&
-           (tm * Mantle.SGEMM_BM) * (tn * Mantle.SGEMM_BN) <= Mantle.SGEMM_MAXWASTE * M * N
+    return cld(M, 64) * cld(N, 64) >= 16
 end
 
 """
@@ -809,7 +683,7 @@ function bmm_nsplit_reduce!(C, P, S::Int32,
     return nothing
 end
 
-# Threads to aim for, as in `Mantle.gemv_split`. A `Ref` because the split's cost is
+# Target launch width. A `Ref` because the split's cost is
 # not only the launch width: each extra split writes another `M x N x batch` plane
 # of fp32 partials, and on the decode attention those planes are as large as the
 # operand being read, so the best value has to be measured rather than reasoned.

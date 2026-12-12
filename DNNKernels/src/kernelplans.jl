@@ -34,65 +34,8 @@ struct Decline
     reason::Symbol
 end
 
-"""
-    coopmatkernels(dev::M.DeviceCaps) -> Bool
-
-Whether a kernel in this tree may use Mantle's **cooperative-matrix intrinsics**
-on this device, and whether Mantle's own staged cooperative-matrix GEMM
-(`coopmat_gemm_shape`, `coopmat_gemm_dispatch!`, the `GEMM_TILINGS` table behind
-them) exists for it.
-
-One predicate for both, because they are one requirement. `coopmat_load` lowers
-to an `llvmcall` whose external symbol is `_lava_coopmat_load_f16_16x16_a`: the
-shape is in the NAME. Every kernel here that multiplies matrices — the staged
-GEMM, `conv_coopmat`, `flashcm`, `coopmat_sdpa` — is emitted against that one
-instruction.
-
-NOT `dev.coopmat`. That flag is a fact about the *hardware*, and `DeviceCaps`
-says so in its own words: it is "a floor, not a promise about every operation …
-a kernel that wants [something narrower] asks separately and carries the
-answer". This is that separate question. A device that multiplies 8x8 matrices
-has cooperative matrices and none of these kernels, and `Mantle.coopmat_load` is
-not merely unavailable there — it is not defined at all, because it is exported
-from the tree that implements it.
-
-The two were the same answer for as long as one backend existed, so the planners
-read `dev.coopmat` and then divided by `dev.tile`. On a device with 8-wide
-matrices that ADMITTED the plan and reached `Mantle.GEMM_TILINGS`, and a
-convolution died with an `UndefVarError` rather than taking the implicit-GEMM
-kernel beside it.
-
-Pinning the tile also closes a hazard Mantle documents from the other side. Its
-`caps` reads `tile` from the driver's shape table precisely because a constant 16
-was wrong: "on a card reporting anything but 16 the kernels strided by 16 and
-read another fragment's registers, and nothing would have crashed." The staged
-kernels are still emitted at one extent, whichever it is. So a device whose best
-square is not that one has no kernel here either, and this says so instead of
-striding.
-
-The second term is Mantle's, and that is the whole of the third question. The
-staged kernels are DEFINED in the tree that implements them, so on a build
-without that tree `Mantle.GEMM_TILINGS` and `Mantle.coopmat_load` are not an
-empty table and an unavailable intrinsic — they are not bindings at all. The
-device alone therefore cannot answer: a hand-built 16-wide `DeviceCaps` admits a
-plan that reaches an undefined name two frames later.
-
-`M.staged_gemm_tile()` is that answer: declared in Mantle's portable code and
-answered by whichever backend tree the build included, so it is askable
-everywhere and `nothing` where there are no kernels. **It replaced
-`isdefined(M, :GEMM_TILINGS)`, which was this package guessing at another
-package's contents by name.** That guess was true,
-and for the right reason, and it would have stayed true through a rename, a
-split of the table, or a second backend whose kernels are 8 wide — silently
-admitting plans in the last case. A capability is the provider's to state.
-
-Taking the TILE rather than a `Bool` also removes the copy of `16` this file had
-to keep in order to compare against `dev.tile` at all. Asked once per plan.
-"""
-function coopmatkernels(dev::M.DeviceCaps)
-    tile = M.staged_gemm_tile()
-    return dev.coopmat && tile !== nothing && dev.tile == tile
-end
+"""Whether the device supports the 16-wide tiles used by DNNKernels' matrix kernels."""
+coopmatkernels(dev::M.DeviceCaps) = dev.coopmat && dev.tile == M.GEMM_TILE
 
 """
     FlashCMPlan
@@ -508,34 +451,6 @@ struct MMKQuantPlan end
 struct MMConvRotInt8Plan end
 
 """
-    ConvCoopMatPlan
-
-The tensor-core convolution: whether it applies, and the shape it runs at.
-
-THREE extents are padded and each for its own reason. `CRSP` pads the reduction
-so the staged GEMM has a `bk` that divides it. `CoutP` pads the output channels
-onto a column tile, because the GEMM's rate falls off a cliff without one — see
-[`convcoutpad`](@ref). `rows` is not padding at all: it is how many pixels one
-im2col chunk covers, which is what lets a convolution whose whole im2col matrix
-would be gigabytes run on the tensor cores anyway.
-
-`gather` chooses between the two ways of producing the GEMM's A operand: write
-the im2col matrix to memory, or compute each element where the GEMM reads it.
-See [`ConvGather`](@ref) for what that is worth and when.
-"""
-struct ConvCoopMatPlan
-    CRS::Int         # the weight's own reduction extent
-    CRSP::Int        # …padded onto the tile
-    Cout::Int        # the weight's own output channels
-    CoutP::Int       # …padded onto a column tile the staged GEMM has
-    NPQ::Int
-    rows::Int        # pixels per chunk; `NPQ` when it fits at once
-    # The gathering kernel's tiling when the GEMM reads the image itself instead
-    # of a materialised im2col, `nothing` when it does not.
-    gathertiling::Union{Nothing,NTuple{6,Int}}
-end
-
-"""
     StridedOperand{T,N,P}
 
 A declared view as `(root, offset, strides)` rather than as storage of its own.
@@ -543,7 +458,7 @@ A declared view as `(root, offset, strides)` rather than as storage of its own.
 A kernel that takes each operand as a base plus per-axis strides reads a permuted
 or sliced view IN PLACE. `attn_flash_cm!` is written that way — see the operand
 paragraph in [`flashcm_plan`](@ref), which records what materialising k and v
-instead cost — and so is `coopmat_gemm!` through `gemmstrides`.
+instead cost — and so is MantleBLAS through `gemmstrides`.
 
 `Mantle.ResourceView` cannot express this: it is `(parent, dims, offset)`, so it
 names a contiguous window and nothing else. This is the strided form, and it is

@@ -85,13 +85,11 @@ function staged_prompt_mma!(g, out, w, x, grids, m, n; name)
         (128 * (padded ÷ 16), k ÷ 32); group=(128,1), name=name*".unpack")
     Mantle.dispatch!(g, split_prompt_input!, (bh, bl, x), 128cld(k*n,128);
                     group=128, name=name*".pack")
-    blk_split = Mantle.coopmat_gemm_shape(padded,n,k; cores=max(1,Mantle.caps(g.dev).cores))
-    partials = blk_split[2] == 1 ? nothing : tile(Float32,padded,n,blk_split[2])
     # Accumulate in Float32. Keep the two first-order terms of the split
     # product. The residual-by-residual term is second order in FP16 rounding.
-    Mantle.coopmat_gemm_dispatch!(g, high, ah, bh, padded,n,k; blk_split, partials, name)
-    Mantle.coopmat_gemm_dispatch!(g, left, al, bh, padded,n,k; blk_split, partials, name=name*".left")
-    Mantle.coopmat_gemm_dispatch!(g, right, ah, bl, padded,n,k; blk_split, partials, name=name*".right")
+    DK.MantleBLAS.gemm_dispatch!(g, high, ah, bh; name)
+    DK.MantleBLAS.gemm_dispatch!(g, left, al, bh; name=name*".left")
+    DK.MantleBLAS.gemm_dispatch!(g, right, ah, bl; name=name*".right")
     Mantle.dispatch!(g, finish_prompt_product!, (out, high, left, right, Int32(m), Int32(padded)),
                      128cld(m*n,128); group=128, name=name*".sum")
     return nothing

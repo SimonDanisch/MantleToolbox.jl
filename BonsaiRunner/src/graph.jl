@@ -6,7 +6,8 @@ const BonsaiGraph = DNNKernels.SemanticGraph
 _transient(g::Mantle.Graph,T,dims)=Mantle.Transient.Buffer(g,T,dims)
 _transient(g::BonsaiGraph,T,dims)=_transient(g.mantle,T,dims)
 _native_gemm!(g::Mantle.Graph,out,w,x;kw...)=Mantle.native_gemm_dispatch!(g.dev,g,out,w,x;kw...)
-_coop_gemm!(g::Mantle.Graph,args...;kw...)=Mantle.coopmat_gemm_dispatch!(g,args...;kw...)
+_coop_gemm!(g::Mantle.Graph, out, w, x; name) =
+    DNNKernels.MantleBLAS.gemm_dispatch!(g, out, w, x; name)
 _recordneural(g::Mantle.Graph;kw...)=Mantle.record!(Mantle.Plan(g;kw...))
 _recordneural(g::BonsaiGraph;kw...)=_recordneural(DNNKernels.emitsemantic!(g).mantle;kw...)
 
@@ -102,12 +103,12 @@ function DNNKernels.emitop!(ctx::DNNKernels.EmitCtx,op::DNNKernels.Op,::Val{Symb
     out,w,x=DNNKernels.semanticargument(ctx,op,op.attrs["arguments"])
     _native_gemm!(ctx.g,out,w,x;name=op.attrs["label"])===nothing && error("Native product lowering refused")
 end
-function _coop_gemm!(g::BonsaiGraph,out,w,x,m,n,k;name,blk_split)
+function _coop_gemm!(g::BonsaiGraph, out, w, x; name)
     DNNKernels.semanticop!(g,"bonsai.cooperative_product",(out,w,x);
-        attrs=Dict{String,Any}("m"=>m,"n"=>n,"k"=>k,"split"=>blk_split,"label"=>String(name)))
+        attrs=Dict{String,Any}("label" => String(name)))
     out
 end
 function DNNKernels.emitop!(ctx::DNNKernels.EmitCtx,op::DNNKernels.Op,::Val{Symbol("bonsai.cooperative_product")})
     out,w,x=DNNKernels.semanticargument(ctx,op,op.attrs["arguments"]);a=op.attrs
-    _coop_gemm!(ctx.g,out,w,x,a["m"],a["n"],a["k"];name=a["label"],blk_split=a["split"])
+    _coop_gemm!(ctx.g, out, w, x; name=a["label"])
 end

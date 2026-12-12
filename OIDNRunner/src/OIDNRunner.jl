@@ -66,12 +66,7 @@ function OIDNDenoiser(directory::AbstractString = modeldir(); backend = preferre
     T in (Float16, Float32) || throw(ArgumentError("precision must be :auto, Float16 or Float32"))
     return OIDNDenoiser(abspath(directory), backend, Dict{Symbol, Any}(), tilesize, T, fuseconv, Dict{Symbol, Any}(), Dict{Symbol, Any}(), ReentrantLock())
 end
-if isdefined(Mantle, :accstore!)
-    include("fusedconv.jl")
-else
-    # The Vulkan matrix-store hook does not exist on a Metal-only installation.
-    fusedgraph(g) = g
-end
+include("fusedconv.jl")
 include("unet.jl")
 include("unetgraph.jl")
 include("gpupipeline.jl")

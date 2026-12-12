@@ -30,10 +30,9 @@ function decoderdispatch!(g::SparseDecoderGraph,k,args,n;name)
 end
 
 function decoderproduct!(mode,g::SparseDecoderGraph,C,w,B,M,N,K;name)
-    s=planes(mode,M,N,K)
     DNNKernels.semanticop!(g,"trellis.partial_matmul",(C,w,B);
-        attrs=Dict{String,Any}("m"=>M,"n"=>N,"k"=>K,"planes"=>s,"label"=>String(name)))
-    s
+        attrs=Dict{String,Any}("m"=>M,"n"=>N,"k"=>K,"planes"=>1,"label"=>String(name)))
+    return 1
 end
 
 function DNNKernels.emitop!(ctx::DNNKernels.EmitCtx,op::DNNKernels.Op,

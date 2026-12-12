@@ -192,9 +192,8 @@ end
 
 @testset "1x1 convolution routes according to GEMM support" begin
     dev = MC.Device()
-    caps = MC.caps(dev)
     native = MC.native_gemm_available(dev, Float16, Float16, Float16)
-    staged = DK.coopmatkernels(caps)
+    generated = !MC.runscalls(dev)
     # `N = 2` is here for the per-plane loop: `(W, H, Cout, N)` puts the batch
     # outermost, so one reshape over all of it would interleave the planes.
     #
@@ -211,11 +210,11 @@ end
         got, kernels, calls = onebyoneplan(dev, hx, hw, hb, (Wi, Wi, Cout, N); act)
         ref = onebyoneref(hx, hw, hb, act)
         implicit = any(==("conv2d_igemm_ki!"), kernels)
-        if native || (staged && iszero(Wi^2 % caps.tile) && iszero(Cin % caps.tile))
+        if native || generated
             @test !implicit
             @test any(k -> occursin(r"gemm"i, k), kernels) ||
                   any(c -> occursin(r"gemm"i, c), calls)
-        elseif !staged
+        else
             @test implicit
         end
         @test maximum(abs, Float32.(got) .- ref) / maximum(abs, ref) < 5e-3
@@ -239,38 +238,6 @@ end
         # it; refuse rather than assume.
         @test !DK.onebyone(w11, (1,1), (0,0), (2,2), 1)
         w11 = w33 = nothing; GC.gc()
-    end
-
-    @testset "the reduction-axis pad is refused when the waste is large" begin
-        if !DK.coopmatkernels(DK.caps(back))
-            # This policy belongs to the staged cooperative-matrix lowering. A device
-            # without it, as Metal's 1x1 path above, uses its native GEMM directly.
-            @test_skip DK.coopmatkernels(DK.caps(back))
-        else
-        # `CRS = Cin*KH*KW` is the weight's own extent. A concatenated scalar
-        # channel gives MatAnyone `Cin = 17`, which would round to 32 and pay 88%
-        # waste to reach the tensor cores; `crspad` is where that line sits.
-        dev = DK.caps(back)
-        x = KA.allocate(back, Float16, 32, 32, 17, 1); fill!(x, Float16(0.1))
-        w = KA.allocate(back, Float16, 1, 1, 17, 32); fill!(w, Float16(0.1))
-        o = KA.allocate(back, Float16, 32, 32, 32, 1); fill!(o, Float16(0))
-        # A keyword, not a global flipped and restored: the second call simply
-        # asks a different question, and a failing `@test` between them can no
-        # longer leave the policy changed for everything after.
-        @test DK.conv_coopmat_plan(dev, o, x, w).reason === :crswaste   # 17 -> 32
-        @test DK.conv_coopmat_plan(dev, o, x, w; crspad = 2.0) isa
-              DK.ConvCoopMatPlan                            # ...only by policy
-        # 1.0 admits nothing off the tile at all. SAM 2's
-        # stem is `7x7x3`, `CRS = 147`, and padding it to 160 took it from 2.800
-        # to 1.147 ms.
-        w2 = KA.allocate(back, Float16, 7, 7, 3, 144); fill!(w2, Float16(0.1))
-        x2 = KA.allocate(back, Float16, 256, 256, 3, 1); fill!(x2, Float16(0.1))
-        o2 = KA.allocate(back, Float16, 64, 64, 144, 1); fill!(o2, Float16(0))
-        @test DK.conv_coopmat_plan(dev, o2, x2, w2) isa DK.ConvCoopMatPlan
-        @test DK.conv_coopmat_plan(dev, o2, x2, w2; crspad = 1.0).reason ===
-              :crswaste
-        x = w = o = w2 = x2 = o2 = nothing; GC.gc()
-        end
     end
 
     @testset "the overlapping transposed decomposition, as a predicate" begin

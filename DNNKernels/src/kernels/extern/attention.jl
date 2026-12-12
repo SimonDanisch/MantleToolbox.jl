@@ -779,7 +779,6 @@ function sdpa_coopmat!(ctx, out, plan::CoopMatSDPAPlan, q, k, v, scale)
     E, Lq, H, B = size(q)
     Lk = size(k, 2)
     EP = plan.EP
-    NB = plan.nbatch
     # k and v are needed whole (the softmax reduces over keys); only q is chunked.
     kp = scratch!(ctx, Float16, EP, Lk, H, B)
     vT = scratch!(ctx, Float16, Lk, EP, H, B)
@@ -796,9 +795,13 @@ function sdpa_coopmat!(ctx, out, plan::CoopMatSDPAPlan, q, k, v, scale)
     for q0 in 0:CH:(Lq - 1)
         n = min(CH, Lq - q0)
         launch!(ctx, toLEpadchunk, qc, q, E, q0, Lq)
-        Mantle.coopmat_gemm!(S, qc, kp, CH, Lk, EP; nbatch = NB)
+        scores = Mantle.Graph(Mantle.Device(backend))
+        MantleBLAS.batched_gemm_dispatch!(scores, S, qc, kp; name="attention.scores")
+        Mantle.runonce!(scores)
         attnsoftmax!(ctx, sums, P, S, scale)
-        Mantle.coopmat_gemm!(O, P, vT, CH, EP, Lk; nbatch = NB)
+        apply = Mantle.Graph(Mantle.Device(backend))
+        MantleBLAS.batched_gemm_dispatch!(apply, O, P, vT; name="attention.apply")
+        Mantle.runonce!(apply)
         # `fromLEpad` unchanged: `launch!` indexes the VIEW, so its `l` already
         # starts at 1 for this chunk and no offset belongs in the kernel.
         launch!(ctx, fromLEpad, view(out, :, (q0 + 1):(q0 + n), :, :), O, sums)

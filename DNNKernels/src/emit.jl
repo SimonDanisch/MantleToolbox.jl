@@ -4818,12 +4818,8 @@ int8 product that pads to `NP` reads it instead of copying `B` into a new one.
 The operands are already swapped by the caller: torch's `a * b` is `b * a` in the
 reversed layout, which is what `runop!` passed `matmul!` too.
 
-`mmplan` decides which path from TYPES and SHAPES — the same function an
-immediate `matmul!` asks, so a declared product and an immediate one cannot take
-different kernels. Only the cooperative-matrix path is declared here; every other
-plan REFUSES by name rather than being written untested. A refusal names the
-plan and the shape, which is what tells the next person which one to port and
-what to check it against.
+Dense products use the device's GEMM or MantleBLAS. Packed weights retain their
+format-specific paths.
 """
 function gemm!(emitctx::EmitCtx, op::Op, out, A, B; bias = nothing, epi = identity,
                padded = nothing, smallbatch = true, prepared = nothing)
@@ -4846,11 +4842,7 @@ function gemm!(emitctx::EmitCtx, op::Op, out, A, B; bias = nothing, epi = identi
     nativebias = bias !== nothing && biasfoldable(bias, size(out, 1)) ? bias : nothing
     native = M.native_gemm_dispatch!(dev, emitctx.g, out, A, B;
                                      bias = nativebias, epilogue = epi, name = op.id)
-    if native === nothing && M.syncbackend(dev) isa M.VulkanAPI &&
-       all((out, A, B)) do x
-           eltype(x) <: Union{Float16,Float32} && applicable(MantleBLAS.gemmstrides, x) &&
-               MantleBLAS.gemmstrides(x) !== nothing
-       end
+    if native === nothing && !M.runscalls(dev) && all(generated_gemm_operand, (out, A, B))
         fused_activation = bias === nothing || nativebias !== nothing
         MantleBLAS.gemm_dispatch!(emitctx.g, out, A, B; name=op.id, bias=nativebias,
                                  epi=fused_activation ? epi : identity)
@@ -4873,62 +4865,13 @@ function gemm!(emitctx::EmitCtx, op::Op, out, A, B; bias = nothing, epi = identi
             (bcstrides(od, od),), epi; name = "$(op.id).act")
         return out
     end
-    # `Core.Typeof` of the OPERAND, not `devicetype`: what the plan asks is
-    # whether the operand is a dense rank-2 matrix of a given element type, which
-    # is a property of the operand and which `densematrix` answers for a resource
-    # and for an array alike. `devicetype` answers what the kernel RECEIVES,
-    # which is a different question and a different type family.
-    plan = mmplan(caps, Core.Typeof(out), Core.Typeof(A), Core.Typeof(B),
-                  size(out), size(A), size(B), biasfoldable(bias, size(A, 1)))
-    # A callable library GEMM wins when there is no activation to fuse. Bias
-    # alone does not save enough traffic to offset the portable kernel here;
-    # retain cooperative matrices for GELU and other non-identity epilogues.
-    # `runscalls` makes this backend-independent: command-buffer backends keep
-    # the declared kernel, while any backend able to record its library call
-    # may take the tuned implementation.
-    plan isa MMCoopMatPlan && library_gemm_preferred(dev, epi) &&
-        (plan = Decline(:library_faster))
+    plan = packed_matmul_plan(typeof(A))
     if plan isa Decline
-        # A backend whose run path can hold a library call should use the
-        # ecosystem's own dense GEMM. This is deliberately capability-based,
-        # not a ROCm branch: on ROCm the resolved resources are `ROCArray`s and
-        # `mul!` reaches rocBLAS; a walking host graph reaches BLAS; a recorded
-        # command-buffer backend answers `false` and takes the declared kernel
-        # below. Mantle owns the call mechanism and its access declaration.
         if M.runscalls(dev)
             M.dispatch!(emitctx.g, mul!, (out, A, B); name = op.id)
-            od = size(out)
-            if bias !== nothing
-                if biasfoldable(bias, size(out, 1))
-                    M.dispatch!(emitctx.g, rowbias!,
-                                (out, bias, length(out), Val(size(out, 1))),
-                                length(out); name = "$(op.id).bias")
-                else
-                    ewdispatch!(emitctx, out, od, (out, bias),
-                        (bcstrides(od, od), bcstrides(od, size(bias))), +;
-                        name = "$(op.id).bias")
-                end
-            end
-            epi === identity || ewdispatch!(emitctx, out, od, (out,),
-                (bcstrides(od, od),), epi; name = "$(op.id).act")
-            return out
+        else
+            M.array_mul_dispatch!(emitctx.g, out, A, B, one(eltype(out)), zero(eltype(out)); name = op.id)
         end
-        # Mantle's own scalar GEMM, and NOT a library call: `mul!` on a device
-        # array is this backend's kernel, so it is declared like any other
-        # dispatch. `astranspose` is not applied because it is the identity for
-        # anything but a `PermutedDimsArray`, and a declared resource is never
-        # one — `hoistpermutes` resolved those at build.
-        Mm, N, K = size(out, 1), size(out, 2), size(A, 2)
-        # The split-K GEMV's planes, declared rather than allocated.
-        S = N == 1 ? M.gemv_split(out, A, B, Mm, K) : 1
-        parts = S > 1 ? scratch(emitctx, Float32, Mm, 1, S) : nothing
-        M.scalar_gemm_dispatch!(emitctx.g, out, A, B, Mm, N, K,
-                                one(eltype(out)), zero(eltype(out));
-                                name = op.id, partials = parts)
-        # The scalar path has no epilogue to fold into, so the bias and the
-        # activation are passes here — the same ones the graph would have run as
-        # their own ops. Folding is an optimisation on the tensor-core path,
-        # never a correctness requirement.
         od = size(out)
         if bias !== nothing
             if biasfoldable(bias, size(out, 1))
@@ -4943,16 +4886,6 @@ function gemm!(emitctx::EmitCtx, op::Op, out, A, B; bias = nothing, epi = identi
         end
         epi === identity || ewdispatch!(emitctx, out, od, (out,),
             (bcstrides(od, od),), epi; name = "$(op.id).act")
-        return out
-    end
-    if plan isa MMGemvPlan
-        # The matrix-VECTOR product: one pass with the bias and the epilogue in
-        # its store. `A` is the `(M, K)` matrix and `B` its single column, which
-        # is why the immediate path spells this `gemv!(out, B, transpose(A))` --
-        # the `Transpose` is that call's dispatch between the two layouts, and a
-        # declaration names the layout instead.
-        M.gemv_dispatch!(emitctx.g, out, B, A, size(A, 1), size(A, 2);
-                         bias, epilogue = epi, name = op.id)
         return out
     end
     if plan isa MMConvRotInt8Plan
@@ -5118,8 +5051,8 @@ function gemm!(emitctx::EmitCtx, op::Op, out, A, B; bias = nothing, epi = identi
         # A wide browser prompt gets more reuse from the tiled GEMM than
         # from rereading the packed weights for every eight prompt columns.
         tiled_webgpu = prepared === nothing && N >= 32 && M.syncbackend(dev) isa M.WebGPUAPI &&
-                       M.staged_gemm_depth(caps) > 0 &&
-                       cld(Mm, M.SGEMM_BM) * cld(N, M.SGEMM_BN) >= M.SGEMM_MINTILES
+                       caps.workgrouplimit >= 256 &&
+                       caps.sharedbudget >= 2 * 32 * 65 * sizeof(Float16)
         if prepared === nothing && (tiled_webgpu || 3 <= N <= 16) &&
            M.syncbackend(dev) isa M.WebGPUAPI &&
            A isa Q4KMatrix && Mm >= 512 && isdefined(M, :webgpu_shader_source) &&
@@ -5163,73 +5096,7 @@ function gemm!(emitctx::EmitCtx, op::Op, out, A, B; bias = nothing, epi = identi
                     Mm * (K ÷ QK_K) * 8; group = 256, name = "$(op.id).dequant")
         return gemm!(emitctx, op, out, W, B; bias, epi)
     end
-    plan isa MMCoopMatPlan || error(
-        "DNNKernels: `$(op.aten)` (op $(op.id)) is $(size(A)) * $(size(B)) into " *
-        "$(size(out)) and `mmplan` chose $(plan), which has no declared form " *
-        "yet. `MMCoopMatPlan`, `MMGemvPlan`, `MMConvRotInt8Plan`, `MMInt8Plan`, `MMKQuantPlan` and `Decline` are " *
-        "ported. Port the plan rather than widening this branch.")
-    Mm, K = size(A)
-    N = size(B, 2)
-    NP = plan.NP
-    # `N` padded up to the kernel's block: `B` is copied into the leading columns
-    # of a `K x NP` scratch and the rest zeroed. A declared transient, so the
-    # placer aliases it against the whole graph — `Workspace` could only ever
-    # reuse it within this one op.
-    Bp = B
-    if NP != N
-        Bp = scratch(emitctx, Float16, K, NP)
-        M.dispatch!(emitctx.g, padcols_kernel!, (Bp, B, Val(K), N), (K, NP);
-                    name = "$(op.id).padB")
-    end
-    blk_split = M.coopmat_gemm_shape(Mm, NP, K)
-    splitk = blk_split[2]
-    # Both kernels below take a bias as one value per ROW, broadcast across the
-    # columns: Mantle's `accinit` loads it with column stride 0, and
-    # `mm_epilogue_kernel!` reads `bias[i]`. Any other bias, such as the whole
-    # `(M, N)` residual `residualgemm!` hands over, would contribute its first
-    # column to every column. It is added after the product instead, with the
-    # activation after it, as the K-quant branch above does.
-    inbias = bias !== nothing && biasfoldable(bias, Mm)
-    kbias = inbias ? bias : nothing
-    kepi = inbias || bias === nothing ? epi : identity
-    if splitk == 1
-        # Nothing to reduce: the GEMM starts its accumulators from the bias and
-        # converts to `out`'s type as it stores, so there is no fp32 scratch and
-        # no second pass. A padded `N` does not force one back either — the
-        # destination is column-major, so columns 1..N of an `Mm x NP` buffer are
-        # its first `Mm*N` elements contiguously, and the discard is a linear
-        # copy rather than a gather.
-        dst = NP == N ? out : scratch(emitctx, eltype(out), Mm, NP)
-        M.coopmat_gemm_dispatch!(emitctx.g, dst, A, Bp, Mm, NP, K;
-                                 blk_split, bias = kbias, epilogue = kepi, name = op.id)
-        # Columns 1..N of the padded buffer ARE its first `Mm*N` elements, so
-        # the discard is a linear copy between two views of that shape rather
-        # than a gather. `ew!` with `identity` and not `Mantle.copy!`: that pass
-        # records `vkCmdCopyImageToBuffer` and wants an image attachment, and a
-        # transfer command is not something the access walk can read off a
-        # kernel body. A dispatch is.
-        if NP != N
-            od = size(out)
-            src = M.viewof(dst, od)
-            ewdispatch!(emitctx, out, od, (src,), (bcstrides(od, od),), identity;
-                        name = "$(op.id).unpad")
-        end
-    else
-        C = scratch(emitctx, Float32, Mm, NP, max(splitk, 1))
-        M.coopmat_gemm_dispatch!(emitctx.g, C, A, Bp, Mm, NP, K;
-                                 blk_split, partials = C, reduce = false, name = op.id)
-        M.dispatch!(emitctx.g, mm_epilogue_kernel!,
-                    (out, C, kbias, kepi, Val(Mm), Val(splitk), Mm * NP, Mm * N),
-                    Mm * N; name = "$(op.id).epilogue")
-    end
-    if bias !== nothing && !inbias
-        od = size(out)
-        ewdispatch!(emitctx, out, od, (out, bias),
-            (bcstrides(od, od), bcstrides(od, size(bias))), +; name = "$(op.id).bias")
-        epi === identity || ewdispatch!(emitctx, out, od, (out,),
-            (bcstrides(od, od),), epi; name = "$(op.id).act")
-    end
-    return out
+    error("DNNKernels: unsupported matrix product plan $plan for $(op.id)")
 end
 
 """`aten::mm(a, b)`, which in the reversed layout is `b * a`; plus a residual
@@ -5391,146 +5258,6 @@ planeof(emitctx::EmitCtx, x, i::Integer) =
              offset = (i - 1) * size(x, 1) * size(x, 2))
 
 # ── convolution ──────────────────────────────────────────────────────────────
-
-"""
-A cache-sized im2col can also pay for itself in Float32: a long reduction and
-many output channels amortize its write, and the regular matrix reaches the
-staged scalar GEMM without repeated convolution address arithmetic. The 5-tap
-512→1024, 1120-pixel case measured 1.98→1.53 ms on Ada and 1.03→.69 ms on RDNA3.
-Keep the workspace within 16 MiB and retain the implicit path for narrow layers.
-"""
-function scalarconvworth(out, x, w)
-    eltype(out) === Float32 && eltype(x) === Float32 && eltype(w) === Float32 || return false
-    kw, kh, ci, co = size(w)
-    kw * kh > 1 || return false
-    crs = kw * kh * ci
-    npq = size(out, 1) * size(out, 2) * size(out, 4)
-    co >= 4 * M.SGEMM_BN && npq >= 4 * M.SGEMM_BM && crs >= 16 * M.SGEMM_BK || return false
-    mp = cld(npq, M.SGEMM_BM) * M.SGEMM_BM
-    return M.checkedbytes(Float32, (mp, crs)) <= (16 << 20)
-end
-
-function emitconvscalar!(emitctx::EmitCtx, op::Op, x, w, bias, out, stride, pad, dil, act::Symbol)
-    kw, kh, ci, co = size(w)
-    ow, oh, _, batch = size(out)
-    npq, crs = ow * oh * batch, kw * kh * ci
-    mp = cld(npq, M.SGEMM_BM) * M.SGEMM_BM
-    col = scratch(emitctx, Float32, mp, crs)
-    c = scratch(emitctx, Float32, mp, co)
-    M.dispatch!(emitctx.g, im2col_kernel!,
-        (col, x, Val(mp), Val(2), Val(kw), Val(kh),
-         Val(stride[1]), Val(stride[2]), Val(pad[1]), Val(pad[2]),
-         Val(dil[1]), Val(dil[2]), Val(ow), Val(oh),
-         size(x, 1), size(x, 2), npq, mp * crs, ci, 0), cld(mp * crs, 2);
-        name = "$(op.id).im2col")
-    M.scalar_gemm_dispatch!(emitctx.g, c, col, M.viewof(w, (crs, co)), mp, co, crs, 1f0, 0f0;
-                            name = "$(op.id).gemm")
-    # The product's rows include all batches; restore (W,H,C,N) and fold bias
-    # and activation in this same store, as the tensor-core path does.
-    M.dispatch!(emitctx.g, conv_epilogue_kernel!,
-        (out, c, bias, Val(mp), Val(act), Val(1), Val(batch), ow * oh, co, npq, 0, mp * co),
-        (cld(npq, 256) * 256, co); group = (256, 1), name = "$(op.id).epilogue")
-    return out
-end
-
-"""
-    emitconvcoopmat!(ctx, op, plan, x, w, bias, out, stride, pad, dil, act) -> out
-
-The convolution as im2col plus one cooperative-matrix GEMM: three passes.
-
-A port of `convolution_coopmat!`, which is where the argument for each piece
-lives — why the reduction axis may be padded (`crsextent`), why the weight's pad
-has to be WRITTEN rather than reserved, and why the epilogue reads the partial
-planes instead of a reduced destination.
-
-The three buffers it needs are declared transients rather than workspace: the
-im2col matrix is the largest thing this op asks for (`MP x CRSP` fp16, 20.0 MiB
-for SAM 2's stem) and as a transient the placer aliases it against the whole
-graph instead of it living in an arena that resets per op.
-"""
-function emitconvcoopmat!(emitctx::EmitCtx, op::Op, plan::ConvCoopMatPlan,
-                          x, w, bias, out, stride, pad, dil, act::Symbol)
-    KWk, KHk, Cin, Cout = size(w)
-    Wid, Hei = size(x, 1), size(x, 2)
-    OW, OH, _, N = size(out)
-    NPQ, ROWS = plan.NPQ, plan.rows
-    MP = planmp(plan)
-    CRS, CRSP, CoutP = plan.CRS, plan.CRSP, plan.CoutP
-    # The gathering GEMM reads `x` itself, so there is no im2col to declare.
-    gathering = plan.gathertiling !== nothing
-    col = gathering ? nothing : scratch(emitctx, Float16, MP, CRSP)
-    # The weight as a `(CRS, Cout)` matrix, zero-extended to `CRSP` rows and
-    # `CoutP` columns where the plan padded the reduction axis or the output
-    # channels. Two passes over 21 k elements for the stem, and they are the
-    # reason the pad is sound: a reserved-but-unwritten row would multiply an
-    # arbitrary bit pattern by zero.
-    B = (CRSP == CRS && CoutP == Cout) ? M.viewof(w, (CRS, Cout)) :
-        let wp = scratch(emitctx, Float16, CRSP, CoutP)
-            M.dispatch!(emitctx.g, M.fill_kernel!, (wp, zero(Float16)), length(wp);
-                        name = "$(op.id).wzero")
-            blockcopydispatch!(emitctx, wp, (CRSP, CoutP),
-                               M.viewof(w, (CRS, Cout)), (CRS, Cout), (0, 0);
-                               name = "$(op.id).wpad")
-            wp
-        end
-    # A backend-native matrix kernel can consume the same im2col matrices. On Metal
-    # this is the recordable SIMD-group GEMM, which accumulates directly into fp32 —
-    # so there is no split-K layout to construct and `splitk` is one, but everything
-    # else about the chunked walk below is the same and it stays in the loop.
-    # A gathering plan comes only from `CONV_GATHER_TILINGS` or the staged
-    # table, which exist where there is no native product.
-    native = !gathering && M.native_gemm_available(emitctx.dev, Float16, Float16, Float32)
-    blk_split = native ? (nothing, 1) : M.coopmat_gemm_shape(MP, CoutP, CRSP)
-    splitk = blk_split[2]
-    C = scratch(emitctx, Float32, MP, CoutP, max(splitk, 1))
-    # One chunk of pixels at a time through the same two buffers. `plan.rows` is
-    # `NPQ` whenever the whole matrix fits the budget, and then this is exactly
-    # the three passes it was before.
-    nchunk = cld(NPQ, ROWS)
-    for c in 0:(nchunk - 1)
-        p0 = c * ROWS
-        npqc = min(ROWS, NPQ - p0)
-        sfx = nchunk == 1 ? "" : ".$(c + 1)"
-        if gathering
-            # The GEMM computes each A element from `x` where the im2col kernel
-            # would have written it; `ConvGather` is that address rule.
-            M.coopmat_gemm_dispatch!(emitctx.g, C, x, B, MP, CoutP, CRSP;
-                                     blk_split, partials = C, reduce = false,
-                                     tiling = plan.gathertiling,
-                                     aload = ConvGather(OW, OH, KWk, KHk, stride, pad, dil,
-                                                        Wid, Hei, Cin, npqc, p0),
-                                     name = "$(op.id)$(sfx)")
-        else
-            # `IM2COL_VEC` rows a thread, the same as the immediate path takes —
-            # this is the DECLARED copy of that launch and the two have to agree
-            # on the kernel's signature, not merely on its arguments.
-            vec = MP % IM2COL_VEC == 0 ? IM2COL_VEC : 1
-            M.dispatch!(emitctx.g, im2col_kernel!,
-                        (col, x, Val(MP), Val(vec),
-                         Val(KWk), Val(KHk), Val(stride[1]), Val(stride[2]),
-                         Val(pad[1]), Val(pad[2]), Val(dil[1]), Val(dil[2]),
-                         Val(OW), Val(OH),
-                         Wid, Hei, npqc, MP * CRSP, Cin, p0), cld(MP * CRSP, vec);
-                        name = "$(op.id).im2col$(sfx)")
-            if native
-                M.native_gemm_dispatch!(emitctx.dev, emitctx.g,
-                                        M.viewof(C, (MP, CoutP)), col, B;
-                                        name = "$(op.id).gemm$(sfx)") === nothing &&
-                    error("native GEMM capability changed while declaring $(op.id)")
-            else
-                M.coopmat_gemm_dispatch!(emitctx.g, C, col, B, MP, CoutP, CRSP;
-                                         blk_split, partials = C, reduce = false,
-                                         name = "$(op.id)$(sfx)")
-            end
-        end
-        M.dispatch!(emitctx.g, conv_epilogue_kernel!,
-                    (out, C, bias, Val(MP), Val(act), Val(splitk), Val(N),
-                     OW * OH, Cout, npqc, p0, MP * CoutP),
-                    (cld(npqc, 256) * 256, Cout); group = (256, 1),
-                    name = "$(op.id).epilogue$(sfx)")
-    end
-    return out
-end
 
 """
 A 1-D convolution operand as the 2-D one with a singleton second spatial axis.
@@ -5706,8 +5433,7 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("convolution.default")})
         return convfollowup!(emitctx, op, out, bias, convact, (bias = true, epilogue = false))
     end
 
-    if M.syncbackend(emitctx.dev) isa M.VulkanAPI &&
-       all(a -> eltype(a) <: Union{Float16,Float32}, (out, x, w))
+    if !M.runscalls(emitctx.dev) && all(generated_conv_operand, (out, x, w))
         return MantleBLAS.conv_dispatch!(emitctx.g, out, x, w;
                                        name=op.id, stride=Tuple(stride), pad=Tuple(pad),
                                        dilation=Tuple(dil), bias, epi=convact)
@@ -5723,68 +5449,31 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("convolution.default")})
     caps = M.caps(emitctx.dev)
     cores = caps.cores
 
-    # A 1x1 convolution at unit stride is a GEMM on the input as it already lies
-    # — [`onebyone`](@ref) has the argument and the measurement, and the
-    # immediate path has routed these since before the declared one existed.
-    # SAM 2's encoder has six of them and they were costing 19.0 ms of a 239 ms
-    # encode on the implicit-GEMM kernel below; `convolution_4` alone, 144 -> 256
-    # channels over 256x256, was 11.05 ms against the 0.86 that route measures.
-    #
-    # Gated on the product reaching the tensor cores, which is what makes it a
-    # win: `mmplan` is asked about the reshaped operands exactly as `gemm!` will
-    # ask, so this cannot route a shape the GEMM then declines back to a scalar
-    # kernel that has no reuse. (The immediate path asks `conv_coopmat_plan`,
-    # which wants a `LavaArray` and refuses every declared resource.)
-    #
-    # ONE PLANE AT A TIME. `(W, H, Cout, N)` puts the batch outermost, so
-    # `reshape(out, OW*OH*N, Cout)` interleaves planes; a view per plane is the
-    # same product and is right for any `N`. Every graph here has `N = 1`.
-    if onebyone(w, stride, pad, dil, groups)
+    if onebyone(w, stride, pad, dil, groups) &&
+       M.native_gemm_available(emitctx.dev, eltype(x), eltype(w), T)
         pix = OW * OH
-        native = M.native_gemm_available(emitctx.dev, eltype(x), eltype(w), T)
-        cm = native ? nothing :
-             mmplan(caps, M.ResourceView{T,2,typeof(out)},
-                    M.ResourceView{eltype(x),2,typeof(x)},
-                    M.ResourceView{eltype(w),2,typeof(w)},
-                    (pix, Cout), (pix, Cin), (Cin, Cout), false)
-        if native || cm isa MMCoopMatPlan
-            wm = M.viewof(w, (Cin, Cout))
-            for n in 1:N
-                gemm!(emitctx, op,
-                      M.viewof(out, (pix, Cout); offset = (n - 1) * pix * Cout),
-                      M.viewof(x, (pix, Cin); offset = (n - 1) * pix * Cin), wm)
-            end
-            # The bias is per output CHANNEL, which is per column of `C`, and the
-            # GEMM's own folded bias is per row — see `onebyone`. So it is a pass,
-            # and the activation rides along in the same closure.
-            f = actfn(act)
-            od = size(out)
-            if bias !== nothing
-                bd = ntuple(k -> k == 3 ? length(bias) : 1, length(od))
-                ewdispatch!(emitctx, out, od, (out, bias),
-                            (bcstrides(od, od), bcstrides(od, bd)), biasact(f);
-                            name = "$(op.id).bias")
-            elseif f !== identity
-                ewdispatch!(emitctx, out, od, (out,), (bcstrides(od, od),), f;
-                            name = "$(op.id).act")
-            end
-            return out
+        wm = M.viewof(w, (Cin, Cout))
+        for n in 1:N
+            gemm!(emitctx, op,
+                  M.viewof(out, (pix, Cout); offset = (n - 1) * pix * Cout),
+                  M.viewof(x, (pix, Cin); offset = (n - 1) * pix * Cin), wm)
         end
+        # The bias is per output CHANNEL, which is per column of `C`, and the
+        # GEMM's own folded bias is per row — see `onebyone`. So it is a pass,
+        # and the activation rides along in the same closure.
+        f = actfn(act)
+        od = size(out)
+        if bias !== nothing
+            bd = ntuple(k -> k == 3 ? length(bias) : 1, length(od))
+            ewdispatch!(emitctx, out, od, (out, bias),
+                        (bcstrides(od, od), bcstrides(od, bd)), biasact(f);
+                        name = "$(op.id).bias")
+        elseif f !== identity
+            ewdispatch!(emitctx, out, od, (out,), (bcstrides(od, od),), f;
+                        name = "$(op.id).act")
+        end
+        return out
     end
-
-    # The tensor cores, through a materialised im2col — the route
-    # `convolution_coopmat!` has taken on the immediate path since the stem was
-    # padded onto them. Same arithmetic as the implicit-GEMM kernel below and
-    # ~30x apart on the layers that dominate this model; SAM 2's `7x7x3` stem
-    # measures 8.62 ms here against the 1.147 recorded there.
-    cm = conv_coopmat_plan(caps, eltype(x), eltype(w), size(out), size(w))
-    cm isa ConvCoopMatPlan &&
-        return emitconvcoopmat!(emitctx, op, cm, x, w, bias, out, stride, pad, dil, act)
-
-    staged_gemm_bytes = sizeof(Float32) * (M.SGEMM_BM + M.SGEMM_BN) * M.SGEMM_SHF
-    caps.workgrouplimit >= M.SGEMM_WG && caps.sharedbudget >= staged_gemm_bytes &&
-        scalarconvworth(out, x, w) && act in (:none, :relu) &&
-        return emitconvscalar!(emitctx, op, x, w, bias, out, stride, pad, dil, act)
 
     BS_K, BS_NPQ, BS_CRS, WG, TS_K, TS_NPQ = convtiles(Cout, NPQ, caps, ACC)
     nbk = cld(Cout, BS_K)

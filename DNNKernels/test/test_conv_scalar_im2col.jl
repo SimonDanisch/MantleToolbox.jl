@@ -3,7 +3,7 @@ using Test, Random, Mantle, DNNKernels
 const MSI = Mantle
 const DSI = DNNKernels
 
-@testset "Float32 convolution via bounded im2col and scalar GEMM" begin
+@testset "Float32 convolution with ragged tiles, padding and dilation" begin
     dev = isdefined(Main, :MANTLE_TEST_BACKEND) ? MSI.Device(Main.MANTLE_TEST_BACKEND) : MSI.Device()
     rng = Random.Xoshiro(130)
     for (batch, hasbias, act) in ((1, true, :relu), (2, false, :none))
@@ -35,13 +35,9 @@ const DSI = DNNKernels
         ctx = DSI.EmitCtx(aten, g, dev, (;), res, Set{String}(), Ref("y"), Any[], Dict{String,Any}())
         pl = nothing
         try
-            @test DSI.scalarconvworth(res["y"], res["x"], res["w"])
             fill!(res["y"], NaN32)
             MSI.waitidle(dev)
-            # Exercise the shared declaration, independent of a backend library
-            # choosing its own convolution before the portable selector.
-            DSI.emitconvscalar!(ctx, op, res["x"], res["w"], get(res, "b", nothing), res["y"],
-                                (sx, 1), (px, 0), (dx, 1), act)
+            DSI.emitop!(ctx, op, Val(Symbol("convolution.default")))
             future = MSI.Readback(g, res["y"])
             pl = MSI.record!(MSI.Plan(g; budget=Inf))
             n = MSI.submissions(dev)

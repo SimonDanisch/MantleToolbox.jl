@@ -68,44 +68,16 @@ compile. Computing the width from `typeof(x)` captures nothing.
     end
 end
 
-"""
-    onebyone(w, stride, padding, dilation, groups) -> Bool
-
-Whether this convolution is the 1x1 case that is a plain GEMM: unit kernel, unit
-stride, no padding, no dilation, one group. `convolution!` routes those straight
-to `matmul!`, with no `im2col` and no scatter.
-
-A question about the *problem*, and nothing else: a 1x1 convolution is one
-whatever a kernel-selection flag says.
-
-A 1x1 kernel at stride 1 with no padding is a matrix multiply and nothing else.
-`im2col` exists to gather each output pixel's receptive field into a row; when
-the field is one pixel the "column matrix" **is** the input, reshaped. And the
-product already lands in the right place: `C` is `(NPQ, Cout)` with `NPQ`
-contiguous, and the reversed output `(W, H, Cout, N)` is the same bytes in the
-same order, so the scatter is the identity too.
-
-Measured on SAM 2's largest, `convolution_4` — 144 -> 256 channels over 256x256,
-4.83 GFLOP: **0.860 ms**, of which the GEMM is 0.411. The other 52% is `im2col`
-writing an 18.9 MB copy of the input and the epilogue reading `C` back to move it
-somewhere it already was. Five of the encoder's seven convolutions are 1x1.
-
-**Reach, audited across every exported graph.** MatAnyone has 55 of these — 28 in
-`encode_image` alone — and they are covered: `runtests.jl` verifies its graphs
-node by node against PyTorch at both precisions. SAM 2's encoder has 6 of 7.
-BasicVSR++ has 510 convolutions and not one 1x1-stride-1-unpadded. Wan's VAE has
-6, which cannot take this route because its graphs are fp32 and
-`conv_coopmat_plan` refuses them.
-
-The bias is the one thing that does not come free. `coopmat_gemm!`'s bias is
-per-*row* of `C` — per pixel here — and a convolution's is per output channel,
-which is per column. So it stays a separate broadcast; that is one pass over the
-output against the two this removes.
-"""
+"""Whether a 1×1 convolution can use a matrix product on the original input."""
 @inline onebyone(w, stride, padding, dilation, groups) =
     groups == 1 && length(stride) == 2 &&
     size(w, 1) == 1 && size(w, 2) == 1 &&
     all(==(1), stride) && all(==(0), padding) && all(==(1), dilation)
+
+generated_conv_operand(x) = false
+generated_conv_operand(x::Union{DenseArray,M.Buffer,M.TransientBuffer,M.ResourceView}) =
+    eltype(x) <: Union{Float16,Float32}
+generated_conv_operand(x::PermutedDimsArray) = generated_conv_operand(parent(x))
 
 """
     convolution!(ctx, out, x, w, bias, stride, padding, dilation, groups)
@@ -115,42 +87,13 @@ reverse of the `(h, w)` pairs ATen carries.
 """
 function convolution!(ctx, out, x, w, bias, stride, padding, dilation, groups;
                       act::Symbol=:none)
-    # Dense convolutions go through the implicit-GEMM kernel (conv_implicit.jl);
-    # it is the only one with any data reuse. Grouped ones stay here — this model
-    # has none, so that path is untuned.
-    #
-    # `convolution_direct!` (below) is the same kernel on every backend, CPU
-    # included, and that CPU run is what validates the GPU run against the
-    # reference activations, so it has to be the same source or the verification
-    # means nothing.
-    #
-    # This entry point is NOT that kernel. The branches below reach
-    # `conv_coopmat_plan` and from there `Mantle.coopmat_gemm!`, which exists
-    # only on Lava. Only the fallthrough is backend-independent.
     s = (stride[1], stride[2])
     p = (padding[1], padding[2])
     d = (dilation[1], dilation[2])
     if groups == 1
-        # A 1x1 convolution is a GEMM on the input as it already lies — see
-        # `onebyone`. Checked before the coopmat path because it is the same
-        # product with two passes removed.
-        cmplan = conv_coopmat_plan(ctx.dev, out, x, w)
-        if onebyone(w, stride, padding, dilation, groups) &&
-           cmplan isa ConvCoopMatPlan
-            Wi, Hi, Cin, Nb = size(x)
-            Cout = size(w, 4)
-            matmul!(ctx, reshape(out, Wi * Hi * Nb, Cout), reshape(x, Wi * Hi * Nb, Cin),
-                    reshape(w, Cin, Cout), nothing)
-            bias === nothing || (out .= out .+ reshape(bias, 1, 1, Cout, 1))
-            act === :relu && (out .= max.(out, zero(eltype(out))))
-            return out
+        if !ctx.runscalls && all(generated_conv_operand, (out, x, w))
+            return MantleBLAS.conv!(out, x, w; stride=s, pad=p, dilation=d, bias, epi=actfn(act))
         end
-        # Tensor cores when the extents land on the cooperative-matrix tile and
-        # the operands are fp16 (i.e. the autocast export); the scalar
-        # implicit-GEMM otherwise. Same arithmetic, ~30x apart on the layers
-        # that dominate this model.
-        cmplan isa ConvCoopMatPlan &&
-            return convolution_coopmat!(ctx, out, cmplan, x, w, bias, s, p, d; act)
         return convolution_igemm!(ctx, out, x, w, bias, s, p, d; act)
     end
     convolution_direct!(ctx, out, x, w, bias, stride, padding, dilation, groups)

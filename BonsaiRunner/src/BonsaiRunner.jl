@@ -730,11 +730,8 @@ end
 
 function _dense_coop_batch!(g, out, weight, xhalf,
                             K::Int, M::Int, ntokens::Int, name::String)
-    # A 32-wide block cannot cover a 16-token prompt.
-    block = M % 32 == 0 && ntokens % 32 == 0 ? 2 : 1
-    _coop_gemm!(g, out, weight, xhalf, M, ntokens, K;
-                                  name, blk_split=(block, 1))
-    out
+    _coop_gemm!(g, Mantle.viewof(out, (M, ntokens)), weight, Mantle.viewof(xhalf, (K, ntokens)); name)
+    return out
 end
 
 function _recurrent_batch!(s::BonsaiSession, g, q, il::Int, xnorm, ntokens::Int)
