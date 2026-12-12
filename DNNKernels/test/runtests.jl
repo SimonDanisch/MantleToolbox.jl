@@ -116,6 +116,8 @@ include(joinpath(@__DIR__, "test_batchedmatmul.jl"))
 # The flow-matching sampler every diffusion runner shares, bit for bit against
 # diffusers, on the host and on the device.
 include(joinpath(@__DIR__, "test_flowmatch.jl"))
+# Sampling candidates: the device top-K in Julia's argmax order.
+include(joinpath(@__DIR__, "test_topk.jl"))
 # Elementwise fusion as a graph rewrite, and the `FusedOp` it emits. Asserts on
 # the numbers rather than on op counts: the failure this pass shipped first was a
 # binary op handed one argument, which runs and returns the wrong answer.

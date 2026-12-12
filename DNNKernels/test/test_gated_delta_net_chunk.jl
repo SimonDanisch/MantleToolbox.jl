@@ -45,12 +45,29 @@ function run(device)
                          bdt, ba, Mantle.viewof(bz, (vd,); offset = (j - 1) * vd), bnw, 1f-6, Int32(nh), Int32(nh), Val(L)),
                         nh * 128 * L; group = 128 * L, name = "token.$j")
                 end
+                if n == 1
+                    splitstate = up(copy(state0))
+                    splitout = up(fill(NaN32, vd))
+                    raw = Mantle.Transient.Buffer(g, Float32, (vd,))
+                    v = Mantle.viewof(bconv, (vd,); offset = 256nkh)
+                    Mantle.dispatch!(g, DK.gated_delta_net_columns_kernel!,
+                        (raw, splitstate, only(rq), only(rk), v, balpha, bbeta, bdt, ba,
+                         1f-6, Int32(nh), Val(L)),
+                        nh * 128 * L; group = 32 * L, name = "decode columns")
+                    Mantle.dispatch!(g, DK.gated_delta_net_output_kernel!,
+                        (splitout, raw, bz, bnw, 1f-6, Val(L), DK._silu_f32),
+                        vd; group = 128, name = "decode output")
+                end
                 plan = Mantle.record!(Mantle.Plan(g; budget = Inf)); Mantle.run!(plan); Mantle.waitidle(device)
                 got = Array(chunkout); want = reduce(hcat, Array.(tokenout))
                 @test all(isfinite, got)
                 @test maximum(abs.(got .- want)) <= 1f-5 * maximum(abs.(want))
                 @test maximum(abs.(Array(chunkstate) .- Array(tokenstate))) <= 1f-6 * maximum(abs.(Array(tokenstate)))
                 @test maximum(abs.(Array(chunkstate) .- state0)) > 1f-2
+                if n == 1
+                    @test Array(splitstate) ≈ Array(tokenstate) rtol=1f-6
+                    @test Array(splitout) ≈ vec(want) rtol=1f-6
+                end
             finally
                 plan === nothing || Mantle.free!(plan)
                 foreach(Mantle.free!, reverse(owned))

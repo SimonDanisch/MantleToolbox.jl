@@ -74,6 +74,7 @@ include("w8a8.jl")
 include("q4k.jl")
 include("q6k.jl")
 include("activationprep.jl")
+include("topk.jl")
 export ActivationPrep, PreparedQ8, declare_q8!, declare_mapped_q8!, invalidate_q8!
 export activation_report
 include("quantcache.jl")

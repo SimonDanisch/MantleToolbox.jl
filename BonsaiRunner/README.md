@@ -81,10 +81,11 @@ to change the allocation granularity or `context=...` to impose a smaller cap.
 
 ## Local API and OpenCode
 
-From the workspace environment containing BonsaiRunner and JSON3:
+The [Mantle chat server](../tools/mantle_chat.md) also supports Qwen4 and
+local Julia adapters. From the workspace containing BonsaiRunner and JSON3:
 
 ```sh
-python3 dev/MantleToolbox.jl/tools/bonsai_server.py --project /path/to/VulkanDev
+python3 dev/MantleToolbox.jl/tools/bonsai_server.py --project "$PWD"
 ```
 
 The server reuses the artifact checkpoint, loads it once, warms the GPU paths,
@@ -95,10 +96,10 @@ prefixes reuse their KV and recurrent state; edited, shortened or unrelated
 histories reset recurrence while retaining compiled plans. Usage reports
 `prompt_tokens_details.cached_tokens`, and non-streaming replies include separate
 prefill/decode timings. `cache_prompt: false` forces a fresh-state comparison.
-Requests have
+By default requests have
 thinking disabled, a 16,384-token combined context limit and up to 4,096 output
-tokens. This is greedy text generation: temperature is not sampled, and tools,
-images and other multimodal input are not supported. The stdlib Python HTTP
+tokens. The server uses greedy generation with text input and function tools.
+The stdlib Python HTTP
 frontend drives a resident Julia worker; no additional Python packages are needed.
 Keep the listener local; it is not an authenticated public service.
 
@@ -113,8 +114,8 @@ Add a separate provider to OpenCode's existing configuration:
       "options": {"baseURL": "http://127.0.0.1:8092/v1", "apiKey": "local"},
       "models": {
         "bonsai-27b": {
-          "name": "Bonsai 27B (local, text editing)",
-          "tool_call": false,
+          "name": "Bonsai 27B (local)",
+          "tool_call": true,
           "reasoning": false,
           "limit": {"context": 16384, "output": 4096}
         }
@@ -124,6 +125,6 @@ Add a separate provider to OpenCode's existing configuration:
 }
 ```
 
-Select `bonsai-local/bonsai-27b` in OpenCode. Use a text-only agent with tools
-disabled for editing; this endpoint does not provide coding-agent tool execution.
+Select `bonsai-local/bonsai-27b` in OpenCode. OpenCode executes tools under the
+agent's permissions and sends their results back to the model.
 A caller such as BonitoAgents continues to use OpenCode's provider configuration.

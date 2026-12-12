@@ -62,7 +62,8 @@ const W8A8V4 = NTuple{4,VecElement{Int8}}
      VecElement(reinterpret(Int8, UInt8((w >> 16) & 0xff))),
      VecElement(reinterpret(Int8, UInt8((w >> 24) & 0xff))))
 
-"The output tile, the k block and the workgroup this kernel is written for."
+# The output tile, the k block and the workgroup this kernel is written for. (A comment:
+# Julia 1.13 refuses a docstring on a destructuring `const`.)
 const W8A8_BM, W8A8_BN, W8A8_BK, W8A8_WG = 128, 128, 64, 256
 
 """

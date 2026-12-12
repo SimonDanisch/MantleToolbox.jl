@@ -5704,7 +5704,9 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("convolution.default")})
     cm isa ConvCoopMatPlan &&
         return emitconvcoopmat!(emitctx, op, cm, x, w, bias, out, stride, pad, dil, act)
 
-    M.staged_gemm_fits(caps) && scalarconvworth(out, x, w) && act in (:none, :relu) &&
+    staged_gemm_bytes = sizeof(Float32) * (M.SGEMM_BM + M.SGEMM_BN) * M.SGEMM_SHF
+    caps.workgrouplimit >= M.SGEMM_WG && caps.sharedbudget >= staged_gemm_bytes &&
+        scalarconvworth(out, x, w) && act in (:none, :relu) &&
         return emitconvscalar!(emitctx, op, x, w, bias, out, stride, pad, dil, act)
 
     BS_K, BS_NPQ, BS_CRS, WG, TS_K, TS_NPQ = convtiles(Cout, NPQ, caps, ACC)

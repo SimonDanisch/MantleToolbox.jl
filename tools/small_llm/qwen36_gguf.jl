@@ -1,6 +1,6 @@
 module Qwen36GGUF
 import ..Qwen36MoEExperiment
-import Mantle,DNNKernels
+import Mantle,DNNKernels,Lava
 import KernelInterface as KI
 using JSON3,SHA,Mmap
 const R=Qwen36MoEExperiment
