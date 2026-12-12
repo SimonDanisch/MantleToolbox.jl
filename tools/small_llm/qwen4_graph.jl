@@ -260,7 +260,7 @@ function recurrent_batch!(g, out, x, w, state, grids, columns; name)
     launch(g, DK.gated_delta_net_chunk_kernel!,
            (delta, state.recurrent, conv, alpha, beta, w.dt_bias, w.decay, z, w.norm, EPS,
             Int32(GDN_VALUE_HEADS), Int32(GDN_KEY_HEADS), Int32(columns),
-            Val(DK.GDN_LANES), Val(true), sigmoid),
+            Val(DK.GDN_LANES), Val(true), Val(128), Val(false), sigmoid),
            group * GDN_VALUE_HEADS; group, name=name*".delta")
     linear!(g, out, w.output, delta, grids; columns, name=name*".projection")
     return nothing

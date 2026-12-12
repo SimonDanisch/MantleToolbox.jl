@@ -1,4 +1,4 @@
-const root = new URL("./", document.baseURI);
+const root = new URL(document.querySelector("[data-executor]")?.dataset.assetRoot ?? "./", document.baseURI);
 const methods = new Set([
     "createBuffer", "createHeaps", "createReadback", "destroyBuffer", "writeBuffer",
     "readBuffer", "readMapped", "createPipeline", "createComputePipelines", "createRenderPipeline",
@@ -15,7 +15,7 @@ const retryableStatuses = new Set([429, 500, 502, 503, 504]);
 
 function executor() {
     const { executor } = document.querySelector("[data-executor]").dataset;
-    executorPromise ??= import(new URL(executor, root).href);
+    executorPromise ??= import(new URL(executor, document.baseURI).href);
     return executorPromise;
 }
 
@@ -640,45 +640,150 @@ async function runHikari(card, camera, config, steps, loadStep, execute, signal)
     }
 }
 
+function appendAnswerInline(parent, text) {
+    const inline = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
+    let start = 0;
+    for (const match of text.matchAll(inline)) {
+        parent.append(text.slice(start, match.index));
+        const element = document.createElement(match[1] ? "code" : match[2] ? "strong" : match[3] ? "em" : "a");
+        element.textContent = match[1] ?? match[2] ?? match[3] ?? match[4];
+        if (match[5]) element.href = match[5];
+        parent.append(element);
+        start = match.index + match[0].length;
+    }
+    parent.append(text.slice(start));
+}
+
+function renderTextAnswer(output, text) {
+    const fragment = document.createDocumentFragment();
+    const lines = text.split(/\r?\n/);
+    const listItem = /^\s*(?:(\d+)\. |[-+*] )(.*)$/;
+    for (let i = 0; i < lines.length;) {
+        const line = lines[i++];
+        if (!line.trim()) continue;
+        if (line.startsWith("```")) {
+            const body = [];
+            while (i < lines.length && !lines[i].startsWith("```")) body.push(lines[i++]);
+            if (i < lines.length) i++;
+            const pre = document.createElement("pre");
+            const code = document.createElement("code");
+            pre.dataset.language = line.slice(3).trim().toLowerCase();
+            code.textContent = body.join("\n");
+            pre.append(code);
+            fragment.append(pre);
+            continue;
+        }
+        const heading = /^(#{1,6})\s+(.+)$/.exec(line);
+        if (heading) {
+            const element = document.createElement("h" + Math.min(heading[1].length + 2, 6));
+            appendAnswerInline(element, heading[2]);
+            fragment.append(element);
+            continue;
+        }
+        const item = listItem.exec(line);
+        if (item) {
+            const ordered = item[1] !== undefined;
+            const list = document.createElement(ordered ? "ol" : "ul");
+            if (ordered) list.start = Number(item[1]);
+            let entry = item;
+            while (entry && (entry[1] !== undefined) === ordered) {
+                const element = document.createElement("li");
+                appendAnswerInline(element, entry[2]);
+                list.append(element);
+                entry = listItem.exec(lines[i] ?? "");
+                if (entry && (entry[1] !== undefined) === ordered) i++;
+            }
+            fragment.append(list);
+            continue;
+        }
+        const paragraph = document.createElement("p");
+        appendAnswerInline(paragraph, line);
+        while (i < lines.length && lines[i].trim() && !/^(?:```|#{1,6}\s)/.test(lines[i]) &&
+                !listItem.test(lines[i])) {
+            paragraph.append("\n");
+            appendAnswerInline(paragraph, lines[i++]);
+        }
+        fragment.append(paragraph);
+    }
+    output.replaceChildren(fragment);
+}
+
+function showDocumentationSources(card, sources) {
+    const container = card.querySelector("[data-docs-sources]");
+    if (!container) return;
+    container.replaceChildren();
+    if (!sources.length) return;
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = "Documentation excerpts";
+    const list = document.createElement("ol");
+    for (const { path, heading, text, url } of sources) {
+        const item = document.createElement("li");
+        const link = document.createElement("a");
+        const destination = new URL(url, root);
+        if (destination.protocol === "https:" || destination.protocol === "http:") link.href = destination.href;
+        link.textContent = heading ? path + " · " + heading : path;
+        const passage = document.createElement("p");
+        passage.textContent = text;
+        item.append(link, passage);
+        list.append(item);
+    }
+    details.append(summary, list);
+    container.append(details);
+}
+
 async function runText(card, config, prompt, steps, loadStep, execute, signal) {
     const output = card.querySelector("[data-text-output]");
     const decoder = new TextDecoder();
     const { tokenizer, ids } = prompt;
-    let position = 0;
-    const stepToken = async (token, readResult) => {
+    const prefixTokens = config.prefix_tokens ?? 0;
+    let position = prefixTokens;
+    const stepTokens = async (plan, tokens, readResult) => {
         let bytes;
-        for (let index = config.start; index < config.last; index++) {
+        for (let index = plan.start; index < plan.last; index++) {
             signal.throwIfAborted();
             const step = steps[index];
             if (!readResult && step.name === "readBuffer") continue;
             let args = await loadStep(index);
-            if (index === config.start || index === config.position) {
+            if (index === plan.start || index === plan.position) {
                 const [[upload], ...rest] = args;
-                const data = new Uint8Array(4);
-                new DataView(data.buffer).setInt32(0, index === config.start ? token : position, true);
+                const values = index === plan.start ? tokens : [position];
+                const padded = index === plan.start && plan.padded;
+                const data = new Uint8Array(4 * (padded ? plan.tokens + 1 : values.length));
+                const view = new DataView(data.buffer);
+                values.forEach((value, i) => view.setInt32(4 * i, value, true));
+                if (padded) view.setInt32(4 * plan.tokens, values.length, true);
                 args = [[{ ...upload, data }], ...rest];
             }
             bytes = await execute(step, args) ?? bytes;
         }
-        position++;
+        position += tokens.length;
         if (bytes) return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt32(0, true);
     };
     output.textContent = "";
     output.hidden = false;
+    showDocumentationSources(card, []);
     showStatus(card, "Reading prompt…", true);
     let token;
-    for (let i = 0; i < ids.length; i++) {
-        token = await stepToken(ids[i], i === ids.length - 1);
+    for (let i = 0; i < ids.length;) {
+        const remaining = ids.length - i;
+        const covering = remaining > 16 ?
+            config.prefill?.findLast(plan => plan.padded && plan.tokens >= remaining) : undefined;
+        const plan = covering ?? config.prefill?.find(plan => plan.tokens <= remaining) ?? config;
+        const end = i + Math.min(plan.tokens ?? 1, remaining);
+        token = await stepTokens(plan, ids.slice(i, end), end === ids.length);
+        i = end;
         await yieldToPage();
     }
-    const limit = Math.min(128, config.context - ids.length);
+    const limit = Math.min(prefixTokens ? 256 : 128, config.context - prefixTokens - ids.length);
     showStatus(card, "Generating…", true);
     for (let count = 0; count < limit && token !== config.eos && !tokenizer.stop.has(token); count++) {
         output.textContent += decoder.decode(tokenizer.bytes(token), { stream: true });
-        if (count + 1 < limit) token = await stepToken(token, true);
+        if (count + 1 < limit) token = await stepTokens(config, [token], true);
         await yieldToPage();
     }
-    output.textContent += decoder.decode();
+    renderTextAnswer(output, output.textContent + decoder.decode());
+    showDocumentationSources(card, prompt.sources ?? []);
     showStatus(card, "Complete");
 }
 
@@ -855,15 +960,38 @@ async function runDemo(card, stopSignal, {
         const fluxConfig = capture.steps.find(step => step.name === "fluxConfig")?.args;
         let textPrompt, readTextPrompt;
         if (textConfig) {
-            const moduleURL = document.querySelector("[data-executor]").dataset.tokenizer;
+            const { tokenizer: moduleURL, docsSearch, docsIndex } = document.querySelector("[data-executor]").dataset;
             const [{ qwenTokenizer }, json] = await Promise.all([
-                import(new URL(moduleURL, root).href),
+                import(new URL(moduleURL, document.baseURI).href),
                 materialize(textConfig.tokenizer, signal, null, null, () => {})
             ]);
             const tokenizer = qwenTokenizer(JSON.parse(json));
+            let search, packDocsPrompt;
+            if (docsIndex) {
+                showStatus(card, "Loading documentation…", true);
+                const [docs, index] = await Promise.all([
+                    import(new URL(docsSearch, root).href),
+                    fetchDemoFile(new URL(docsIndex, root), { signal }),
+                ]);
+                if (!index.ok) throw new Error(`The documentation index failed to load (HTTP ${index.status}).`);
+                search = docs.indexPassages((await index.json()).passages);
+                packDocsPrompt = docs.packDocsPrompt;
+            }
             readTextPrompt = () => {
-                const ids = tokenizer.prompt(readPromptText(card));
-                if (ids.length >= textConfig.context) throw new Error("Shorten the prompt to fit the model’s context.");
+                const question = readPromptText(card);
+                if (search) {
+                    const { ids, sources } = packDocsPrompt(question, search(question).slice(0, 10), tokenizer, {
+                        budget: textConfig.context - 96, limit: 5,
+                    });
+                    if (!sources.length) {
+                        throw new Error("No matching excerpt fits the context. Try a more specific Makie question.");
+                    }
+                    return { tokenizer, ids, sources };
+                }
+                const ids = tokenizer.prompt(question);
+                if (ids.length + (textConfig.prefix_tokens ?? 0) >= textConfig.context) {
+                    throw new Error("Shorten the prompt to fit the model’s context.");
+                }
                 return { tokenizer, ids };
             };
             textPrompt = readTextPrompt();
@@ -925,7 +1053,7 @@ async function runDemo(card, stopSignal, {
         // and mask output cover the entire source image, even for wide uploads.
         const inputRect = masks ? (_, width, height) => [0, 0, width, height] : imageFit;
         const loadStep = loadSteps(capture.steps, signal, bitmap, repeatFrom,
-            cameraConfig?.motion?.last ?? cameraConfig?.last ?? textConfig?.last ??
+            cameraConfig?.motion?.last ?? cameraConfig?.last ?? textConfig?.prefill?.at(-1)?.last ?? textConfig?.last ??
                 (maskEnd || (fluxStart ? fluxEnd : repeatTo)), inputRect, compilerCheck ? heapIndex + 1 : 0);
         const settingUp = cameraConfig ? "Setting up scene…" : "Setting up model…";
         const downloading = kind => showStatus(card,
@@ -947,7 +1075,7 @@ async function runDemo(card, stopSignal, {
             const submissions = submissionMethods.has(step.name);
             if (submissions) queued++;
             let operation;
-            if (submissions) {
+            if (submissions && webgpu.prepareGraph) {
                 let graph = preparedGraphs.get(args);
                 if (!graph) {
                     const description = step.name === "runGraph" ? args[0] : webgpu.submissionGraph(step.name, args);
@@ -1228,6 +1356,7 @@ for (const card of document.querySelectorAll("[data-manifest]")) {
             const output = card.querySelector("[data-text-output]");
             output.textContent = "";
             output.hidden = true;
+            showDocumentationSources(card, []);
         }
         card.querySelector("p[data-detail]").textContent = option.dataset.detail;
         card.querySelector("p[data-resources]").textContent = option.dataset.resources;
@@ -1263,7 +1392,7 @@ for (const card of document.querySelectorAll("[data-manifest]")) {
     }
     function setRunning(value) {
         toggle.dataset.running = String(value);
-        toggle.textContent = value ? "Stop" : "Start";
+        toggle.textContent = value ? "Stop" : toggle.dataset.startLabel ?? "Start";
         if (upload) upload.disabled = value;
         if (picker) picker.disabled = value;
         if (textPrompt) textPrompt.disabled = value;

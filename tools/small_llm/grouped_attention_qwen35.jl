@@ -106,8 +106,10 @@ function declare_attention!(g,mode,pm,ps,pa,q,kc,vc,pos,nkv,nqh,chunks;name)
     elseif mode===:flash
         ratio=nqh÷nkv
         ratio in (1,2,4,8) && 256%sg==0 && sg%(2ratio)==0 || throw(ArgumentError("unsupported flash-decoding shape"))
-        # All KV heads of a span in one workgroup when its waves divide among them.
-        heads=(256÷sg)%nkv==0 ? nkv : 1
+        # As many KV heads of a span in one workgroup as its waves divide among and
+        # the device's workgroup storage holds.
+        fits(h)=nkv%h==0 && (256÷sg)%h==0 && flash_decode_shared(ratio,h,sg)<=Mantle.caps(g.dev).sharedbudget
+        heads=findlast(fits,1:nkv)
         dispatch(g,attention_flash!,
             (pm,ps,pa,q,flashargs(kc,vc)...,pos,Int32(nkv),Int32(chunks),Val(ratio),Val(sg),Val(heads),rowformat(kc),rowformat(vc)),
             (nkv÷heads)*chunks*256;group=256,name)
