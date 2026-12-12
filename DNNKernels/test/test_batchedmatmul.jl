@@ -250,16 +250,16 @@ end
 # The declared `bmm` makes the same per-plane-or-flat choice `batchedmatmul!`
 # makes. It used to dispatch every plane on its own whatever its size, and
 # Qwen-Image 2.1's text attention is 32 heads of `22 x 22` and `128 x 22`
-# planes: 64 dispatches of ~40 us a layer, 2048 a step. Planes too small to fill
-# the GEMM's tiles are ONE flat `mm3` launch now; a plane that fills them still
-# gets a product of its own.
+# planes. Small planes use one flat launch. MantleBLAS can also combine larger
+# planes when their batch strides have the required alignment.
 @testset "a declared bmm of small planes is one launch" begin
     attrs(p...) = Dict{String,Any}(p...)
     buf(id, kind, shape) =
         DK.Buffer(id, kind, Any[shape...], Float32, "", (0, 0), "", "", attrs())
     dev = Mantle.todevice(back)
     # torch order: `a (nb, m, k) x b (nb, k, n) -> (nb, m, n)`
-    for (nb, m, k, n) in ((32, 22, 128, 22), (32, 22, 22, 128), (2, 256, 64, 256))
+    for (nb, m, k, n) in ((32, 22, 128, 22), (32, 22, 22, 128), (32, 23, 127, 23),
+                         (2, 256, 64, 256))
         bs = [buf("a", :external, (nb, m, k)), buf("b", :external, (nb, k, n)),
               buf("y", :transient, (nb, m, n))]
         g = DK.Graph("bmm", String[], ["a", "b"], ["y"], Dict(x.id => x for x in bs),
@@ -276,6 +276,6 @@ end
         @test got ≈ want rtol = 1e-5
         flat = !DK.planewise_worth(DK.caps(back), got, bh, ah, true)
         @test flat == (m < 256)
-        @test flat ? npass == 1 : npass >= nb
+        @test flat || !Mantle.runscalls(dev) ? npass == 1 : npass >= nb
     end
 end

@@ -5223,17 +5223,14 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("bmm.default")})
     nb == size(b, 3) == size(out, 3) || error(
         "DNNKernels: `bmm` (op $(op.id)) has batch extents " *
         "$(size(a, 3)), $(size(b, 3)) and $(size(out, 3)).")
-    if M.syncbackend(emitctx.dev) isa M.VulkanAPI &&
+    # Small planes share a flat launch even when their batch offsets are unaligned.
+    planewise_worth(M.caps(emitctx.dev), out, b, a, true) ||
+        return launch!(emitctx.g, mm3, out, b, a; name = op.id)
+    if !M.runscalls(emitctx.dev) &&
        all(x -> x isa Union{M.Buffer,M.TransientBuffer,M.ResourceView} &&
                 eltype(x) <: Union{Float16,Float32}, (out, a, b))
         return MantleBLAS.batched_gemm_dispatch!(emitctx.g, out, b, a; name=op.id)
     end
-    # The immediate path's choice (`batchedmatmul!`): planes too small to fill a
-    # GEMM tile go to ONE flat launch over every plane, not a dispatch per plane.
-    # Qwen-Image 2.1's text attention is 32 heads of `22 x 22` and `128 x 22`,
-    # which per plane was 64 dispatches of ~40 us a layer.
-    planewise_worth(M.caps(emitctx.dev), out, b, a, true) ||
-        return launch!(emitctx.g, mm3, out, b, a; name = op.id)
     for i in 1:nb
         gemm!(emitctx, op, planeof(emitctx, out, i),
               planeof(emitctx, b, i), planeof(emitctx, a, i))

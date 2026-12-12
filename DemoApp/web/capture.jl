@@ -1,4 +1,23 @@
 using JSON3, SHA
+using Downloads: download
+
+# The Pages player and its published captures share this executor format.
+const PAGES_EXECUTOR_REVISION = "ee721e6520ad6a2380ef0de783eb0d490bf1b6bc"
+const PAGES_EXECUTOR_SHA256 = "f2d55e199b2ee04ec26beb9b7596a6e108438ecd4f99d829642f321f313bf251"
+
+function install_pages_executor(root)
+    executor = joinpath(root, "mantle-executor.js")
+    isfile(executor) && return executor
+    mktemp(root) do path, io
+        url = "https://raw.githubusercontent.com/SimonDanisch/Mantle.jl/$PAGES_EXECUTOR_REVISION/ext/MantleWebGPUExt/executor.js"
+        download(url, io)
+        seekstart(io)
+        bytes2hex(sha256(io)) == PAGES_EXECUTOR_SHA256 || error("Pages replay executor checksum mismatch")
+        close(io)
+        mv(path, executor)
+    end
+    return executor
+end
 
 struct Capture{F}
     root::String
@@ -49,8 +68,7 @@ function compile_runner(run, root, filename; memory, max_heap_size=128<<20,
     mkpath(joinpath(root, "store"))
     ext = Base.get_extension(Mantle, :MantleWebGPUExt)
     ext === nothing && error("The Mantle checkout must provide the Bonito WebGPU extension")
-    executor = joinpath(root, "mantle-executor.js")
-    isfile(executor) || cp(joinpath(dirname(pathof(ext)), "executor.js"), executor)
+    install_pages_executor(root)
     pack = isnothing(weights_url) ? nothing :
         WeightPack(root, rstrip(weights_url, '/') * "/", first(splitext(filename)), nothing, 0)
     capture = Capture(root; weight_ranges, external_buffer=pack)
