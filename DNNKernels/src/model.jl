@@ -392,7 +392,16 @@ function Model(graphs::Dict{String,Graph}, weights::AbstractDict;
     # Resolve the convenience `backend` spelling exactly once, at this public
     # boundary. Everything below receives and retains the actual owner.
     dev = M.todevice(device === nothing ? (backend === nothing ? M.Device() : backend) : device)
-    backend = dev
+    t0 = time_ns()
+    graphs, host, stats = preparemodel(graphs, weights; halfconvs, consume)
+    thost = (time_ns() - t0) / 1e9
+    return buildmodel(graphs, host, dev, stats, thost;
+                      memevery, memframes, topk, fuse, fuseattn, quantize, quantcache,
+                      record, cooperative_upload)
+end
+
+"""Apply checkpoint-dependent graph rewrites before uploading weights."""
+function preparemodel(graphs, weights; halfconvs=false, consume=true)
     # Host-side graph preparation, in order. Folding runs *before* the casts are
     # hoisted so it sees the fp32 master weights through `weightsource` and
     # rounds to the declared dtype exactly once; hoisting then turns every
@@ -404,7 +413,6 @@ function Model(graphs::Dict{String,Graph}, weights::AbstractDict;
     # checkpoint through its mmap and can COPY it — `fuseqkv` stacking 1152
     # groups materialises tens of GiB — so the first number is disk as much as
     # it is CPU.
-    t0 = time_ns()
     src = Dict{String,Any}(weights)
     # `src` now names every tensor, so the caller's dictionary is the only
     # thing keeping a second reference. See `consume` above.
@@ -492,22 +500,18 @@ function Model(graphs::Dict{String,Graph}, weights::AbstractDict;
     live = livekeys(graphs)
     dropped = length(host) - count(k -> k in live, keys(host))
     host = handoff!(host, Dict{String,Any}(k => v for (k, v) in host if k in live))
-    stats = (; nfold, nact, noutcast, nincast, nhoist, nperm, nconst, ndead, dropped)
-    return buildmodel(graphs, host, dev, stats, (time_ns() - t0) / 1e9;
-                      memevery, memframes, topk, fuse, fuseattn,
-                      quantize, quantcache, record, cooperative_upload)
+    return graphs, host, (; nfold, nact, noutcast, nincast, nhoist, nperm, nconst, ndead, dropped)
 end
 
-"""Upload a checkpoint whose graphs and weights already passed host preparation."""
+"""Build from the graphs and weights saved after checkpoint-dependent preparation."""
 function preparedmodel(graphs, weights; backend)
-    stats = (; nfold=0, nact=0, noutcast=0, nincast=0, nhoist=0,
-             nperm=0, nconst=0, ndead=0, dropped=0)
+    stats = (; nfold=0, nact=0, noutcast=0, nincast=0, nhoist=0, nperm=0, nconst=0, ndead=0, dropped=0)
     return buildmodel(graphs, weights, M.todevice(backend), stats, 0.0)
 end
 
-function buildmodel(graphs, host, dev, stats, thost;
-                    memevery=5, memframes=5, topk=30, fuse=true, fuseattn=true,
-                    quantize=false, quantcache=nothing, record=false, cooperative_upload=false)
+function buildmodel(graphs, host, dev, stats, thost; memevery=5, memframes=5, topk=30,
+                    fuse=true, fuseattn=true, quantize=false, quantcache=nothing,
+                    record=false, cooperative_upload=false)
     (; nfold, nact, noutcast, nincast, nhoist, nperm, nconst, ndead, dropped) = stats
     backend = dev
     t0 = time_ns()

@@ -218,6 +218,27 @@ function loadgraph(path::AbstractString)
           buffers, order, ops, fusion)
 end
 
+graphdtype(T) = only(k for (k, dtype) in DTYPE_NAMES if dtype === T)
+graphattr(T::DataType) = (; mantle_dtype=graphdtype(T))
+graphattr(xs::Union{AbstractVector,Tuple}) = map(graphattr, xs)
+graphattr(xs::AbstractDict) = Dict(k => graphattr(v) for (k, v) in xs)
+graphattr(x::Union{Nothing,AbstractString,Bool,Integer,AbstractFloat}) = x
+
+"""Write a graph after checkpoint-dependent preparation and before device fusion."""
+function writepreparedgraph(path, graph::Graph)
+    buffers = [begin
+        b = graph.buffers[lookup]
+        (; lookup, b.id, kind=String(b.kind), b.shape, dtype=graphdtype(b.dtype), b.key,
+           b.live, b.of, op=b.viewop, attrs=graphattr(b.attrs))
+    end for lookup in sort!(collect(keys(graph.buffers)))]
+    ops = [Dict("id"=>o.id, "aten"=>o.aten, "in"=>o.ins, "out"=>o.out,
+                "attrs"=>graphattr(o.attrs)) for o in graph.ops]
+    open(path, "w") do io
+        JSON3.write(io, (; graph.name, graph.symbols, graph.inputs, graph.outputs,
+                          buffers, graph.order, ops, fusion_groups=[(; ops) for ops in graph.fusion]))
+    end
+end
+
 """
     evalshape(shape, dims) -> NTuple{N,Int}
 

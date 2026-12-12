@@ -271,7 +271,10 @@ vector: ggml's `get_scale_min_k4`.
     end
 end
 
-@inline q4k_half(w::UInt32, i) = Float32(reinterpret(Float16, UInt16((w >> (16 * i)) & 0xffff)))
+# Keep the half conversion separate from the packed header load. Otherwise
+# LLVM can bitcast the entire header to eight Float16 lanes, which Vulkan
+# cannot represent as a SPIR-V vector.
+@noinline q4k_half(w::UInt32, i) = Float32(reinterpret(Float16, UInt16((w >> (16 * i)) & 0xffff)))
 
 """
     q4k_dequantize(Q::AbstractVector{UVec4}, M, K) -> Matrix{Float32}

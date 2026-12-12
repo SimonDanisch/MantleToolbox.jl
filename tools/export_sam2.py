@@ -44,15 +44,16 @@ import export_graphs as EG  # noqa: E402
 MAXPOINTS = 16
 
 # size => (checkpoint artifact, file in it, config inside the `sam2` package).
-# Only the large checkpoint is packed; `small` names the artifact it would be.
+# Only the large checkpoint is packed. Other variants can use --checkpoint.
 CKPTS = {
+    "tiny": ("sam2-tiny-ckpt", "sam2.1_hiera_tiny.pt", "configs/sam2.1/sam2.1_hiera_t.yaml"),
     "large": ("sam2-large-ckpt", "sam2.1_hiera_large.pt", "configs/sam2.1/sam2.1_hiera_l.yaml"),
     "small": ("sam2-small-ckpt", "sam2.1_hiera_small.pt", "configs/sam2.1/sam2.1_hiera_s.yaml"),
 }
 
 
 class Encoder(torch.nn.Module):
-    """Image -> backbone features, exactly what `set_image` computes and caches.
+    """Image -> backbone features for the decoder.
 
     The ImageNet normalisation SAM 2 keeps in `SAM2Transforms` is folded in here,
     so the graph takes plain 0..1 RGB and the mean/std exist once, in the export,
@@ -62,9 +63,10 @@ class Encoder(torch.nn.Module):
     wants to sample it.
     """
 
-    def __init__(self, model):
+    def __init__(self, model, *, image_predictor=False):
         super().__init__()
         self.model = model
+        self.image_predictor = image_predictor
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406])[:, None, None])
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225])[:, None, None])
 
@@ -73,7 +75,11 @@ class Encoder(torch.nn.Module):
         # `_prepare_backbone_features` picks the last `num_feature_levels` maps and
         # flattens them; keeping the raw maps instead leaves the reshaping to the
         # caller, where it is a view rather than an op in the graph.
-        return tuple(out["backbone_fpn"]) + tuple(out["vision_pos_enc"])
+        features = tuple(out["backbone_fpn"])
+        if self.image_predictor and self.model.directly_add_no_mem_embed:
+            embedding = features[-1] + self.model.no_mem_embed.reshape(1, -1, 1, 1)
+            features = (*features[:-1], embedding)
+        return features + tuple(out["vision_pos_enc"])
 
 
 class Decoder(torch.nn.Module):
@@ -84,12 +90,8 @@ class Decoder(torch.nn.Module):
     **-1 for "no point here"**. The editor maps a preview click into that space
     with the same matrices it uses for everything else on the canvas.
 
-    N is fixed at export rather than made a dynamic dimension, because SAM
-    already has the concept a variable point count would buy: its prompt encoder
-    replaces every `-1`-labelled point with a learned `not_a_point` embedding, so
-    a graph exported for N points answers correctly for any k <= N by padding the
-    labels. That keeps the shapes static — a decode is 251 ops on a 64x64
-    embedding either way, so the unused slots cost nothing worth a dynamic shape.
+    N is fixed at export. Unused slots contribute learned `not_a_point` tokens
+    to attention. Export one slot for a single click to match the image predictor.
     """
 
     def __init__(self, model):
@@ -129,7 +131,7 @@ def device():
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def build(size, dev=None):
+def build(size, dev=None, *, checkpoint=None, resolution=None):
     # `sam2` is used straight from its source tree (the `sam2-src` artifact), like
     # MatAnyone2 (see `common.bootstrap`) — not installed, so the venv stays what
     # the exporter actually needs. Putting it on the path HERE rather than at
@@ -145,16 +147,24 @@ def build(size, dev=None):
     from sam2.build_sam import build_sam2
 
     ckptartifact, ckpt, cfg = CKPTS[size]
-    model = build_sam2(cfg, str(artifact(ckptartifact) / ckpt), device=dev or device())
+    checkpoint = checkpoint or artifact(ckptartifact) / ckpt
+    overrides = [] if resolution is None else [f"model.image_size={resolution}"]
+    model = build_sam2(cfg, str(checkpoint), device=dev or device(), hydra_overrides_extra=overrides)
     return model.eval()
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--size", default="large", choices=sorted(CKPTS))
+    ap.add_argument("--checkpoint", type=Path)
+    ap.add_argument("--resolution", type=int)
     ap.add_argument("--points", type=int, default=MAXPOINTS,
                     help="point slots the decoder graph is exported for; "
                          "unused slots carry label -1")
+    ap.add_argument("--exact-points", type=int,
+                    help="export an encoder shared by decoders for each prompt count up to this limit")
+    ap.add_argument("--image-predictor", action="store_true",
+                    help="include the no-memory embedding used by SAM2ImagePredictor")
     ap.add_argument("--precision", default="autocast", choices=["autocast", "fp32"],
                     help="encoder precision; autocast is what SAM 2 itself runs under "
                          "and what puts its matmuls on fp16 tensor cores")
@@ -166,18 +176,21 @@ def main():
                          "against")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
-    npoints = args.points
+    if args.exact_points is not None and args.exact_points < 1:
+        ap.error("--exact-points must be positive")
+    counts = [args.points] if args.exact_points is None else range(1, args.exact_points + 1)
     out = Path(args.out or (ROOT / "gen" / "graphs" / f"sam2-{args.size}"))
     out.mkdir(parents=True, exist_ok=True)
 
-    model = build(args.size)
+    model = build(args.size, checkpoint=args.checkpoint, resolution=args.resolution)
     dev = next(model.parameters()).device
     res = model.image_size
     image = torch.zeros(1, 3, res, res, device=dev)
 
     # `.to(dev)` on the wrappers, not just the model: `Encoder` registers the
     # normalisation buffers itself, and they are created wherever the wrapper is.
-    enc, dec = Encoder(model).to(dev).eval(), Decoder(model).to(dev).eval()
+    enc = Encoder(model, image_predictor=args.image_predictor).to(dev).eval()
+    dec = Decoder(model).to(dev).eval()
 
     with torch.no_grad(), EG.precision_ctx(args.precision):
         feats = enc(image)
@@ -198,19 +211,30 @@ def main():
 
         nfpn = len(feats) // 2
         f0, f1, f2 = feats[0], feats[1], feats[nfpn - 1]
-        point = torch.full((1, npoints, 2), res / 2.0, device=dev)
-        label = torch.full((1, npoints), -1, dtype=torch.int32, device=dev)
-        label[0, 0] = 1
     # The decoder is exported under its own policy, in its own context. The
     # features it consumes come out of the encoder in whatever dtype that graph
     # ends in, so they are cast to the decoder's input dtype here — `DNNKernels`'
     # `decode` does the same on the device side, from the graph's declared types.
     with torch.no_grad(), EG.precision_ctx(args.decoder_precision):
         df = [t.float() for t in (f0, f1, f2)] if args.decoder_precision == "fp32" else [f0, f1, f2]
-        ep = export(dec, (df[0], df[1], df[2], point, label),
-                    strict=False).run_decompositions()
-        graphs["sam2_decoder"] = EG.convert(ep, ({},) * 5, "sam2_decoder")
-        constants.update(EG.save_constants(ep))
+        for npoints in counts:
+            name = "sam2_decoder" if npoints == counts[0] else f"sam2_decoder_{npoints}"
+            point = torch.full((1, npoints, 2), res / 2.0, device=dev)
+            label = torch.full((1, npoints), -1, dtype=torch.int32, device=dev)
+            label[0, :npoints if args.exact_points is not None else 1] = 1
+            ep = export(dec, (df[0], df[1], df[2], point, label),
+                        strict=False).run_decompositions()
+            decoder = EG.convert(ep, ({},) * 5, name)
+            lifted = EG.save_constants(ep)
+            if npoints != counts[0]:
+                # Lifted constants from this trace may share names with another
+                # trace even when their shapes differ.
+                for buffer in decoder["buffers"]:
+                    if buffer["kind"] == "weight" and buffer["key"] in lifted:
+                        buffer["key"] = f"{name}.{buffer['key']}"
+                lifted = {f"{name}.{key}": value for key, value in lifted.items()}
+            graphs[name] = decoder
+            constants.update(lifted)
 
     hist = {}
     for name, g in graphs.items():

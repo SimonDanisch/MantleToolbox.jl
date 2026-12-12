@@ -1,0 +1,77 @@
+name: WebGPU demo
+
+on:
+  push:
+    branches: [main, sd/webgpu-pages]
+    paths:
+      - 'DemoApp/web/**'
+      - '.github/workflows/webgpu-pages.yml'
+      - 'Project.toml'
+  workflow_dispatch:
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.12'
+      - name: Download and verify the GPU captures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mapfile -t assets < <(awk 'NF {print $2}' DemoApp/web/capture.sha256)
+          for asset in "${assets[@]}"; do
+            gh release download assets-v1 --repo "$GITHUB_REPOSITORY" --pattern "$asset"
+          done
+          sha256sum --check DemoApp/web/capture.sha256
+          mkdir "$RUNNER_TEMP/site"
+          for asset in "${assets[@]}"; do
+            tar -xzf "$asset" -C "$RUNNER_TEMP/site"
+          done
+      - name: Install the Mantle WebGPU executor
+        env:
+          MANTLE_REVISION: ee721e6520ad6a2380ef0de783eb0d490bf1b6bc
+          EXECUTOR_SHA256: f2d55e199b2ee04ec26beb9b7596a6e108438ecd4f99d829642f321f313bf251
+        run: |
+          executor="$RUNNER_TEMP/site/mantle-executor.js"
+          curl --fail --silent --show-error --retry 3 \
+            "https://raw.githubusercontent.com/SimonDanisch/Mantle.jl/$MANTLE_REVISION/ext/MantleWebGPUExt/executor.js" \
+            --output "$executor"
+          printf '%s  %s\n' "$EXECUTOR_SHA256" "$executor" | sha256sum --check
+      - name: Build the static Bonito page
+        env:
+          JULIA_PKG_PRECOMPILE_AUTO: '0'
+        run: |
+          julia --startup-file=no --project=. -e 'using Pkg; Pkg.instantiate(; allow_autoprecomp=false)'
+          julia --startup-file=no --project=. DemoApp/web/page.jl "$RUNNER_TEMP/site"
+          node --input-type=module --check < DemoApp/web/player.js
+          node --input-type=module --check < DemoApp/web/qwen-tokenizer.js
+          node --input-type=module --check < DemoApp/web/flux-demo.js
+          node --input-type=module --check < "$RUNNER_TEMP/site/mantle-executor.js"
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ runner.temp }}/site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment

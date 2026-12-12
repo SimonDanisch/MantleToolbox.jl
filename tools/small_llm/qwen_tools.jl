@@ -4,6 +4,8 @@
 # (test_qwen_tools.jl), as QwenText.render_chat is for plain chats.
 module QwenTools
 
+using JSON3
+
 """A tool the model may call: `parameters` are `name => description` pairs,
 all strings and all required."""
 struct Tool
@@ -20,6 +22,8 @@ function tooljson(t::Tool)
     "{\"type\": \"function\", \"function\": {\"name\": $(pystr(t.name)), \"description\": $(pystr(t.description)), " *
     "\"parameters\": {\"type\": \"object\", \"properties\": {$props}, \"required\": [$req]}}}"
 end
+
+tooljson(t::AbstractDict) = JSON3.write(t)
 
 function pystr(s::AbstractString)
     io=IOBuffer();print(io,'"')
@@ -60,19 +64,33 @@ istoolresponse(c)=startswith(c,"<tool_response>")&&endswith(c,"</tool_response>"
 
 """The template's rendering of `messages` with `tools`, ending in the assistant
 generation prompt. Plain-text content only, as in QwenText.render_chat."""
-function render(messages::AbstractVector{Message};tools::AbstractVector{Tool}=Tool[],thinking::Bool=true)
+function render(messages::AbstractVector{Message}; tools=Tool[], thinking::Bool=true)
+    io = IOBuffer()
+    write_text(parts...) = print(io, parts...)
+    render!(write_text, write_text, messages; tools, thinking)
+    return String(take!(io))
+end
+
+function render!(frame, data, messages; tools=Tool[], thinking::Bool=true)
     isempty(messages) && throw(ArgumentError("no messages"))
     all(m->m.role in ("system","user","assistant","tool"),messages) || throw(ArgumentError("unsupported role"))
-    io=IOBuffer()
     sys=first(messages).role=="system" ? strip(first(messages).content) : nothing
     if !isempty(tools)
-        print(io,"<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>")
-        foreach(t->print(io,"\n",tooljson(t)),tools)
-        print(io,"\n</tools>",INSTRUCTIONS)
-        sys===nothing || isempty(sys) || print(io,"\n\n",sys)
-        print(io,"<|im_end|>\n")
+        frame("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>")
+        for tool in tools
+            frame("\n")
+            data(tooljson(tool))
+        end
+        frame("\n</tools>", INSTRUCTIONS)
+        if sys !== nothing && !isempty(sys)
+            frame("\n\n")
+            data(sys)
+        end
+        frame("<|im_end|>\n")
     elseif sys!==nothing
-        print(io,"<|im_start|>system\n",sys,"<|im_end|>\n")
+        frame("<|im_start|>system\n")
+        data(sys)
+        frame("<|im_end|>\n")
     end
     lastquery=findlast(m->m.role=="user"&&!istoolresponse(strip(m.content)),messages)
     lastquery===nothing && throw(ArgumentError("no user query"))
@@ -81,7 +99,9 @@ function render(messages::AbstractVector{Message};tools::AbstractVector{Tool}=To
         if m.role=="system"
             i==1 || throw(ArgumentError("system message must be first"))
         elseif m.role=="user"
-            print(io,"<|im_start|>user\n",content,"<|im_end|>\n")
+            frame("<|im_start|>user\n")
+            data(content)
+            frame("<|im_end|>\n")
         elseif m.role=="assistant"
             reasoning=""
             if m.reasoning!==nothing
@@ -92,28 +112,35 @@ function render(messages::AbstractVector{Message};tools::AbstractVector{Tool}=To
                 content=String(lstrip(last(parts),'\n'))
             end
             reasoning=String(strip(reasoning))
-            if i>lastquery
-                print(io,"<|im_start|>assistant\n<think>\n",reasoning,"\n</think>\n\n",content)
-            else
-                print(io,"<|im_start|>assistant\n",content)
+            frame("<|im_start|>assistant\n")
+            if i > lastquery
+                frame("<think>\n")
+                data(reasoning)
+                frame("\n</think>\n\n")
             end
+            data(content)
             for (j,c) in enumerate(m.calls)
-                print(io,j>1 ? "\n<tool_call>\n" : isempty(strip(content)) ? "<tool_call>\n" : "\n\n<tool_call>\n","<function=",c.name,">\n")
+                frame(j>1 ? "\n<tool_call>\n" : isempty(strip(content)) ? "<tool_call>\n" : "\n\n<tool_call>\n",
+                      "<function=", c.name, ">\n")
                 for (k,v) in c.arguments
-                    print(io,"<parameter=",k,">\n",v,"\n</parameter>\n")
+                    frame("<parameter=", k, ">\n")
+                    data(v)
+                    frame("\n</parameter>\n")
                 end
-                print(io,"</function>\n</tool_call>")
+                frame("</function>\n</tool_call>")
             end
-            print(io,"<|im_end|>\n")
+            frame("<|im_end|>\n")
         else
-            i>1 && messages[i-1].role!="tool" && print(io,"<|im_start|>user")
-            print(io,"\n<tool_response>\n",content,"\n</tool_response>")
-            (i==length(messages) || messages[i+1].role!="tool") && print(io,"<|im_end|>\n")
+            i>1 && messages[i-1].role!="tool" && frame("<|im_start|>user")
+            frame("\n<tool_response>\n")
+            data(content)
+            frame("\n</tool_response>")
+            (i==length(messages) || messages[i+1].role!="tool") && frame("<|im_end|>\n")
         end
     end
-    print(io,"<|im_start|>assistant\n<think>\n")
-    thinking || print(io,"\n</think>\n\n")
-    String(take!(io))
+    frame("<|im_start|>assistant\n<think>\n")
+    thinking || frame("\n</think>\n\n")
+    return nothing
 end
 
 """What follows the model's `</tool_call>` once the tool has answered: the end
@@ -130,14 +157,15 @@ function parsecall(text::AbstractString)
     start===nothing && return "no <tool_call> before </tool_call>"
     body=text[last(start)+1:end]
     body=replace(body,r"</tool_call>\s*$"=>"")
-    m=match(r"^\s*<function=([A-Za-z_][A-Za-z0-9_]*)>\n(.*?)</function>\s*$"s,body)
+    m=match(r"^\s*<function=([A-Za-z0-9_-]+)>\r?\n(.*?)</function>\s*$"s,body)
     m===nothing && return "expected <function=NAME> ... </function> inside <tool_call>"
     args=Pair{String,String}[]
     rest=m.captures[2]
-    for p in eachmatch(r"<parameter=([A-Za-z_][A-Za-z0-9_]*)>\n?(.*?)\n?</parameter>\n?"s,rest)
+    pattern = r"<parameter=([^>\r\n]+)>\r?\n?(.*?)\r?\n?</parameter>\r?\n?"s
+    for p in eachmatch(pattern,rest)
         push!(args,String(p.captures[1])=>String(p.captures[2]))
     end
-    stripped=replace(rest,r"<parameter=([A-Za-z_][A-Za-z0-9_]*)>\n?(.*?)\n?</parameter>\n?"s=>"")
+    stripped=replace(rest,pattern=>"")
     isempty(strip(stripped)) || return "text outside <parameter=...> blocks"
     Call(String(m.captures[1]),args)
 end

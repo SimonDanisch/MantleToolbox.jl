@@ -16,7 +16,9 @@ ImageFiltering = "6a3955dd-da59-5b1f-98d4-e7296123deb5"
 Lavapipe_jll = "89601188-ea2b-501d-a121-fa144db6cabf"
 PNGFiles = "f57f5aa1-a3ce-4bc8-8ab9-96f992907883"
 
+Bonito = "824d6782-a2ef-11e9-3a09-e5662e0c26f8"
 Lava = "3a680b1f-cb25-4bee-9cf7-bc880b76dc8c"
+Shaders = "db21850c-3912-49b5-b1da-d25e1b8ca438"
 KernelInterface = "4ee993da-d684-4d17-a7dd-4e58e78d92bf"
 KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
 GPUArrays = "0c68f7d7-f131-5f86-a1c3-88cf8149b2d7"
@@ -31,6 +33,7 @@ BonsaiRunner = "f8e6003a-513a-4f5e-98bb-1b2c050ff941"
 DNNKernels = "b7e4a0c2-3f51-4d8e-9a1b-6c2d5e8f7a30"
 MantleBLAS = "8a555623-cf84-4ff4-a9da-84ed3ee42d35"
 DepthAnythingRunner = "acf050f5-8d8b-44a6-839a-ace43aa41d7c"
+FluxKleinRunner = "df7e011a-8407-4227-af4d-11f9843eaa40"
 PPOCRRunner = "e16c7811-b8c1-4791-91d8-75b683fe5914"
 UVDocRunner = "7c6dc493-cef7-40e2-b25f-97e481222d57"
 PPDocLayoutRunner = "af74545c-bb7d-41de-988c-5d37636a6f7a"
@@ -50,6 +53,7 @@ Trellis2Runner = "132bbc23-6b1f-4c4d-8a8f-ddd903457cf1"
 WhisperRunner = "6f1a5d52-5102-48dc-988e-ecb6f8c89f5e"
 
 [compat]
+Bonito = "5.3"
 Lavapipe_jll = ">= 26.2.5"
 Raycore = "0.3"
 Vulkan = "0.7"
@@ -61,6 +65,7 @@ BonsaiRunner = {path = "BonsaiRunner"}
 DNNKernels = {path = "DNNKernels"}
 MantleBLAS = {path = "MantleBLAS"}
 DepthAnythingRunner = {path = "DepthAnythingRunner"}
+FluxKleinRunner = {path = "FluxKleinRunner"}
 PPOCRRunner = {path = "PPOCRRunner"}
 UVDocRunner = {path = "UVDocRunner"}
 PPDocLayoutRunner = {path = "PPDocLayoutRunner"}
@@ -80,5 +85,6 @@ Trellis2Runner = {path = "Trellis2Runner"}
 WhisperRunner = {path = "WhisperRunner"}
 Lava = {url = "https://github.com/SimonDanisch/Lava.jl", rev = "main"}
 Mantle = {url = "https://github.com/SimonDanisch/Mantle.jl", rev = "main", subdir = "Mantle"}
+Shaders = {url = "https://github.com/SimonDanisch/Mantle.jl", rev = "main", subdir = "Shaders"}
 Metal = {url = "https://github.com/JuliaGPU/Metal.jl", rev = "main"}
 Raycore = {url = "https://github.com/JuliaGeometry/Raycore.jl", rev = "master"}

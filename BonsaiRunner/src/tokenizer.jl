@@ -47,16 +47,23 @@ function BonsaiTokenizer(file::GGUFFile)
     special = sort!([tokens[i] => i-1 for i in eachindex(tokens) if types[i] != 1];
                     by=p -> (-ncodeunits(first(p)), first(p)))
     BonsaiTokenizer(tokens, lookup, ranks, types, enc, dec, special,
-        Int(md["tokenizer.ggml.bos_token_id"]), Int(md["tokenizer.ggml.eos_token_id"]))
+        Int(get(md, "tokenizer.ggml.bos_token_id", -1)), Int(md["tokenizer.ggml.eos_token_id"]))
 end
 
 # The exact qwen35 pre-tokenizer from the reference fork. Its combining-mark
 # branch is the one difference from Qwen2's otherwise similar expression.
 const QWEN35_SPLIT = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 
-function _encodeordinary!(out, tk::BonsaiTokenizer, text::AbstractString)
+function _encodeordinary!(out, tk::BonsaiTokenizer, text::AbstractString, ignore_merges)
     for match in eachmatch(QWEN35_SPLIT, text)
         mapped = String([tk.byteencoder[Int(b) + 1] for b in codeunits(match.match)])
+        if ignore_merges
+            id = get(tk.strtotoken, mapped, nothing)
+            if id !== nothing
+                push!(out, id)
+                continue
+            end
+        end
         syms = [string(c) for c in mapped]
         n = length(syms)
         n == 0 && continue
@@ -105,7 +112,7 @@ function _encodeordinary!(out, tk::BonsaiTokenizer, text::AbstractString)
     out
 end
 
-function encode(tk::BonsaiTokenizer, text::AbstractString)
+function encode(tk::BonsaiTokenizer, text::AbstractString; ignore_merges::Bool=false)
     out = Int[]
     isempty(text) && return out
     pos = firstindex(text)
@@ -121,11 +128,11 @@ function encode(tk::BonsaiTokenizer, text::AbstractString)
             end
         end
         if best === nothing
-            _encodeordinary!(out, tk, SubString(text, pos))
+            _encodeordinary!(out, tk, SubString(text, pos), ignore_merges)
             break
         end
         if pos < first(best)
-            _encodeordinary!(out, tk, SubString(text, pos, prevind(text, first(best))))
+            _encodeordinary!(out, tk, SubString(text, pos, prevind(text, first(best))), ignore_merges)
         end
         push!(out, bestid)
         pos = nextind(text, last(best))

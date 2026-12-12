@@ -70,7 +70,7 @@ function routed_q4_gemv!(out,Q,xq,xds,selected,status,m::Int32,ne::Int32,topk::I
         end
     end
     if SG>=32
-        acc=DK.q4k_sum32(acc)
+        acc=DK.kqgemv_sum(acc,Val(32))
     else
         # A software Vulkan subgroup can be 8 lanes. Reduce the same logical
         # 32-lane row through shared memory, without a second CPU algorithm.

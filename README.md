@@ -15,6 +15,10 @@ images, video, speech, text, and 3D.
 Every picture below was made by these packages on one Radeon 8060S, and the inputs
 too: Qwen-Image drew them, and the other models took it from there.
 
+The [Bonito WebGPU demos](https://simondanisch.github.io/MantleToolbox.jl/) run
+Hikari with Open Image Denoise, Neural LUT, Depth Anything V2, UVDoc, and
+interactive SAM 2.1 directly in a browser. See the [demo build guide](DemoApp/web/README.md).
+
 <table>
 <tr>
 <td><img src="media/qwenimage/fox.jpg" width="240"></td>
@@ -71,6 +75,7 @@ too: Qwen-Image drew them, and the other models took it from there.
 | [`HorizonRunner`](HorizonRunner/README.md) | K2 Horizon 32B: Q4_K_M generation, graphs/tokenizer/weights as lazy artifacts | Apache-2.0 |
 | [`Qwen3EmbeddingRunner`](Qwen3EmbeddingRunner/README.md) | Qwen3-Embedding-0.6B: text embeddings for retrieval | Apache-2.0 |
 | [`Trellis2Runner`](Trellis2Runner/README.md) | TRELLIS.2: image to textured mesh | see upstream |
+| [`FluxKleinRunner`](FluxKleinRunner/README.md) | FLUX.2-klein 4B and 9B text-to-image and multi-reference editing in 4 steps. Select the original checkpoint or the packed 4B INT8 artifacts. | Apache-2.0 (4B); 9B weights are **non-commercial** |
 
 The repository itself has no LICENSE file yet. The pictures on this page start
 from Qwen-Image 2.1, whose licence is for non-commercial research use.
