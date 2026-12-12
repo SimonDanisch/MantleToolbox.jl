@@ -27,10 +27,15 @@ end
     r,c=matrix_coordinates(o,row,column)
     o.offset+r*o.row_stride+c*o.column_stride
 end
-struct OutputBiasMap{M}
+"The bias element of each fragment element: its row's or column's ([`bias_index`](@ref))."
+struct OutputBiasMap{M,D}
     output::M
+    dimension::D
 end
-@inline (m::OutputBiasMap)(r,c)=first(matrix_coordinates(m.output,r,c))
+@inline function (m::OutputBiasMap)(r,c)
+    row,column=matrix_coordinates(m.output,r,c)
+    bias_index(m.dimension,row,column)
+end
 struct OutputBounds{Map,I}
     output::Map
     rows::I
@@ -64,7 +69,8 @@ end
 
 mapped_matrix(plan)=mapped(plan.matrix)
 operand_memory_layout(plan,op)=operand_memory_layout(plan.matrix,op,plan.copy_a.destination,plan.copy_b.destination)
-plan_scratch_bytes(plan)=mapped_matrix(plan) ? 0 : scratch_bytes(plan_tile(plan))
+shared_matrix_operands(plan) = atom_contract(mma_atom(plan.matrix)) isa SharedMatrixOperands
+plan_scratch_bytes(plan) = epilogue_scratch(atom_contract(mma_atom(plan.matrix)), plan_tile(plan))
 function mapped_multiply_body(plan)
     tile=plan_tile(plan); p=params(tile); I=p.I
     ma=QuoteNode(operand_memory_layout(plan,:A)); mb=QuoteNode(operand_memory_layout(plan,:B))
@@ -99,7 +105,7 @@ function mapped_epilogue_value_body(plan,AI)
         end
         if bias!==nothing
             b=Shaders.coopmat_load_mapped($accumulator,
-                pointer(bias),OutputBiasMap(output_map),output_mask)
+                pointer(bias),OutputBiasMap(output_map,biasdim),output_mask)
             acc=Shaders.coopmat_add(acc,b)
         end
         # Convert before the user's elementwise operation, matching gemm!'s

@@ -1,6 +1,6 @@
 """
-    tune(C, A, B; configs=nothing, rounds=24, finalists=6, target_seconds=0.01, rest_seconds=5,
-         cache=false, verbose=true)
+    tune(C, A, B; bias=nothing, epi=identity, configs=nothing, rounds=24, finalists=6,
+         target_seconds=0.01, rest_seconds=5, cache=false, verbose=true)
 
 Measure the derived plans ([`derive`](@ref)) for this device, shape, input types and
 output type, each unsplit and with its heuristic split count. Return `(ranking, seconds)`
@@ -36,7 +36,7 @@ by more than three standard errors of that median, estimated from the spread of 
 ratios.
 
 Tuning writes to a separate output with the same strides as `C`; it preserves `C`,
-`A`, and `B`. It measures the complete default operation (α=1, β=0, no epilogue),
+`A`, and `B`. It measures α=1, β=0 with the supplied bias and epilogue,
 including any split-K reduction. Matrix-vector tuning is not supported. It can
 compile many kernels, so call it explicitly when a shape will be reused; with `verbose`,
 it prints a line per candidate compiled. `configs` replaces the derived plans by a supplied
@@ -44,18 +44,19 @@ collection of GemmPlans or explicit execution choices. Plans are preserved uncha
 tested against the actual operation and the device's facts; a bare plan is measured
 unsplit and split.
 
-With `cache=true`, install the pick for ordinary `gemm!` calls of the same operation
-(shape, types, input layouts, output edge class) on every device with the same facts;
-[`save_tuning`](@ref) stores the installed choices in a table. It applies only to the
-measured default operation; explicit rankings take precedence. No ordinary call benchmarks
-implicitly. Use [`clear_tuning!`](@ref) to discard tuned choices.
+With `cache=true`, install the pick for the same operation and device facts,
+including the bias element type and the activation registered with `Mantle.activationkind`.
+[`save_tuning`](@ref) stores these choices in a table. Explicit rankings take precedence.
+No ordinary call benchmarks implicitly. Use [`clear_tuning!`](@ref) to discard tuned choices.
 """
-function tune(C, A, B; configs=nothing, rounds::Int=24, finalists::Int=6, target_seconds::Real=0.01,
+function tune(C, A, B; bias=nothing, epi=identity, configs=nothing, rounds::Int=24, finalists::Int=6, target_seconds::Real=0.01,
               rest_seconds::Real=5, cache::Bool=false, verbose::Bool=true)
     M, N, K = checkdims(C, A, B)
     M > 0 && N > 1 && K > 0 || throw(ArgumentError("tuning requires M,K > 0 and N > 1"))
     rounds > 0 && finalists > 0 && target_seconds > 0 && rest_seconds >= 0 ||
         throw(ArgumentError("timing limits must be positive"))
+    cache && tuning_epilogue(bias, epi) === nothing &&
+        throw(ArgumentError("tuning cache requires a known GEMM bias type and activation"))
     output = gemmstrides(C)
     c = output[1]
     dev = Mantle.Device(Mantle.KernelAbstractions.get_backend(c))
@@ -74,7 +75,7 @@ function tune(C, A, B; configs=nothing, rounds::Int=24, finalists::Int=6, target
         compiling = time()
         splits = choice.splits
         P = splits == 1 ? nothing : get!(() -> Mantle.splitscratch(C, M, N, splits), partials, splits)
-        launches = gemm_launches(choice, C, A, B; partials = P)
+        launches = gemm_launches(choice, C, A, B; bias, epi, partials = P)
         # Both the GEMM and reduction put their output buffer first.
         lastlaunch = last(launches)
         launches[end] = KernelLaunch(lastlaunch.kern,
@@ -90,7 +91,7 @@ function tune(C, A, B; configs=nothing, rounds::Int=24, finalists::Int=6, target
     measured = rankmeasured((i, n) -> timedlaunches(dev, trials[i], n), length(trials), reference;
                             prefer_reference=pool[reference] == untuned, rounds, finalists, target_seconds,
                             rest_seconds)
-    cache && installchoice!(dev,C,A,B,pool[first(measured.order)])
+    cache && installchoice!(dev,C,A,B,pool[first(measured.order)]; bias, epi)
     return (ranking=Tuple(pool[measured.order]), seconds=measured.seconds)
 end
 
@@ -102,7 +103,7 @@ or of the derived plans, each unsplit and with its split count, the untuned choi
 them.
 """
 function tuningpool(dev, C, A, B, M, N, K; configs=nothing)
-    available = configs === nothing ? derive(GemmOperation(C, A, B), Mantle.caps(dev)) : collect(configs)
+    available = configs === nothing ? tuning_plans(dev, C, A, B) : collect(configs)
     pool = tuningchoices(available, dev, C, A, B, M, N, K)
     untuned = derivedexecution(dev, C, A, B)
     configs === nothing && !(untuned in pool) && pushfirst!(pool, untuned)
@@ -110,12 +111,27 @@ function tuningpool(dev, C, A, B, M, N, K; configs=nothing)
     return pool, untuned
 end
 
+function tuning_plans(dev, C, A, B)
+    op = GemmOperation(C, A, B)
+    facts = Mantle.caps(dev)
+    plans = GemmPlan[derive(op, facts)...]
+    staged = staged_matrix_facts(dev, facts)
+    if staged !== nothing
+        append!(plans, (build(spec, op) for spec in staged_matrix_specs(op, staged; alternatives = true)))
+    end
+    return plans
+end
+
+function tuning_plans(dev, C, A::PackedInt8Weights, B)
+    op = PackedInt8Operation(C, A, B)
+    return [build(spec, op) for spec in packed_int8_specs(dev, op; alternatives = true)]
+end
+
 "The prepared executions of `available`: a bare plan unsplit and with its split count."
 function tuningchoices(available, dev, C, A, B, M, N, K)
-    facts = Mantle.caps(dev)
     choices = ExecutionChoice[]
     for entry in available
-        pool = entry isa GemmPlan ? [(entry, s) for s in unique((splitsfor(entry, facts, M, N, K), 1))] :
+        pool = entry isa GemmPlan ? [(entry, s) for s in unique((splitsfor(entry, plan_facts(dev, entry), M, N, K), 1))] :
             [(entry.config, entry.splits)]
         for (plan, splits) in pool
             selected = prepare_execution(plan, splits, dev, C, A, B)

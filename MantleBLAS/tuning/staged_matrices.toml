@@ -1,0 +1,99 @@
+# Radeon 8060S, Electron 38 / Chromium 140. Median GPU timestamps for TRELLIS.2
+# projection and attention shapes, including ragged token counts.
+[[schedule]]
+adapter = "WebGPU amd rdna-3"
+subgroup = 64
+shared_bytes = 65536
+depth = 0
+store_stage = 1
+order = "pipeliner"
+tiles = 4
+k_tiles = 2
+group = 4
+
+# These projection products prefer the larger workgroup mapping on this adapter.
+[[schedule.traversal]]
+output = "Float16"
+layouts = ["r", "k"]
+group = 8
+problems = [[24576, 4118, 4096], [12288, 4118, 4096], [4096, 4118, 12288]]
+
+# Full tiles use the generated single-buffer Tensile schedule. The partial
+# column tile keeps the guarded plan. Both dispatches were timed together.
+[[schedule.column_peeling]]
+output = "Float16"
+layouts = ["r", "k"]
+subgroups = 2
+tiles = 8
+k_tiles = 2
+tile = [64, 64, 32]
+transpose_schedule = true
+depth = 1
+store_stage = 1
+order = "tensile"
+group = 8
+problems = [[24576, 4118, 4096], [12288, 4118, 4096]]
+
+[[schedule.column_peeling]]
+output = "Float16"
+layouts = ["r", "k"]
+subgroups = 2
+tiles = 8
+k_tiles = 2
+tile = [64, 64, 32]
+transpose_schedule = true
+depth = 1
+store_stage = 1
+order = "tensile"
+group = 4
+problems = [[4096, 4118, 12288]]
+
+[[schedule.column_peeling]]
+output = "Float16"
+layouts = ["r", "k"]
+tiles = 8
+k_tiles = 2
+tile = [64, 32, 32]
+transpose_schedule = true
+depth = 1
+store_stage = 1
+order = "tensile"
+group = 8
+problems = [[24576, 4118, 4096], [12288, 4118, 4096]]
+
+[[schedule.column_peeling]]
+output = "Float16"
+layouts = ["r", "k"]
+tiles = 8
+k_tiles = 2
+tile = [64, 32, 32]
+transpose_schedule = true
+depth = 1
+store_stage = 1
+order = "tensile"
+group = 4
+problems = [[4096, 4118, 12288]]
+
+[[schedule.column_peeling]]
+output = "Float16"
+layouts = ["r", "k"]
+tiles = 16
+k_tiles = 2
+tile = [64, 32, 32]
+depth = 1
+store_stage = 1
+order = "tensile"
+group = 4
+problems = [[1536, 3957, 8192], [1536, 3958, 8192], [1536, 3964, 8192]]
+
+# Online softmax and opaque accumulators using shared memory for rescaling.
+[[schedule.online_attention]]
+layouts = ["k", "k", "r"]
+tiles = 4
+k_tiles = 2
+problems = [[512, 512, 128, 128, 12, 1], [1024, 1024, 128, 128, 12, 1],
+            [3957, 3957, 128, 128, 12, 1], [3958, 3958, 128, 128, 12, 1],
+            [3964, 3964, 128, 128, 12, 1], [4096, 4096, 128, 128, 12, 1],
+            [3957, 1029, 128, 128, 12, 1], [3964, 1029, 128, 128, 12, 1], [4096, 1029, 128, 128, 12, 1],
+            [4096, 4118, 128, 128, 32, 1], [4096, 4224, 128, 128, 32, 1],
+            [4096, 4480, 128, 128, 32, 1], [4096, 5120, 128, 128, 32, 1]]

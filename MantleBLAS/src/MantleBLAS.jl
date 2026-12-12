@@ -37,10 +37,19 @@ include("plan_host.jl")
 include("derive.jl")
 include("gemv.jl")
 include("select.jl")
+include("convolution.jl")
+include("packed_blocks.jl")
+include("packed_int8.jl")
+include("packed_gemv.jl")
+include("gemm_codegen.jl")
 include("tuning_cache.jl")
 include("tuning.jl")
+include("attention_derive.jl")
+include("attention.jl")
 
-export gemm!, tune, clear_tuning!, ExecutionChoice
+export gemm!, conv!, tune, clear_tuning!, ExecutionChoice
+export PackedInt8Weights
+export attention!
 
 # The package's table of tuned choices ([`load_tuning!`](@ref)).
 __init__() = (load_tuning!(); nothing)

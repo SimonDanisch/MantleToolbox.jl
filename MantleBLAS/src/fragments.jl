@@ -40,7 +40,7 @@ end
 # An opaque fragment of an affine shared tile: column-major where the tile's minor
 # dimension is the fragment's rows, row-major (`Val(true)`) where it is K.
 function load_a_expr(::Type{Cooperative{M,N,K}}, P) where {M,N,K}
-    LD = smem_ld(P, :A); tile = plan_tile(P); I = params(tile).I; sw = sharedwidth(tile)
+    LD = smem_ld(P, :A); tile = plan_tile(P); I = params(tile).I; sw = sharedwidth(P)
     vecdim(P, :A) === :k && return :(a_i = AcceleratedMatrix{Float16,$M,$K,MatrixA}(
         sA, oA + $I(1) + (am + $I((i - 1) * $M)) * $I($LD) +
         $I((kt - 1) * $(K ÷ sw)), $I($LD), Val(true)))
@@ -48,7 +48,7 @@ function load_a_expr(::Type{Cooperative{M,N,K}}, P) where {M,N,K}
         sA, oA + $I(1) + (am + $I((i - 1) * $M)) ÷ $I($sw) + $I((kt - 1) * $(K * LD)), $I($LD)))
 end
 function load_b_expr(::Type{Cooperative{M,N,K}}, P) where {M,N,K}
-    LD = smem_ld(P, :B); tile = plan_tile(P); I = params(tile).I; sw = sharedwidth(tile)
+    LD = smem_ld(P, :B); tile = plan_tile(P); I = params(tile).I; sw = sharedwidth(P)
     vecdim(P, :B) === :r && return :(b_j = AcceleratedMatrix{Float16,$K,$N,MatrixB}(
         sB, oB + $I(1) + (an + $I((j - 1) * $N)) ÷ $I($sw) +
         $I((kt - 1) * $(K * LD)), $I($LD), Val(true)))
@@ -70,19 +70,37 @@ struct UnitScale end
 @inline Base.:*(v::Float32, ::UnitScale) = v
 epilogue_scale(α::Float32) = α == 1f0 ? UnitScale() : α
 
+# Let graph access inference see that an overwrite never reads its output.
+struct ZeroBeta end
+@inline Base.iszero(::ZeroBeta) = true
+epilogue_beta(β::Float32) = iszero(β) ? ZeroBeta() : β
+
 # Epilogue of one output element: alpha, beta, row bias, conversion, then `epi`.
 @inline function store_fragment!(C, off, ld, c::AcceleratedMatrix{Float32,M,N,Accumulator}, epi::F) where {M,N,F}
     m = convert(AcceleratedMatrix{eltype(C),M,N,Accumulator}, c)
     if F !== typeof(identity)
         n = coopmat_length(AcceleratedMatrix{eltype(C),M,N,Accumulator})
         for i in Int32(0):(n - Int32(1))
-            m = coopmat_setcomp(m, i, epi(coopmat_getcomp(m, i)))
+            m = coopmat_setcomp(m, i, eltype(C)(epi(coopmat_getcomp(m, i))))
         end
     end
     copyto!(pointer(C), off, ld, m)
     return nothing
 end
 
+"""The index of output element `(i, j)` (from 0) into a bias along C's dimension `D`:
+dimension 1 a bias per row (`gemm!`), 2 a bias per column (a convolution's per output
+channel). `biasdim` names it in every epilogue."""
+@inline bias_index(::Val{1}, i, j) = i
+@inline bias_index(::Val{2}, i, j) = j
+
+"""The bias of an `M x N` accumulator fragment at output row `i`, column `j` (from 0), of
+type `F`: a load with stride zero down the rows of a per-row bias, along the columns
+(row-major) of a per-column one."""
+@inline bias_fragment(::Val{1}, ::Type{F}, bp, i, j) where {F} = F(bp, Int(i) + 1, 0)
+@inline bias_fragment(::Val{2}, ::Type{F}, bp, i, j) where {F} = F(bp, Int(j) + 1, 0, Val(true))
+
+# One output element: alpha, beta, bias element `i` ([`bias_index`](@ref)), conversion, then `epi`.
 @inline function outval(C, ci, v::Float32, α, β, bias, i, epi)
     v = v * α
     iszero(β) || (v = muladd(Float32(@inbounds C[ci]), β, v))
@@ -91,20 +109,21 @@ end
 end
 
 """
-    epilogue_expr(P, SO, AI, U)
+    epilogue_expr(P, SO, AI, U; vector = false)
 
 The tile's output: each accumulator fragment `c_i_j` stored by its atom's `store_expr`, or
 through the shared staging tiles (`SO`, [`shared_store_expr`](@ref)), as the output's
 [`GlobalStore`](@ref) atom ([`output_store`](@ref)) says. `AI` is the type of full-array
 address arithmetic, `U` the [`bounded_offset_type`](@ref) of an edge tile's stores.
 """
-function epilogue_expr(P, SO, AI, U)
+function epilogue_expr(P, SO, AI, U; vector = false)
     tile = plan_tile(P); p = params(tile)
     fragments(ex) = quote
         Base.Cartesian.@nexprs $(p.STN) j -> Base.Cartesian.@nexprs $(p.STM) i -> begin
             $ex
         end
     end
+    shared_matrix_operands(P) && return matrix_scratch_epilogue(p.AT, tile, fragments, vector)
     SO && return fragments(shared_store_expr(P))
     output_epilogue(atom_bounds(output_store(tile)), p.AT, tile, AI, U, fragments)
 end
@@ -139,13 +158,14 @@ end
 
 """The output value of an edge tile's element: `v α + prior β + bias`, converted, through
 `epi`. `prior` is `nothing` where β is zero: the edge epilogue tests β once per tile
-(CUTLASS's `is_source_needed`, Tensile's beta and no-beta stores). A row past C reads the
-bias of C's last row; its store is dropped."""
-@inline function edgeval(v::Float32, α, prior, β, bias, row, M, epi, ::Type{T}) where {T}
+(CUTLASS's `is_source_needed`, Tensile's beta and no-beta stores). `index` is the element's
+bias index ([`bias_index`](@ref)) and `extent` the bias's length: an element past C reads
+the bias's last element; its store is dropped."""
+@inline function edgeval(v::Float32, α, prior, β, bias, index, extent, epi, ::Type{T}) where {T}
     v = v * α
     prior === nothing || (v = muladd(Float32(prior), β, v))
-    bias === nothing || (v += Float32(@inbounds bias[min(row, M - one(M)) + one(M)]))
-    return epi(T(v))
+    bias === nothing || (v += Float32(@inbounds bias[min(index, extent - one(extent)) + one(extent)]))
+    return T(epi(T(v)))
 end
 
 """
@@ -169,7 +189,8 @@ function edge_store_expr(::Type{AT}, cfg, AI, U, fragments) where {TM,TN,AT<:Out
             c = an + $I((j - 1) * $(atom_n(AT))) + lc * $I($TN) + $I(u - 1)
             o = ifelse(elem_less((tm + r, tn + c), (M, N)), output_offset(r, c, cr, cc, eltype(C), $U), $(outside(U)))
             Shaders.bounded_store!(cbase, o, climit,
-                edgeval(c_i_j[(u - 1) * $TM + t], α, $prior, β, bias, tm + r, M, epi, eltype(C)))
+                edgeval(c_i_j[(u - 1) * $TM + t], α, $prior, β, bias, bias_index(biasdim, tm + r, tn + c),
+                        bias_index(biasdim, M, N), epi, eltype(C)))
         end
     end)
     quote
@@ -196,7 +217,7 @@ function store_expr(::Type{AT}, cfg) where {TM,TN,AT<:OuterProduct{TM,TN}}
             gi = tm + am + $I((i - 1) * $(atom_m(AT))) + $(fragment_row(AT, I, :($I(t - 1))))
             gj = tn + an + $I((j - 1) * $(atom_n(AT))) + lc * $I($TN) + $I(u - 1)
             ci = co + gi * cr + gj * cc
-            @inbounds C[ci] = outval(C, ci, c_i_j[q], α, β, bias, gi, epi)
+            @inbounds C[ci] = outval(C, ci, c_i_j[q], α, β, bias, bias_index(biasdim, gi, gj), epi)
         end
     end
 end
@@ -206,9 +227,10 @@ function store_expr(::Type{Cooperative{M,N,K}}, cfg) where {M,N,K}
     quote
         gi0 = tm + am + $I((i - 1) * $M)
         gj0 = tn + an + $I((j - 1) * $N)
-        # α A B, then the bias as a stride-0 load down the tile's rows
+        # α A B, then the bias as a stride-0 load along its dimension of the tile
         acc = scale(c_i_j, α)
-        bias === nothing || (acc = Mantle.coopmat_add(acc, convert(AcceleratedMatrix{Float32,$M,$N,Accumulator}, AcceleratedMatrix{eltype(bias),$M,$N,Accumulator}(bp, Int(gi0) + 1, 0))))
+        bias === nothing || (acc = Mantle.coopmat_add(acc, convert(AcceleratedMatrix{Float32,$M,$N,Accumulator},
+            bias_fragment(biasdim, AcceleratedMatrix{eltype(bias),$M,$N,Accumulator}, bp, gi0, gj0))))
         store_fragment!(C, Int(co + gi0 + gj0 * cc), Int(cc), acc, epi)
     end
 end
@@ -237,7 +259,8 @@ function edge_store_expr(::Type{Cooperative{M,N,K}}, cfg, AI, U, fragments) wher
             r = am + $I((i - 1) * $M) + er; c = an + $I((j - 1) * $N) + ec
             o = ifelse(elem_less((tm + r, tn + c), (M, N)), output_offset(r, c, cr, cc, eltype(C), $U), $(outside(U)))
             Shaders.bounded_store!(cbase, o, climit,
-                edgeval((@inbounds sC[s * $I($(M * N)) + e + $I(1)]), α, $prior, β, bias, tm + r, M, epi, eltype(C)))
+                edgeval((@inbounds sC[s * $I($(M * N)) + e + $I(1)]), α, $prior, β, bias,
+                        bias_index(biasdim, tm + r, tn + c), bias_index(biasdim, M, N), epi, eltype(C)))
         end
         KI.barrier(KI.LOCAL_MEM_FENCE)
     end)
@@ -251,9 +274,47 @@ function edge_store_expr(::Type{Cooperative{M,N,K}}, cfg, AI, U, fragments) wher
     end
 end
 
+"""Stage the accumulator tile, then have the workgroup stream the elements to storage.
+Where the host proved pairs share one aligned word, write the two fp16 results together."""
+function matrix_scratch_epilogue(::Type{Cooperative{M,N,K}}, cfg, fragments, packed::Bool) where {M,N,K}
+    p = params(cfg); I = p.I; L = p.L
+    BM, BN = bm(cfg), bn(cfg)
+    width = packed ? 2 : 1
+    step = width * wgsize(cfg)
+    BM * BN % step == 0 || throw(UnsupportedPlan("an output tile must spread over its workgroup"))
+    stage = fragments(quote
+        r = am + $I((i - 1) * $M)
+        c = an + $I((j - 1) * $N)
+        copyto!(sC, Int(r + c * $I($BM)) + 1, $BM, c_i_j)
+    end)
+    store = packed ? quote
+        @inbounds begin
+            x = outval(C, ci, sC[e + $I(1)], α, β, bias, bias_index(biasdim, r, c), epi)
+            y = outval(C, ci + $I(1), sC[e + $I(2)], α, β, bias, bias_index(biasdim, r + $I(1), c), epi)
+        end
+        unsafe_store!(Mantle.retype_pointer(UInt32, pointer(C, ci)), packhalves(x, y).value)
+    end : quote
+        @inbounds C[ci] = outval(C, ci, sC[e + $I(1)], α, β, bias, bias_index(biasdim, r, c), epi)
+    end
+    quote
+        $stage
+        KI.barrier(KI.LOCAL_MEM_FENCE)
+        Base.Cartesian.@nexprs $(BM * BN ÷ step) q -> begin
+            e = tid * $I($width) + $I($step) * $I(q - 1)
+            c, r = divrem(e, $I($BM))
+            r += tm; c += tn
+            if $(p.EXACT) || (r < M && c < N)
+                ci = co + r * cr + c * cc
+                $store
+            end
+        end
+    end
+end
+
 """Fp32 scratch the epilogue needs, in bytes: one accumulator tile per subgroup for an
 inexact cooperative-matrix tile, nothing otherwise."""
-scratch_bytes(tile) = (p = params(tile); p.AT <: Cooperative && !p.EXACT ? p.WM * p.WN * atom_m(p.AT) * atom_n(p.AT) * 4 : 0)
+scratch_bytes(tile) = (p = params(tile); p.AT <: Cooperative && !p.EXACT ? matrix_scratch_bytes(tile) : 0)
+matrix_scratch_bytes(tile) = (p = params(tile); p.WM * p.WN * atom_m(p.AT) * atom_n(p.AT) * sizeof(Float32))
 
 # Large matrix fragments cost many registers to address their scattered global
 # stores. Once the main loop finishes, reuse the input tiles for dense fragments
@@ -265,7 +326,7 @@ function shared_output(P, ::Type{T}, wide, K) where {T}
     T === Float16 && wide && p.EXACT && p.STM == p.STN == 1 &&
         M * N >= 2048 && (M * N >= 4096 || K <= 1024) &&
         M % 8 == 0 && M * N % (8 * wgsize(tile)) == 0 &&
-        shared_output_capacity(P) >= M * N ÷ sharedwidth(tile)
+        shared_output_capacity(P) >= M * N ÷ sharedwidth(P)
 end
 "Storage vectors every buffer of both operands holds, which the shared output may reuse."
 shared_output_capacity(P) = plan_buffers(P) * (plan_smem_len(P, :A) + plan_smem_len(P, :B))
@@ -291,7 +352,7 @@ function shared_store_expr(P)
     M, N = atom_m(p.AT), atom_n(p.AT)
     nt, ns = wgsize(tile), p.WM * p.WN
     capacity = shared_output_capacity(P)
-    width = sharedwidth(tile)
+    width = sharedwidth(P)
     batch = maximum(b for b in 1:ns if ns % b == 0 && b * (M * N ÷ width) <= capacity)
     store = width == 8 ? quote
         @inbounds halves = vectors(Float16, sA[v + $I(1)])
@@ -304,7 +365,7 @@ function shared_store_expr(P)
                 acc = scale(c_i_j, α)
                 bias === nothing || (acc = Mantle.coopmat_add(acc,
                     convert(AcceleratedMatrix{Float32,$M,$N,Accumulator},
-                        AcceleratedMatrix{eltype(bias),$M,$N,Accumulator}(bp, Int(tm + am) + 1, 0))))
+                        bias_fragment(biasdim, AcceleratedMatrix{eltype(bias),$M,$N,Accumulator}, bp, tm + am, tn + an))))
                 copyto!(sA, $I(1) + (s % $I($batch)) * $I($(M * N ÷ width)), $I($(M ÷ width)),
                     convert(AcceleratedMatrix{Float16,$M,$N,Accumulator}, acc))
             end

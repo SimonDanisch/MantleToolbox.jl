@@ -106,14 +106,14 @@ shared_allocation(arena::SharedArena,tile) = quote
 end
 
 """
-    GemmPlan{Tile,A,B,Matrix,Pipeline,Traversal,Storage}
+    GemmPlan{Tile,A,B,Matrix,Pipeline,Traversal,Storage,Vector}
 
 The one plan type every GEMM kernel lowers: the [`GemmTile`](@ref), the copies of A and B
 (their [`CopyPlan`](@ref)s, shared layouts included), the tiled MMA, the
 [`PipelinePlan`](@ref), the [`TraversalPlan`](@ref) and the shared storage (per-buffer
 extents, or a [`SharedArena`](@ref)). [`derive`](@ref) builds them.
 """
-struct GemmPlan{Tile,A,B,Matrix,Pipeline,Traversal,Storage}
+struct GemmPlan{Tile,A,B,Matrix,Pipeline,Traversal,Storage,Vector}
     copy_a::A
     copy_b::B
     matrix::Matrix
@@ -121,15 +121,19 @@ struct GemmPlan{Tile,A,B,Matrix,Pipeline,Traversal,Storage}
     traversal::Traversal
 end
 function GemmPlan(tile::Type{<:GemmTile}, a::CopyPlan, b::CopyPlan; matrix, pipeline::PipelinePlan,
-                  traversal::TraversalPlan, storage_elements=(storage_extent(a.destination),storage_extent(b.destination)))
-    GemmPlan{tile,typeof(a),typeof(b),typeof(matrix),typeof(pipeline),typeof(traversal),storage_elements}(
+                  traversal::TraversalPlan, storage_elements=(storage_extent(a.destination),storage_extent(b.destination)),
+                  storage_type=source_storage_type(a.source, tile))
+    GemmPlan{tile,typeof(a),typeof(b),typeof(matrix),typeof(pipeline),typeof(traversal),storage_elements,storage_type}(
         a,b,matrix,pipeline,traversal)
 end
 plan_tile(::GemmPlan{T}) where T = T
+source_storage_type(source, tile) = smemtype(tile)
+smemtype(::GemmPlan{T,A,B,M,P,R,S,V}) where {T,A,B,M,P,R,S,V} = V
+sharedwidth(plan::GemmPlan) = sizeof(smemtype(plan)) ÷ sizeof(stagingtype(plan_tile(plan)))
 plan_placement(::GemmPlan{T,A,B,M,P,R,S}) where {T,A,B,M,P,R,S} = S
 plan_storage(plan) = storage_extents(plan_placement(plan))
 plan_buffers(plan) = shared_buffers(plan.pipeline)
-plan_smem_len(plan,op) = plan_storage(plan)[operand_index(op)]÷sharedwidth(plan_tile(plan))
+plan_smem_len(plan,op) = plan_storage(plan)[operand_index(op)]÷sharedwidth(plan)
 plan_copy(plan,op) = op===:A ? plan.copy_a : plan.copy_b
 "Operand `op`'s shared tile, in elements of its (row, K) coordinates: its copy's destination."
 shared_layout(plan,op) = plan_copy(plan,op).destination
@@ -146,7 +150,7 @@ shared_major(layout) = throw(UnsupportedPlan("an opaque or register-tile operand
 vecdim(plan::GemmPlan,op::Symbol)=first(shared_major(shared_layout(plan,op)))
 """Storage vectors between rows of operand `op`'s affine shared tile."""
 function smem_ld(plan::GemmPlan,op::Symbol)
-    ld=last(shared_major(shared_layout(plan,op))); sw=sharedwidth(plan_tile(plan))
+    ld=last(shared_major(shared_layout(plan,op))); sw=sharedwidth(plan)
     ld%sw==0 || throw(UnsupportedPlan("shared rows must start at whole storage vectors"))
     ld÷sw
 end
@@ -164,16 +168,24 @@ blocks.
 function tile_copy_ownership(tile, op, V, vd; order=vd)
     order in (:r,:k) && vd in (:r,:k) || throw(ArgumentError("copy order and vector dimension must be :r or :k"))
     R = op === :A ? bm(tile) : bn(tile); K = bk(tile); WG = wgsize(tile)
-    block = vd === :r ? (V,1) : (1,V)
-    R % block[1] == 0 && K % block[2] == 0 || throw(ArgumentError("copy vectors do not divide the tile"))
-    grid = (R ÷ block[1], K ÷ block[2])             # blocks along r and k
-    step = (block[1], R * block[2])                  # a block's step in the column-major tile
-    walk = order === :r ? Layout(grid, step) : Layout(reverse(grid), reverse(step))
-    passes, left = divrem(prod(grid), WG)
-    left == 0 || throw(ArgumentError("copy tile does not divide the workgroup"))
-    tq = composition(walk, Layout((WG, passes), (1, WG)))
+    tq = divisible(copy_walk(R, K, V, vd, WG, order))
+    passes = R * K ÷ (V * WG)
     repeats = passes == 1 ? Layout(1, 0) : layout_mode(tq, 2)
     LogicalMap(make_layout(layout_mode(tq, 1), Layout(V, vd === :r ? 1 : R), repeats), (R, K))
+end
+
+function copy_walk(R, K, V, vd, WG, order)
+    copy_divides(R, K, V, vd, WG) || return nothing
+    block = vd === :r ? (V,1) : (1,V)
+    grid = (R ÷ block[1], K ÷ block[2])             # blocks along r and k
+    step = (block[1], R * block[2])                  # a block's step in the column-major tile
+    shape, strides = order === :r ? (grid, step) : (reverse(grid), reverse(step))
+    minor = first(shape)
+    # A non-contiguous walk changes stride at the first mode's boundary.
+    # The thread and repetition modes must divide that boundary or tile it.
+    strides[2] == minor * strides[1] || minor % WG == 0 || WG % minor == 0 || return nothing
+    walk = Layout(shape, strides)
+    return divisible_composition(walk, Layout((WG, prod(grid) ÷ WG), (1, WG)))
 end
 
 """Whether blocks of `V` elements along `vd` of an `R x K` operand tile spread evenly over
@@ -189,14 +201,14 @@ input type `Tg` (IREE's `kMaxVectorNumBits`; CUTLASS's builders size a copy's va
 by the operand's 128-bit alignment) where they spread evenly over the threads, else one
 storage vector of `sw` elements; 0 where neither does.
 """
-function copy_width(R, K, ::Type{Tg}, vd, WG, sw) where {Tg}
+function copy_width(R, K, ::Type{Tg}, vd, WG, sw; order = vd) where {Tg}
     for V in (16 ÷ sizeof(Tg), sw)
-        copy_divides(R, K, V, vd, WG) && return V
+        copy_walk(R, K, V, vd, WG, order) !== nothing && return V
     end
     0
 end
-copy_width(tile, op, ::Type{Tg}, vd) where {Tg} =
-    copy_width(op === :A ? bm(tile) : bn(tile), bk(tile), Tg, vd, wgsize(tile), sharedwidth(tile))
+copy_width(tile, op, ::Type{Tg}, vd; order = vd) where {Tg} =
+    copy_width(op === :A ? bm(tile) : bn(tile), bk(tile), Tg, vd, wgsize(tile), sharedwidth(tile); order)
 
 """
     operand_copy(tile, op, Tg, destination; order) -> CopyPlan
@@ -208,7 +220,13 @@ the destination's minor dimension, walking the input's contiguous dimension `ord
 function operand_copy(tile, op, ::Type{Tg}, destination; order) where {Tg}
     R = op === :A ? bm(tile) : bn(tile); K = bk(tile)
     vd = first(shared_major(destination))
-    width = copy_width(tile, op, Tg, vd)
+    width = copy_width(tile, op, Tg, vd; order)
+    if width == 0
+        # Walk the other axis first when input order cannot tile the group.
+        # Each lane still copies consecutive values in its shared vector.
+        order = order === :r ? :k : :r
+        width = copy_width(tile, op, Tg, vd; order)
+    end
     width == 0 && throw(UnsupportedPlan("the operand tile's copies do not spread over the workgroup"))
     CopyPlan(tile_copy_ownership(tile, op, width, vd; order), operand_source((R,K)), destination,
         GlobalLoad(width; alignment_bytes=16, bounds=copy_bounds(isexact(tile))))

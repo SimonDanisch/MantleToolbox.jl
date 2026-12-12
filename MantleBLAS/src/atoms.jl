@@ -48,6 +48,10 @@ the backend owns its register layout. A shared tile is affine: a contiguous mino
 and one padded stride, no swizzle."""
 struct StridedOperands <: OperandContract end
 
+"""Opaque subgroup matrix fragments whose loads and stores require workgroup memory."""
+struct SharedMatrixOperands <: OperandContract end
+const AffineMatrixOperands = Union{StridedOperands,SharedMatrixOperands}
+
 """A known register layout: the backend's mapped loads (`Shaders.coopmat_load_mapped`) place
 every element of a fragment through a logical coordinate map, so a shared tile may follow
 the register layout (Tensile's WMMA layouts on ROCm, CUDA's mma.sync fragments). The device

@@ -664,6 +664,9 @@ atom_bounds(::GlobalStore{W,B}) where {W,B} = B
 """The source layout of an operand tile of `shape` (rows, K): its element `(r, k)` at
 `r*xr + k*xk`, the operand's runtime strides `(xr, xk)`."""
 operand_source(shape::NTuple{2,Int}) = Layout(shape, (RuntimeStride{1}(), RuntimeStride{2}()))
+"""The names a kernel binds a source's run-time entries to, after the GEMM's own
+(`shape_bindings`): none for a matrix, whose offset and strides are the GEMM's."""
+source_names(::Layout) = ()
 
 """The offset of type `U` that a `Shaders.bounded_load` or `bounded_store!` leaves untouched:
 past every limit."""

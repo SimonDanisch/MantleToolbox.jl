@@ -87,6 +87,18 @@ end
 shared_bytes(plan::GemmPlan)=shared_elements(plan_placement(plan),plan_buffers(plan))*sizeof(stagingtype(plan_tile(plan)))+
     plan_scratch_bytes(plan)
 
+function staged_matrix_facts(dev, facts = Mantle.caps(dev))
+    width = Mantle.staged_matrix_gemm_width(dev)
+    width > 0 || return nothing
+    return Mantle.DeviceCaps(facts; coopmat = true, coopmatsubgroup = width,
+                             workgrouplimit = Mantle.staged_matrix_gemm_limit(dev), mapped_matrix = false)
+end
+
+function plan_facts(dev, plan)
+    facts = Mantle.caps(dev)
+    return shared_matrix_operands(plan) ? something(staged_matrix_facts(dev, facts), facts) : facts
+end
+
 """
     launch_refusal(plan, M, N, K, c, β, splits, facts) -> Union{Nothing,String}
 
@@ -100,7 +112,7 @@ function launch_refusal(plan,M,N,K,c,β,splits,facts)
     splits>=1 || return "splits must be positive"
     p.EXACT && !(M%bm(tile)==0 && N%bn(tile)==0 && K%bk(tile)==0) &&
         return "$(M)x$(N)x$(K) does not tile exactly by $(bm(tile))x$(bn(tile))x$(bk(tile))"
-    if !mapped_matrix(plan) && p.AT<:Cooperative && p.EXACT && splits==1
+    if !mapped_matrix(plan) && !shared_matrix_operands(plan) && p.AT<:Cooperative && p.EXACT && splits==1
         iszero(β) || return "an exact cooperative-matrix plan does not read C (β = $β)"
         wideok(c,(c[3],c[4])) || return "an exact cooperative-matrix plan requires unit row stride and 16-byte aligned columns in C"
     end
@@ -121,19 +133,36 @@ Why `plan` cannot run this operation, or `nothing`: [`launch_refusal`](@ref), an
 address and split arithmetic the kernel's index and address types do not hold.
 """
 function plan_refusal(plan::GemmPlan,C,A,B,splits,facts,β)
+    a=gemmstrides(A); b=gemmstrides(B); c=gemmstrides(C)
+    reason=operand_refusal(plan,c,a,b,checkdims(C,A,B),splits,facts,β)
+    reason===nothing || return reason
+    AI=facts.address_index
+    plan_address_legal(AI,size(A),a[2],(a[3],a[4]),sizeof(eltype(A))) &&
+        plan_address_legal(AI,logical_shape(plan.copy_a.map),1,(a[3],a[4]),sizeof(eltype(A))) ||
+        return "operand span exceeds backend address arithmetic"
+    nothing
+end
+
+"""
+    operand_refusal(plan, c, a, b, (M, N, K), splits, facts, β) -> Union{Nothing,String}
+
+[`plan_refusal`](@ref) of operands given as `gemmstrides` tuples, A's address arithmetic
+aside, which its source decides: [`launch_refusal`](@ref), and index, address and split
+arithmetic the kernel's index and address types do not hold for C and B.
+"""
+function operand_refusal(plan::GemmPlan,c,a,b,(M,N,K),splits,facts,β)
     validated_plan(Val(plan))
     tile=plan_tile(plan)
-    a=gemmstrides(A); b=gemmstrides(B); c=gemmstrides(C)
-    M,N,K=checkdims(C,A,B)
     reason=launch_refusal(plan,M,N,K,c,β,splits,facts)
     reason===nothing || return reason
     AI=facts.address_index; I=params(tile).I
-    atomof(tile)<:Cooperative && !(eltype(A)===eltype(B)===Float16) && return "a matrix atom multiplies half inputs"
-    eltype(C) in (Float16,Float32) || !mapped_matrix(plan) || return "mapped matrix output must be Float16 or Float32"
-    all(x->typemin(I)<=x<=typemax(I),(size(A)...,size(B)...,size(C)...,
-        a[2:4]...,b[2:4]...,c[2:4]...)) || return "shape, stride or offset exceeds the kernel argument index type"
-    plan_address_legal(I,size(C),c[2],(c[3],c[4]),1) &&
-        plan_address_legal(AI,size(C),c[2],(c[3],c[4]),sizeof(eltype(C))) ||
+    Ta,Tb,Tc=operand_element_type(plan.copy_a.source,a[1]),eltype(b[1]),eltype(c[1])
+    atomof(tile)<:Cooperative && !(Ta===Tb===Float16) && return "a matrix atom multiplies half inputs"
+    Tc in (Float16,Float32) || !mapped_matrix(plan) || return "mapped matrix output must be Float16 or Float32"
+    all(x->typemin(I)<=x<=typemax(I),(M,N,K,a[2:4]...,b[2:4]...,c[2:4]...)) ||
+        return "shape, stride or offset exceeds the kernel argument index type"
+    plan_address_legal(I,(M,N),c[2],(c[3],c[4]),1) &&
+        plan_address_legal(AI,(M,N),c[2],(c[3],c[4]),sizeof(Tc)) ||
         return "output span exceeds the epilogue index type"
     plan_control_legal(tile,M,N,K,splits) || return "tile or split control arithmetic exceeds the kernel index type"
     if splits>1
@@ -142,10 +171,8 @@ function plan_refusal(plan::GemmPlan,C,A,B,splits,facts,β)
             return "split partial planes exceed the epilogue index type"
     end
     all(>=(0),(a[3],a[4],b[3],b[4])) || return "negative operand strides have no plan address lowering"
-    plan_address_legal(AI,size(A),a[2],(a[3],a[4]),sizeof(eltype(A))) &&
-        plan_address_legal(AI,size(B),b[2],(b[3],b[4]),sizeof(eltype(B))) &&
-        plan_address_legal(AI,logical_shape(plan.copy_a.map),1,(a[3],a[4]),sizeof(eltype(A))) &&
-        plan_address_legal(AI,logical_shape(plan.copy_b.map),1,(b[4],b[3]),sizeof(eltype(B))) ||
+    plan_address_legal(AI,(K,N),b[2],(b[3],b[4]),sizeof(Tb)) &&
+        plan_address_legal(AI,logical_shape(plan.copy_b.map),1,(b[4],b[3]),sizeof(Tb)) ||
         return "operand span exceeds backend address arithmetic"
     nothing
 end
@@ -158,7 +185,7 @@ The host proof of one operation for `plan`: its refusals ([`plan_refusal`](@ref)
 """
 function prepare_plan(plan::GemmPlan,C,A,B; splits::Int=1,β=0f0,
                       device=Mantle.Device(Mantle.KernelAbstractions.get_backend(gemmstrides(C)[1])))
-    facts=Mantle.caps(device)
+    facts=plan_facts(device,plan)
     reason=plan_refusal(plan,C,A,B,splits,facts,β)
     reason===nothing || throw(UnsupportedPlan(reason))
     proved_plan(plan,A,B,facts.address_index)
@@ -189,15 +216,25 @@ shape and these strides. A split product writes `partials` (M x N x splits, Floa
 function launch(plan::GemmPlan,C,A,B;splits::Int=1,β=0f0,kwargs...)
     launch(prepare_plan(plan,C,A,B;splits,β),C,A,B;splits,β,kwargs...)
 end
-function launch(::PreparedPlan{P,VA,VB,UA,UB,AI},C,A,B;α=1f0,β=0f0,bias=nothing,epi=identity,
-                static::Bool=false,splits::Int=1,partials=nothing) where {P,VA,VB,UA,UB,AI}
+launch(p::PreparedPlan,C,A,B;kwargs...) =
+    launch(p,gemmstrides(C),gemmstrides(A),gemmstrides(B),checkdims(C,A,B);kwargs...)
+
+"""
+    launch(prepared, c, a, b, (M, N, K), source = (); offset_a = nothing, biasdim = Val(1), kwargs...) -> KernelLaunch
+
+The launch of operands given as `gemmstrides` tuples `(base, offset, row stride, column
+stride)`, the bias along C's dimension `biasdim`. `source` holds the run-time entries of A's
+source beyond its strides ([`source_names`](@ref)), and `offset_a` the
+[`bounded_offset_type`](@ref) of its bounded loads where the source states its own.
+"""
+function launch(::PreparedPlan{P,VA,VB,UA,UB,AI},c::Tuple,a::Tuple,b::Tuple,(M,N,K),source::Tuple=();
+                α=1f0,β=0f0,bias=nothing,biasdim::Val=Val(1),epi=identity,static::Bool=false,splits::Int=1,
+                partials=nothing,offset_a=nothing,batch=nothing,
+                device=Mantle.Device(Mantle.KernelAbstractions.get_backend(c[1]))) where {P,VA,VB,UA,UB,AI}
     tile=plan_tile(P); I=params(tile).I
-    a=gemmstrides(A); b=gemmstrides(B); c=gemmstrides(C)
-    M,N,K=checkdims(C,A,B)
     la=contiguous(a[3],a[4]); lb=contiguous(b[4],b[3])   # B's rows are n: stride b[4]
     la===:none && (la=:r); lb===:none && (lb=:k)
-    dev=Mantle.Device(Mantle.KernelAbstractions.get_backend(c[1]))
-    reason=launch_refusal(P,M,N,K,c,β,splits,Mantle.caps(dev))
+    reason=launch_refusal(P,M,N,K,c,β,splits,plan_facts(device,P))
     reason===nothing || throw(ArgumentError(reason))
     nblk=cld(M,bm(tile))*cld(N,bn(tile))
     # split K into `splits` ranges of whole K blocks, each into its own fp32 plane of
@@ -206,27 +243,38 @@ function launch(::PreparedPlan{P,VA,VB,UA,UB,AI},C,A,B;α=1f0,β=0f0,bias=nothin
     if splits>1
         size(partials)==(M,N,splits) && eltype(partials)===Float32 ||
             throw(ArgumentError("split K needs Float32 partials of size $((M,N,splits))"))
-        C=partials; c=(partials,1,1,M)      # dense planes, element (i, j, s) at 1 + i + j*M + s*M*N
+        c=(partials,1,1,M)      # dense planes, element (i, j, s) at 1 + i + j*M + s*M*N
         α,β,bias,epi=1f0,0f0,nothing,identity
     end
     # Stores inside C, and into a split's plane, index the output in `I` (`store_expr`).
-    plan_address_legal(I,size(C),c[2],splits==1 ? (c[3],c[4]) : (c[3],c[4],M*N),1) ||
+    plan_address_legal(I,splits==1 ? (M,N) : (M,N,splits),c[2],splits==1 ? (c[3],c[4]) : (c[3],c[4],M*N),1) ||
         throw(ArgumentError("the output's elements exceed the kernel index type $I"))
-    # A guarded tile's bounded loads and stores take byte offsets from a block's or the output
-    # tile's origin, 32-bit where the host proves them so.
-    BO=bounded_offsets(tile,(M,N,K),a,b,c,eltype(A),eltype(B),eltype(C))
-    so=!mapped_matrix(P) && shared_output(P,eltype(C),wideok(c,(c[3],c[4])),K)
+    so=!mapped_matrix(P) && !shared_matrix_operands(P) && shared_output(P,eltype(c[1]),wideok(c,(c[3],c[4])),K)
     # gemmstrides' offsets are 1-based: element (i, j), from 0, at base[o + i*rs + j*cs]
     # `static`: the shape and strides as `Val`s, one kernel per shape (`shape_bindings`)
     shape=(M,N,K,c[2],c[3],c[4],a[2],a[3],a[4],b[2],b[3],b[4],ksplit,splits==1 ? 0 : M*N)
     divisors=grid_divisors(P,M,N,splits)
-    args=(c[1],a[1],b[1],bias,epi,Val(la),Val(lb),Val(VA),Val(VB),plan_flag(so),plan_flag(splits>1),
-          static ? map(x->Val(I(x)),(shape...,divisors...)) :
-                   (map(I,shape)...,map(x->Mantle.FastDiv32(I(x)),divisors)...),
-          epilogue_scale(Float32(α)),Float32(β))
-    vector=vector_output(P,c[1],c[2],c[3],c[4],splits==1 ? 0 : M*N)
+    shape_args = static ? (map(x->Val(I(x)),(shape...,divisors...))...,map(static_entry,source)...) :
+                          (map(I,shape)...,map(x->Mantle.FastDiv32(I(x)),divisors)...,source...)
+    batch === nothing || (shape_args = (shape_args..., batch))
+    args=(c[1],a[1],b[1],bias,biasdim,epi,Val(la),Val(lb),Val(VA),Val(VB),plan_flag(so),plan_flag(splits>1),
+          shape_args,epilogue_scale(Float32(α)),epilogue_beta(Float32(β)))
+    vector=if shared_matrix_operands(P)
+        eltype(c[1]) === Float16 && c[3] == 1 && iseven(M) && iseven(c[2] - 1) &&
+            iseven(c[4]) && Mantle.basealignment(c[1]) >= sizeof(UInt32)
+    else
+        vector_output(P,c[1],c[2],c[3],c[4],splits==1 ? 0 : M*N)
+    end
+    # A guarded tile's bounded loads and stores take byte offsets from a block's or the output
+    # tile's origin, 32-bit where the host proves them so.
+    BO=bounded_offsets(tile,(M,N,K),a,b,c,eltype(a[1]),eltype(b[1]),eltype(c[1]))
+    offset_a===nothing || (BO=Tuple{offset_a,fieldtypes(BO)[2:3]...})
     KernelLaunch(gemm_kernel(Val(P),Val(UA),Val(UB),plan_flag(vector),AI,BO),args,splits*nblk*wgsize(tile),wgsize(tile))
 end
+# A run-time entry of a source as the constant a kernel compiled for one shape binds.
+static_entry(x)=x
+static_entry(x::Integer)=Val(x)
+static_entry(x::Mantle.FastDiv32)=Val(Int(x.d))
 # Literal branches keep the kernel types of 32-bit bounded offsets inferable (see
 # `plan_flag`); a launch with 64-bit ones builds its kernel type at run time.
 @inline function gemm_kernel(::Val{P},::Val{UA},::Val{UB},::Val{VC},::Type{AI},::Type{BO}) where {P,UA,UB,VC,AI,BO}

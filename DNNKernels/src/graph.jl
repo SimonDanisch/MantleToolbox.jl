@@ -114,7 +114,12 @@ every op*: 154 of ~430 profiler samples inside `execute!`, 36% of the whole
 host-side dispatch cost, for values that never change.
 """
 plainattr(v::JSON3.Array) = [plainattr(x) for x in v]
-plainattr(v::JSON3.Object) = Dict{String,Any}(String(k) => plainattr(x) for (k, x) in pairs(v))
+function plainattr(v::JSON3.Object)
+    if length(v) == 1 && haskey(v, :mantle_dtype)
+        return DTYPE_NAMES[String(v.mantle_dtype)]
+    end
+    return Dict{String,Any}(String(k) => plainattr(x) for (k, x) in pairs(v))
+end
 plainattr(v) = v
 
 attrdict(o) = haskey(o, :attrs) ?
@@ -191,9 +196,11 @@ function loadgraph(path::AbstractString)
     order = String[]
     for o in j.buffers
         b = Buffer(o)
-        buffers[b.id] = b
-        push!(order, b.id)
+        key = String(get(o, :lookup, b.id))
+        buffers[key] = b
+        push!(order, key)
     end
+    haskey(j, :order) && (order = String.(j.order))
     ops = Op[]
     for o in j.ops
         push!(ops, Op(String(o.id), String(o.aten),

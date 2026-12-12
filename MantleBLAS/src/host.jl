@@ -42,9 +42,9 @@ bounded_offsets(tile, (M, N, K), a, b, c, Ta, Tb, Tc) = isexact(tile) ? Tuple{UI
           bounded_offset_type(min(bn(tile), N), min(bk(tile), K), (b[4], b[3]), sizeof(Tb)),
           bounded_offset_type(min(bm(tile), M), min(bn(tile), N), (c[3], c[4]), sizeof(Tc))}
 
-"""`C = epi.(α * Σ_s P[:, :, s] + β * C .+ bias)`: the end of a split-K product. `rows`
-is C's row count M as a divisor."""
-function splitk_reduce!(C, P, bias, epi, rows::Mantle.FastDiv32, N::Int32, S::Int32, co, cr, cc, α::Float32, β::Float32)
+"""`C = epi.(α * Σ_s P[:, :, s] + β * C .+ bias)`: the end of a split-K product, the bias
+along C's dimension `biasdim` ([`bias_index`](@ref)). `rows` is C's row count M as a divisor."""
+function splitk_reduce!(C, P, bias, biasdim, epi, rows::Mantle.FastDiv32, N::Int32, S::Int32, co, cr, cc, α::Float32, β)
     M = rows.d % Int32
     idx = (KI.get_global_id().x - 1) % Int32
     if idx < M * N
@@ -56,18 +56,19 @@ function splitk_reduce!(C, P, bias, epi, rows::Mantle.FastDiv32, N::Int32, S::In
             s += Int32(1)
         end
         ci = co + i * cr + j * cc
-        @inbounds C[ci] = outval(C, ci, v, α, β, bias, i, epi)
+        @inbounds C[ci] = outval(C, ci, v, α, β, bias, bias_index(biasdim, i, j), epi)
     end
     return nothing
 end
 
-"""The launch summing a split-K product's `partials` into `C`."""
-function reduce_launch(C, partials; α = 1f0, β = 0f0, bias = nothing, epi = identity)
+"""The launch summing a split-K product's `partials` into `C`, a matrix or its
+`gemmstrides` tuple `(base, offset, row stride, column stride)`."""
+reduce_launch(C::AbstractArray, partials; kwargs...) = reduce_launch(gemmstrides(C), partials; kwargs...)
+function reduce_launch(c::Tuple, partials; α = 1f0, β = 0f0, bias = nothing, biasdim = Val(1), epi = identity)
     M, N, S = size(partials)
-    c = gemmstrides(C)
     # The kernel's Int32 indices, the element below M * N it divides by M included, run
     # over all planes; an empty C runs no workgroup.
     Int128(M) * N * S <= typemax(Int32) || throw(ArgumentError("split partials of $(M)x$(N)x$(S) exceed 32-bit indices"))
-    args = (c[1], partials, bias, epi, Mantle.FastDiv32(Int32(max(M, 1))), Int32(N), Int32(S), Int32(c[2]), Int32(c[3]), Int32(c[4]), Float32(α), Float32(β))
+    args = (c[1], partials, bias, biasdim, epi, Mantle.FastDiv32(Int32(max(M, 1))), Int32(N), Int32(S), Int32(c[2]), Int32(c[3]), Int32(c[4]), Float32(α), epilogue_beta(Float32(β)))
     return KernelLaunch(splitk_reduce!, args, M * N, 256)
 end

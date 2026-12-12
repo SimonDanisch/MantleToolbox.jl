@@ -138,9 +138,9 @@ there, so origin plus limit stays the operand's end (8603-8608) wherever no cut 
 @inline tosmem(::Type{T}, v::NTuple{4,VecElement{S}}) where {T,S} =
     (VecElement(T(v[1].value)), VecElement(T(v[2].value)), VecElement(T(v[3].value)), VecElement(T(v[4].value)))
 
-@inline function stagevectors(tile, ::Type{T}, v::U4) where {T}
-    smemtype(tile) === U4 && return (v,)
-    map(x -> tosmem(stagingtype(tile), x), vectors(T, v))
+@inline function stagevectors(::Type{Storage}, ::Type{S}, ::Type{T}, v::U4) where {Storage,S,T}
+    Storage === U4 && return (v,)
+    map(x -> tosmem(S, x), vectors(T, v))
 end
 
 @inline packhalves(a, b) = VecElement(UInt32(reinterpret(UInt16, a)) |

@@ -492,6 +492,25 @@ function Model(graphs::Dict{String,Graph}, weights::AbstractDict;
     live = livekeys(graphs)
     dropped = length(host) - count(k -> k in live, keys(host))
     host = handoff!(host, Dict{String,Any}(k => v for (k, v) in host if k in live))
+    stats = (; nfold, nact, noutcast, nincast, nhoist, nperm, nconst, ndead, dropped)
+    return buildmodel(graphs, host, dev, stats, (time_ns() - t0) / 1e9;
+                      memevery, memframes, topk, fuse, fuseattn,
+                      quantize, quantcache, record, cooperative_upload)
+end
+
+"""Upload a checkpoint whose graphs and weights already passed host preparation."""
+function preparedmodel(graphs, weights; backend)
+    stats = (; nfold=0, nact=0, noutcast=0, nincast=0, nhoist=0,
+             nperm=0, nconst=0, ndead=0, dropped=0)
+    return buildmodel(graphs, weights, M.todevice(backend), stats, 0.0)
+end
+
+function buildmodel(graphs, host, dev, stats, thost;
+                    memevery=5, memframes=5, topk=30, fuse=true, fuseattn=true,
+                    quantize=false, quantcache=nothing, record=false, cooperative_upload=false)
+    (; nfold, nact, noutcast, nincast, nhoist, nperm, nconst, ndead, dropped) = stats
+    backend = dev
+    t0 = time_ns()
     # Upload one tensor at a time, dropping each host copy as it lands. A
     # comprehension holds BOTH dicts alive at once, so peak is twice the
     # weights: fine at SAM 2's 943 MB, fatal at K2 Horizon 32B's
@@ -503,7 +522,6 @@ function Model(graphs::Dict{String,Graph}, weights::AbstractDict;
     # reference alone leaves them to the collector's own schedule, which for
     # 580 tensors of ~100 MB is far too slow to keep under the cap.
     weights = Dict{String,Any}()
-    thost = (time_ns() - t0) / 1e9
     policy = quantpolicy(quantize)
     qk = policy === nothing ? Set{String}() : quantkeys(graphs)
     cache = policy === nothing || quantcache === nothing ? nothing : QuantCache(quantcache, policy.name)
@@ -557,7 +575,7 @@ function Model(graphs::Dict{String,Graph}, weights::AbstractDict;
         policy === nothing || @info "Model: $nq of $(length(ks)) weights quantized ($(policy.name))" *
                                   (cache === nothing ? "" : ", $nc of them read from $(cache.dir)")
     end
-    tupload = (time_ns() - t0) / 1e9 - thost
+    tupload = (time_ns() - t0) / 1e9
     # The one pass that has to *run* the ops it folds, so it comes after the
     # upload and works on the device weights: constant subgraphs, not just the
     # nullary constants `hoistconstants` took above. Then the same sweep again,
@@ -613,7 +631,7 @@ function Model(graphs::Dict{String,Graph}, weights::AbstractDict;
         npre=fusionreport.premaps
     end
     @debug "DNNKernels: folded $nfold batch-norms, $nact relus, $noutcast output casts and $nincast input casts, hoisted $nhoist casts, $nperm permutes, $nconst constants and $nsub constant-subgraph ops, fused $nfused elementwise ops, folded $nepi epilogues and $npre premaps, dropped $ndead dead ops and $dropped orphaned weights"
-    tfuse = (time_ns() - t0) / 1e9 - thost - tupload
+    tfuse = (time_ns() - t0) / 1e9 - tupload
     @info "Model: built in $(round(thost + tupload + tfuse, digits=1)) s" host_passes_s =
         round(thost, digits=1) upload_s = round(tupload, digits=1) fusion_s = round(tfuse, digits=1)
     Model(graphs, weights, dev, memevery, memframes, topk; record)

@@ -792,6 +792,8 @@ end
 #      5120 x 26624        11    24    40    82   134   206   179
 #    250624 x  5120       216   219   202   213   211   206   200
 const Q8SPLIT_BIAS = Ref(3)
+const Q8_TARGET_THREADS = 1 << 16
+const Q8_MIN_CHUNK = 64
 
 @inline function q8split(M::Int, K::Int)
     MG = cld(M, Q8ROWS)
@@ -800,10 +802,10 @@ const Q8SPLIT_BIAS = Ref(3)
     # and the measurements bracket the target from both sides — `5120 x 26624`
     # wants 0.62x it and `5120 x 8192` 1.25x — so the cheaper side is the right
     # default. `5120 x 26624` is 208 GB/s at 0.62x against 192 at 1.25x.
-    target = (Mantle.GEMV_TARGET_THREADS * Q8SPLIT_BIAS[]) ÷ 4
+    target = (Q8_TARGET_THREADS * Q8SPLIT_BIAS[]) ÷ 4
     best, bestd = 1, abs(MG - target)
     S = 1
-    while cld(K, 2S) >= Mantle.GEMV_MIN_CHUNK
+    while cld(K, 2S) >= Q8_MIN_CHUNK
         S *= 2
         d = abs(S * MG - target)
         d < bestd && ((best, bestd) = (S, d))
@@ -914,8 +916,8 @@ const Q8SINGLE = Ref(false)
     best, bestd = 1, typemax(Int)
     for RG in (1, 2, 4, 8, 16, 32, 64, 128, 256)
         RG <= MG || continue
-        cld(K, Q8WG ÷ RG) >= Mantle.GEMV_MIN_CHUNK || continue
-        d = abs(cld(MG, RG) * Q8WG - (Mantle.GEMV_TARGET_THREADS * Q8SPLIT_BIAS[]) ÷ 4)
+        cld(K, Q8WG ÷ RG) >= Q8_MIN_CHUNK || continue
+        d = abs(cld(MG, RG) * Q8WG - (Q8_TARGET_THREADS * Q8SPLIT_BIAS[]) ÷ 4)
         d < bestd && ((best, bestd) = (RG, d))
     end
     best

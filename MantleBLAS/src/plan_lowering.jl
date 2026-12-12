@@ -1,6 +1,6 @@
 validate_shared_placement(plan,::Tuple)=true
 function validate_shared_placement(plan,arena::SharedArena)
-    tile=plan_tile(plan); sw=sharedwidth(tile)
+    sw=sharedwidth(plan)
     check_shared_arena(arena)
     shared_buffer_count(arena)==plan_buffers(plan) ||
         throw(UnsupportedPlan("a shared arena must place exactly one region per pipeline buffer"))
@@ -30,7 +30,7 @@ function validate_plan(plan::GemmPlan)
     (pp.depth==0 || (pp.depth,pp.store_stage)==(2,1)) && pp.operand_slots!=pp.phases &&
         throw(UnsupportedPlan("a schedule without one-tile register prefetch gives each phase its slot"))
     validate_traversal(plan)
-    sw=sharedwidth(tile)
+    sw=sharedwidth(plan)
     all(n->n>0 && n%sw==0,plan_storage(plan)) ||
         throw(ArgumentError("shared storage extents must contain whole storage vectors"))
     validate_shared_placement(plan,plan_placement(plan))
@@ -43,10 +43,12 @@ function validate_plan(plan::GemmPlan)
             throw(UnsupportedPlan("copy domain must use one workgroup and whole shared vectors"))
         copy_bounds(copy)===copy_bounds(p.EXACT) ||
             throw(UnsupportedPlan("a copy's bounds policy must be its tile's: guarded exactly where the tile is inexact"))
-        typeof(copy.source)===typeof(operand_source((R,K))) ||
+        source_matches(copy.source,op,(R,K)) ||
             throw(UnsupportedPlan("source memory map must preserve the supplied operand strides"))
-        validate_copy(copy;runtime_strides=(1,R),source_elements=R*K,
-            destination_elements=plan_storage(plan)[operand_index(op)])
+        # Coverage is a property of the ownership and the destination: proved over the
+        # operand's own tile whatever the source reads.
+        validate_copy(CopyPlan(copy.map,operand_source((R,K)),copy.destination,copy_load(copy),copy_store(copy));
+            runtime_strides=(1,R),source_elements=R*K,destination_elements=plan_storage(plan)[operand_index(op)])
         if !mapped_matrix(plan)
             # `smem_ld` refuses rows that do not start at whole 16-byte storage vectors.
             smem_ld(plan,op)
@@ -58,6 +60,18 @@ function validate_plan(plan::GemmPlan)
     end
     true
 end
+
+"Whether operand `op`'s copy may read `source`: a matrix through the operand's own strides."
+source_matches(source::Layout,op,shape)=typeof(source)===typeof(operand_source(shape))
+operand_element_type(source, storage) = eltype(storage)
+
+"A copied row's offset from the thread's first row, or its own coordinates."
+function copy_row_key(t, rep, v)
+    rd = t.repetition_delta(rep); vd = t.value_delta(v, rep)
+    return rd === nothing || vd === nothing ? (rep, v) : rd[1] + vd[1]
+end
+key_name(key::Integer) = key < 0 ? Symbol(:m, -key) : Symbol(key)
+key_name((q, v)::Tuple) = Symbol(:r, q, :v, v)
 
 # A flat runtime-strided source is linear in its coordinates, so a uniform
 # coordinate delta is a workgroup-uniform element offset.
@@ -197,7 +211,7 @@ end
 function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI=Int64, access::BlockAccess=Interior(),
                               U::Type{<:Unsigned}=UInt32)
     @nospecialize
-    tile=plan_tile(plan); I=params(tile).I; sw=sharedwidth(tile)
+    tile=plan_tile(plan); I=params(tile).I; sw=sharedwidth(plan)
     copy=op===:A ? plan.copy_a : plan.copy_b
     lowers(copy_bounds(copy),access) ||
         throw(UnsupportedPlan("an unguarded copy has no $(nameof(typeof(access))) blocks"))
@@ -222,11 +236,15 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
     # Value `v`'s (row, K) offset from value 0 of its repetition, where every thread agrees
     # (CuTe's partition: the value modes' strides), else nothing.
     value_delta(v,q)=agree(t->copy.map(t,v,q).-copy.map(t,0,q),threads) ? copy.map(0,v,q).-copy.map(0,0,q) : nothing
-    t=(;tile,I,AI,U,Tg,address,X,xo,xr,xk,r0,RT,V,row,kk,origin,base,vec=mode===:vec,direction,rowwise,
-       prefetch=prefetches(plan.pipeline))
-    push!(setup.args,planned_block_setup(access,t))
+    # Repetition `q`'s (row, K) offset from repetition 0, where every thread agrees, else nothing.
+    repetition_delta(q)=agree(t->copy.map(t,0,q).-copy.map(t,0,0),threads) ? copy.map(0,0,q).-copy.map(0,0,0) : nothing
     # The fetched chunk holding value `v` of repetition `q`.
     fetched(q,v)=Symbol(op,mode,tag,:planv,q,:_,v÷chunk)
+    clamped=access isa Shifted && rowwise
+    t=(;tile,I,AI,U,Tg,storage=smemtype(plan),address,X,xo,xr,xk,r0,RT,V,row,kk,origin,base,vec=mode===:vec,direction,rowwise,
+       prefetch=prefetches(plan.pipeline),op,mode,tag,access,offsets,firstlo,chunk,W,clamped,value_delta,
+       repetition_delta,fetched,repetitions=domain[3])
+    push!(setup.args,source_setup(copy.source,access,t))
     # Store `n`'s destination: a shared vector index for whole-vector stores, else the
     # element offset of its first element.
     dest(n)=Symbol(op,mode,tag,:plansi,n)
@@ -239,67 +257,14 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
         end
         unit==sw ? :($(dest(n))=$I(1)+$(at(part.destination,v,q))÷$I($sw)) : :($(dest(n))=$(at(part.destination,v,q)))
     end
-    clamped=access isa Shifted && rowwise
     for rep in 0:domain[3]-1
-        fetch=quote end
-        lo=Symbol(op,mode,tag,:planlo,rep); vals=Symbol(op,mode,tag,:planvalues,rep)
-        # The repetition's first row: a shifted block's row access moves back inside the
-        # operand once, here, as Tensile's graShift clamps a load's free-dimension offset (to
-        # the last row, or the first row of the last whole vector of rows); its K loop then
-        # fetches as an interior block does.
-        rq=if clamped
-            r=Symbol(op,mode,tag,:planrow,rep)
-            last=mode===:vec && direction===:r ? V : 1
-            push!(setup.args,:($r=min($r0+$(row(0,rep)),$RT-$I($last))-$r0))
-            r
-        else
-            row(0,rep)
+        push!(fetches,source_fetch!(copy.source,setup,t,rep))
+        # Each store's destination, set up with its first source's chunk, in source order
+        # so a reference precedes the stores offset from it.
+        for w in 0:W-1, n in sort(eachindex(planned_stores);by=n->first(planned_stores[n].sources))
+            q,first_value=first(planned_stores[n].sources)
+            (q,first_value÷chunk)==(rep,w) && push!(setup.args,store_setup(n,q,first_value))
         end
-        kq=Symbol(op,mode,tag,:plank,rep)
-        push!(setup.args,:($kq=$(kk(0,rep))))
-        if offsets===nothing || rep==0 || clamped
-            # Host proof established the byte range; truncation carries that proof
-            # without introducing a redundant device-side conversion exception.
-            push!(setup.args,:($lo = $(lane_offset(address,lane_elements(address,((rq,xr),(kq,xk))),sizeof(Tg)))))
-            lane,deltas=lo,()
-        else
-            dr,dk=offsets.coordinate[rep+1]
-            lane,deltas=firstlo,((dr,xr),(dk,xk))
-        end
-        if mode===:plain
-            # One base per repetition, each value a constant offset from it: an index into the
-            # operand for elements fetched unbounded, else a `U` offset from the block origin.
-            eb=Symbol(op,mode,tag,:planelement,rep)
-            push!(setup.args,clamped || access isa Interior ?
-                :($eb=+($AI($xo),$AI($r0)*$AI($xr),$AI($rq)*$AI($xr),$AI($kq)*$AI($xk))) :
-                :($eb=$(offset_elements(U,((rq,xr),(kq,xk))))))
-        else
-            eb=nothing
-        end
-        tile_rep=(;t...,lane,deltas,rep,eb,kq,clamped)
-        mode===:vec && push!(fetch.args,:($vals=$(planned_vector_fetch(clamped ? Interior() : access,tile_rep))))
-        for w in 0:W-1
-            v=Symbol(op,mode,tag,:planv,rep,:_,w)
-            # Each store's destination, set up with its first source's chunk, in source
-            # order so a reference precedes the stores offset from it.
-            for n in sort(eachindex(planned_stores);by=n->first(planned_stores[n].sources))
-                q,first_value=first(planned_stores[n].sources)
-                (q,first_value÷chunk)==(rep,w) && push!(setup.args,store_setup(n,q,first_value))
-            end
-            if mode===:vec
-                push!(fetch.args,:($v=$vals[$(w+1)]))
-            else
-                elements=Any[]
-                for j in 0:chunk-1
-                    value=w*chunk+j
-                    push!(elements,planned_element_fetch(clamped ? Interior() : access,(;tile_rep...,value,delta=value_delta(value,rep))))
-                end
-                packed=chunk==8 ? Expr(:tuple,[:(packhalves($(elements[j]),$(elements[j+1]))) for j in 1:2:8]...) :
-                    Expr(:tuple,[:(VecElement($x)) for x in elements]...)
-                push!(fetch.args,:($v=$packed))
-            end
-        end
-        push!(fetches,fetch)
     end
     T=stagingtype(tile)
     for (n,store) in enumerate(planned_stores)
@@ -308,9 +273,7 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
             fetched(q,first_value)
         else
             elements=[:(shared_element($(fetched(sq,sv)),$(sv%chunk))) for (sq,sv) in store.sources]
-            unit==sw==8 && T===Float16 ?
-                Expr(:tuple,[:(packhalves($(elements[j]),$(elements[j+1]))) for j in 1:2:unit]...) :
-                Expr(:tuple,[:(VecElement($x)) for x in elements]...)
+            packed_chunk(elements, unit == sw ? t.storage : nothing)
         end
         push!(stores[store.ready+1].args,unit==sw ? :(@inbounds $s[$(dest(n))+off]=$value) :
             :(plan_store_part!(pointer($s),off*$I($sw)+$(dest(n)),$value,$T)))
@@ -319,6 +282,78 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
     (;setup,fetches=Tuple(fetches),stores=Tuple(stores))
 end
 
+
+"""
+    source_fetch!(source, setup, t, rep) -> Expr
+
+The fetch of repetition `rep` of a copy from `source`, run once per K block: it assigns the
+repetition's chunks (`t.fetched`) and pushes what it sets up once per tile to `setup`. `t`
+holds the copy program's generation-time values (`planned_copy_program`).
+
+A matrix, a [`Layout`](@ref) of the operand's run-time strides: each repetition from its
+first element's offset, the values constant offsets from it.
+"""
+function source_fetch!(::Layout,setup,t,rep)
+    (;op,mode,tag,I,AI,U,Tg,xo,xr,xk,r0,RT,V,row,kk,offsets,firstlo,chunk,W,clamped,access)=t
+    fetch=quote end
+    lo=Symbol(op,mode,tag,:planlo,rep); vals=Symbol(op,mode,tag,:planvalues,rep)
+    # The repetition's first row: a shifted block's row access moves back inside the
+    # operand once, here, as Tensile's graShift clamps a load's free-dimension offset (to
+    # the last row, or the first row of the last whole vector of rows); its K loop then
+    # fetches as an interior block does.
+    rq=if clamped
+        r=Symbol(op,mode,tag,:planrow,rep)
+        last=mode===:vec && t.direction===:r ? V : 1
+        push!(setup.args,:($r=min($r0+$(row(0,rep)),$RT-$I($last))-$r0))
+        r
+    else
+        row(0,rep)
+    end
+    kq=Symbol(op,mode,tag,:plank,rep)
+    push!(setup.args,:($kq=$(kk(0,rep))))
+    if offsets===nothing || rep==0 || clamped
+        # Host proof established the byte range; truncation carries that proof
+        # without introducing a redundant device-side conversion exception.
+        push!(setup.args,:($lo = $(lane_offset(t.address,lane_elements(t.address,((rq,xr),(kq,xk))),sizeof(Tg)))))
+        lane,deltas=lo,()
+    else
+        dr,dk=offsets.coordinate[rep+1]
+        lane,deltas=firstlo,((dr,xr),(dk,xk))
+    end
+    if mode===:plain
+        # One base per repetition, each value a constant offset from it: an index into the
+        # operand for elements fetched unbounded, else a `U` offset from the block origin.
+        eb=Symbol(op,mode,tag,:planelement,rep)
+        push!(setup.args,clamped || access isa Interior ?
+            :($eb=+($AI($xo),$AI($r0)*$AI($xr),$AI($rq)*$AI($xr),$AI($kq)*$AI($xk))) :
+            :($eb=$(offset_elements(U,((rq,xr),(kq,xk))))))
+    else
+        eb=nothing
+    end
+    tile_rep=(;t...,lane,deltas,rep,eb,kq,clamped)
+    mode===:vec && push!(fetch.args,:($vals=$(planned_vector_fetch(clamped ? Interior() : access,tile_rep))))
+    for w in 0:W-1
+        v=t.fetched(rep,w*chunk)
+        if mode===:vec
+            push!(fetch.args,:($v=$vals[$(w+1)]))
+        else
+            elements=[planned_element_fetch(clamped ? Interior() : access,(;tile_rep...,value=w*chunk+j,delta=t.value_delta(w*chunk+j,rep)))
+                      for j in 0:chunk-1]
+            push!(fetch.args,:($v=$(packed_chunk(elements, t.storage))))
+        end
+    end
+    fetch
+end
+"""What a copy from `source` sets up once per tile, before any repetition's setup."""
+source_setup(::Layout,access,t)=planned_block_setup(access,t)
+"A chunk of fetched elements as the shared vector it fills: halves packed in pairs into words."
+function packed_chunk(elements, storage = U4)
+    n = length(elements)
+    if storage === U4 && n == 8
+        return Expr(:tuple, [:(packhalves($(elements[j]), $(elements[j+1]))) for j in 1:2:n]...)
+    end
+    return Expr(:tuple, [:(VecElement($x)) for x in elements]...)
+end
 
 # What a block access sets up once per tile: a shifted block whose accesses lie in one row
 # clamps those rows (above) and fetches from the interior's base.
@@ -333,7 +368,9 @@ residue_bound(t)=(AI=t.AI; :(residue_limit($AI($(t.RT)-$(t.r0)),$AI(K-kf),$AI($(
 # One wide fetch of a repetition: the lane's offset `lane` and the repetition's uniform
 # `deltas`, as the plan's shared vectors.
 planned_vector_type(t)=t.V*sizeof(t.Tg)==8 && t.Tg===Float16 ? V4h : U4
-planned_vectors(t,v)=planned_vector_type(t)===V4h ? :((tosmem($(stagingtype(t.tile)),$v),)) : :(stagevectors($(t.tile),$(t.Tg),$v))
+planned_vectors(t,v)=planned_vector_type(t)===V4h ?
+     :((tosmem($(stagingtype(t.tile)),$v),)) :
+    :(stagevectors($(t.storage),$(stagingtype(t.tile)),$(t.Tg),$v))
 function planned_vector_fetch(::Interior,t)
     ptr=copy_pointer(t.address,t.base,t.X,t.origin,(:kf,t.xk),t.deltas,t.lane,sizeof(t.Tg))
     planned_vector_type(t)===V4h && return planned_vectors(t,:(plan_load8($ptr)))
@@ -394,17 +431,5 @@ end
 # addressing for that operand; VectorC: it proved vector_output for the output the launch
 # writes; AddressIndex: the facts' address type; BoundedOffsets: the bounded_offset_types
 # of A's and B's guarded blocks and C's edge tiles.
+# `biasdim`: the dimension of C the bias runs along ([`bias_index`](@ref)).
 struct GemmKernel{Plan,UniformA,UniformB,VectorC,AddressIndex,BoundedOffsets} <: Function end
-@generated function (::GemmKernel{P,UA,UB,VC,AI,BO})(C,A,B,bias,epi,::Val{LA},::Val{LB},::Val{VA},::Val{VB},::Val{SO},::Val{SPLIT},
-        shape,α,β) where {P,UA,UB,VC,AI,BO,LA,LB,VA,VB,SO,SPLIT}
-    body=gemm_body(P,UA,UB,VC,AI,BO,LA,LB,VA,VB,SO,eltype(A),eltype(B),SPLIT)
-    quote
-        $(shape_bindings(shape,params(plan_tile(P)).I)...)
-        $body
-    end
-end
-
-@generated function validated_plan(::Val{P}) where P
-    validate_plan(P)
-    :(true)
-end

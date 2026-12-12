@@ -1,5 +1,12 @@
 # ── the kernel ───────────────────────────────────────────────────────────────
 
+struct BatchedGemmStrides
+    blocks::Mantle.FastDiv32
+    output::Int32
+    left::Int32
+    right::Int32
+end
+
 """
     MultiplyBody(a, b, update, streamed, names)
 
@@ -21,6 +28,9 @@ struct MultiplyBody
     streamed::Symbol
     names::NTuple{2,Symbol}
 end
+
+"Apply any transform the operand source requires before the GEMM epilogue."
+source_epilogue(source, plan, AI) = nothing
 
 # The expression `Base.Cartesian.@nexprs` generates for these index values.
 instantiate(ex, bindings::Pair{Symbol}...) =
@@ -127,7 +137,7 @@ C's edge tiles;
 `LA`/`LB`: the operands' contiguous dimensions, `VA`/`VB` whether they are copied in 16-byte
 vectors; `SO`: the output reuses the shared tiles; `TA`/`TB` the operand element types.
 """
-function gemm_body(P, UA, UB, VC, AI, BO, LA, LB, VA, VB, SO, TA, TB, SPLIT)
+function gemm_body(P, UA, UB, VC, AI, BO, LA, LB, VA, VB, SO, TA, TB, SPLIT; batched = false)
     # Generation time: compiled once, not once per plan.
     @nospecialize
     tile = plan_tile(P)
@@ -138,7 +148,7 @@ function gemm_body(P, UA, UB, VC, AI, BO, LA, LB, VA, VB, SO, TA, TB, SPLIT)
     LA_, LB_ = plan_smem_len(P, :A), plan_smem_len(P, :B)
     # Shared output can span both operands' former storage after the main loop.
     BBASE = SO ? buffers * LA_ : 0
-    st = smemtype(tile)
+    st = smemtype(P)
     lanesetup = AT <: OuterProduct ? :((lr, lc) = splitidx(lane, Val($(lane_rows(AT))))) : :()
     # Blocks stage with 16-byte loads where the host found them aligned, else with element
     # loads. Interior blocks (the workgroup's tile inside C, a whole K block) are unguarded;
@@ -158,7 +168,7 @@ function gemm_body(P, UA, UB, VC, AI, BO, LA, LB, VA, VB, SO, TA, TB, SPLIT)
     # Separate allocations (or one when the output reuses them) place buffers a constant
     # stride apart; an arena places each where it says.
     arena = shared_arena(plan_placement(P))
-    shared_offset(op, buffer) = arena !== nothing ? shared_offset_code(arena, op, buffer, buffers, I; unit=sharedwidth(tile)) :
+    shared_offset(op, buffer) = arena !== nothing ? shared_offset_code(arena, op, buffer, buffers, I; unit=sharedwidth(P)) :
         op === :A ? ring_offset(0, LA_, buffer, I) : ring_offset(BBASE, LB_, buffer, I)
     source_k(k) = traversal_source_k(P, k)
     lowering(access) = (c = access === Interior() ? interior_copies : copies(access);
@@ -175,13 +185,28 @@ function gemm_body(P, UA, UB, VC, AI, BO, LA, LB, VA, VB, SO, TA, TB, SPLIT)
         $(SO ? :(sB = sA) : :(sB = KI.localmemory($st, Val(($(buffers * LB_),)))))
     end)
     scratch_size = plan_scratch_bytes(P)
-    epilogue = mapped_matrix(P) ? mapped_epilogue_body(P, AI, VC) : epilogue_expr(P, SO, AI, offsets[3])
+    epilogue = mapped_matrix(P) ? mapped_epilogue_body(P, AI, VC) : epilogue_expr(P, SO, AI, offsets[3]; vector = VC)
+    subgroup_indices = shared_matrix_operands(P) ?
+        :((s, lane) = ((KI.get_sub_group_id() - 1) % $I, (KI.get_sub_group_local_id() - 1) % $I)) :
+        :((s, lane) = divrem(tid, $I($(p.L))))
+    thread_indices = p.WM == p.WN == 1 ? :(s = am = an = $I(0); lane = tid) : quote
+        $subgroup_indices
+        am = (s % $I($(p.WM))) * $I($(STM * atom_m(AT)))
+        an = (s ÷ $I($(p.WM))) * $I($(STN * atom_n(AT)))
+    end
     G = traversal_params(P.traversal).group
     quote
         $allocation
         $(scratch_size > 0 ? :(sC = KI.localmemory(Float32, Val(($(scratch_size ÷ 4),)))) : nothing)
         tid = (KI.get_local_id().x - 1) % $I
-        sp, bi, bj = grid_tile((KI.get_group_id().x - 1) % $I, (N + $I($(BN - 1))) ÷ $I($BN), tiles, rows, tail,
+        group = (KI.get_group_id().x - 1) % $I
+        $(batched ? quote
+            slab, group = griddivrem(group, batch.blocks)
+            co += slab * batch.output
+            ao += slab * batch.left
+            bo += slab * batch.right
+        end : nothing)
+        sp, bi, bj = grid_tile(group, (N + $I($(BN - 1))) ÷ $I($BN), tiles, rows, tail,
                                Val($G), Val($SPLIT))
         # split K: split `sp` multiplies K range [kstart, kstart + ksplit) into its own plane
         # of C, `ps` elements apart
@@ -191,9 +216,7 @@ function gemm_body(P, UA, UB, VC, AI, BO, LA, LB, VA, VB, SO, TA, TB, SPLIT)
             co = co + sp * ps
         end : :(kstart = $I(0)))
         tm = bi * $I($BM); tn = bj * $I($BN)
-        s, lane = divrem(tid, $I($(p.L)))
-        am = (s % $I($(p.WM))) * $I($(STM * atom_m(AT)))
-        an = (s ÷ $I($(p.WM))) * $I($(STN * atom_n(AT)))
+        $thread_indices
         $lanesetup
         bp = bias === nothing ? nothing : pointer(bias)
         $(nexp(STN, :j, nexp(STM, :i, zero_expr(AT, tile))))
@@ -203,6 +226,7 @@ function gemm_body(P, UA, UB, VC, AI, BO, LA, LB, VA, VB, SO, TA, TB, SPLIT)
         if kstart < K
             $kloop
         end
+        $(source_epilogue(P.copy_a.source, P, AI))
         $epilogue
         return nothing
     end
@@ -216,9 +240,10 @@ nexp(n, v, ex) = :(Base.Cartesian.@nexprs $n $v -> $ex)
 # a `Val` for a kernel compiled for one shape: that binds as a constant of index type `I`, so
 # the compiler folds every address computation and division it enters. One argument rather
 # than seventeen keeps a generator's arguments, static parameters included, within the 32
-# Julia marks `@nospecialize`.
-function shape_bindings(::Type{S}, ::Type{I}) where {S<:Tuple,I}
-    names = (:M, :N, :K, :co, :cr, :cc, :ao, :ar, :ac, :bo, :br, :bc, :ksplit, :ps, :tiles, :rows, :tail)
+# Julia marks `@nospecialize`. A's source may add entries of its own after them
+# ([`source_names`](@ref)).
+function shape_bindings(::Type{S}, ::Type{I}, source::Tuple = ()) where {S<:Tuple,I}
+    names = (:M, :N, :K, :co, :cr, :cc, :ao, :ar, :ac, :bo, :br, :bc, :ksplit, :ps, :tiles, :rows, :tail, source...)
     length(names) == fieldcount(S) || throw(ArgumentError("a GEMM launch shape has $(length(names)) entries, not $(fieldcount(S))"))
     [t <: Val ? :($n = $(I(t.parameters[1]))) : :($n = shape[$i]) for (i, (n, t)) in enumerate(zip(names, fieldtypes(S)))]
 end

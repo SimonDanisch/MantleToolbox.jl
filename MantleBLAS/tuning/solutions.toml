@@ -102,3 +102,886 @@ splits = 1
 tile = [4, 4, 2, 2, 2, 32]
 traversal = [1, 0, 0]
 types = ["Float16", "Float16", "Float16"]
+
+# RTX 4000 Ada Vulkan, SAM 2.1 1024² encoder. FP16 inputs, output and bias.
+# Derived plans tuned with the recorded activation. Encoder median 84.94 -> 75.09 ms.
+[[choice]]
+K = 1152
+M = 288
+N = 16384
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+bias_type = "Float16"
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [1, 4, 2, 2, 2, 32]
+traversal = [2, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 2304
+M = 576
+N = 4096
+atom = "Cooperative"
+atom_params = [32, 64, 16]
+bias_type = "Float16"
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [1, 1, 2, 2, 2, 32]
+traversal = [2, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 144
+M = 576
+N = 65536
+activation = "gelu"
+atom = "Cooperative"
+atom_params = [32, 64, 16]
+bias_type = "Float16"
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [0, 1, 1, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [1, 1, 2, 2, 1, 32]
+traversal = [2, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 288
+M = 864
+N = 16384
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+bias_type = "Float16"
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [1, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 144
+M = 864
+N = 65536
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+bias_type = "Float16"
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [0, 1, 1, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [1, 1, 1, 1, 1, 32]
+traversal = [8, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 288
+M = 1152
+N = 16384
+activation = "gelu"
+atom = "Cooperative"
+atom_params = [32, 64, 16]
+bias_type = "Float16"
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [1, 1, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 576
+M = 1728
+N = 4096
+atom = "Cooperative"
+atom_params = [32, 64, 16]
+bias_type = "Float16"
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [1, 1, 2, 2, 2, 32]
+traversal = [2, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 576
+M = 2304
+N = 4096
+activation = "gelu"
+atom = "Cooperative"
+atom_params = [32, 64, 16]
+bias_type = "Float16"
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [1, 1, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+
+# RTX 4000 Ada Vulkan, QwenImage 1024x1024 VAE. MantleBLAS ranked these
+# implicit GEMM plans with the decoder bias and epilogue for each operation.
+[[choice]]
+K = 10368
+M = 65536
+N = 576
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+bias_type = "Float32"
+contract = "StridedOperands"
+exact = false
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [0, 1, 2, 2]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float32"]
+
+    [choice.convolution]
+    dilation = [1, 1]
+    filter = [3, 3]
+    images = 1
+    input = [256, 256]
+    order = [1, 2, 3]
+    padding = [1, 1]
+    stride = [1, 1]
+
+[[choice]]
+K = 10368
+M = 65536
+N = 1152
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+padded = true
+pipeline = [1, 0, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float32"]
+
+    [choice.convolution]
+    dilation = [1, 1]
+    filter = [3, 3]
+    images = 1
+    input = [256, 256]
+    order = [1, 2, 3]
+    padding = [1, 1]
+    stride = [1, 1]
+
+[[choice]]
+K = 2592
+M = 262144
+N = 288
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+bias_type = "Float32"
+contract = "StridedOperands"
+exact = false
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [0, 1, 2, 2]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float32"]
+
+    [choice.convolution]
+    dilation = [1, 1]
+    filter = [3, 3]
+    images = 1
+    input = [512, 512]
+    order = [1, 2, 3]
+    padding = [1, 1]
+    stride = [1, 1]
+
+[[choice]]
+K = 5184
+M = 262144
+N = 288
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+bias_type = "Float32"
+contract = "StridedOperands"
+exact = false
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [0, 1, 2, 2]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float32"]
+
+    [choice.convolution]
+    dilation = [1, 1]
+    filter = [3, 3]
+    images = 1
+    input = [512, 512]
+    order = [1, 2, 3]
+    padding = [1, 1]
+    stride = [1, 1]
+
+[[choice]]
+K = 5184
+M = 262144
+N = 576
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = false
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [0, 1, 2, 2]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float32"]
+
+    [choice.convolution]
+    dilation = [1, 1]
+    filter = [3, 3]
+    images = 1
+    input = [512, 512]
+    order = [1, 2, 3]
+    padding = [1, 1]
+    stride = [1, 1]
+
+[[choice]]
+K = 1296
+M = 1048576
+N = 144
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+bias_type = "Float32"
+contract = "StridedOperands"
+exact = false
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [0, 1, 2, 2]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [2, 2, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float32"]
+
+    [choice.convolution]
+    dilation = [1, 1]
+    filter = [3, 3]
+    images = 1
+    input = [1024, 1024]
+    order = [1, 2, 3]
+    padding = [1, 1]
+    stride = [1, 1]
+
+[[choice]]
+K = 2592
+M = 1048576
+N = 144
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+bias_type = "Float32"
+contract = "StridedOperands"
+exact = false
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [0, 1, 2, 2]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float32"]
+
+    [choice.convolution]
+    dilation = [1, 1]
+    filter = [3, 3]
+    images = 1
+    input = [1024, 1024]
+    order = [1, 2, 3]
+    padding = [1, 1]
+    stride = [1, 1]
+
+[[choice]]
+K = 2592
+M = 1048576
+N = 288
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = false
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [0, 1, 2, 2]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float32"]
+
+    [choice.convolution]
+    dilation = [1, 1]
+    filter = [3, 3]
+    images = 1
+    input = [1024, 1024]
+    order = [1, 2, 3]
+    padding = [1, 1]
+    stride = [1, 1]
+
+# Additional RTX 4000 Ada SAM 2.1 fp16 projections, checked with GPU timestamps.
+[[choice]]
+K = 576
+M = 576
+N = 4096
+atom = "Cooperative"
+atom_params = [32, 64, 16]
+bias_type = "Float16"
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [1, 1, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 1152
+M = 4608
+N = 1024
+activation = "gelu"
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+bias_type = "Float16"
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 8192
+M = 5120
+N = 128
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+packed_int8 = true
+padded = true
+pipeline = [1, 0, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [2, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 5120
+M = 10240
+N = 256
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+packed_int8 = true
+padded = true
+pipeline = [1, 0, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [2, 4, 2, 2, 2, 32]
+traversal = [4, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 5120
+M = 53248
+N = 128
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+packed_int8 = true
+padded = true
+pipeline = [1, 0, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [2, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 8192
+M = 5120
+N = 128
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+packed_int8 = true
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [2, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 5120
+M = 10240
+N = 256
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+packed_int8 = true
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [2, 4, 2, 2, 2, 32]
+traversal = [2, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 5120
+M = 53248
+N = 128
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+packed_int8 = true
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [2, 4, 2, 2, 2, 32]
+traversal = [2, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 4096
+M = 8192
+N = 1024
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+packed_int8 = true
+padded = true
+pipeline = [1, 0, 2, 1]
+scale_after = true
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 4096
+M = 8192
+N = 1024
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+packed_int8 = true
+padded = true
+pipeline = [1, 1, 2, 1]
+scale_after = true
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [2, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 8192
+M = 5120
+N = 128
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "SharedMatrixOperands"
+exact = true
+facts = "false;0;64;0;65536;1024;0;0;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int32;staged_matrix=64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+packed_int8 = true
+padded = true
+pipeline = [0, 1, 2, 2]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [2, 4, 1, 1, 2, 64]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+# Eight independent FP16 products in the RADV masked prefill score and value passes.
+# The tuning sweep included both generic and exact-shape generated schedules.
+[[choice]]
+K = 128
+M = 128
+N = 2048
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+batch_count = 8
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "tensile"
+padded = true
+pipeline = [1, 1, 2, 1]
+spec_layouts = ["r", "k"]
+splits = 1
+static = true
+tile = [2, 2, 2, 2, 2, 32]
+traversal = [2, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+# Q4_K and Q6_K on RADV gfx1151. The measured choices use the generated
+# workgroup-order and split-K candidates for these exact problems.
+[[choice]]
+K = 512
+M = 128
+N = 32
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+block_keys = [16, 64]
+block_packed = "q6k"
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["k", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [0, 1, 4, 4]
+spec_layouts = ["k", "k"]
+splits = 4
+tile = [2, 1, 2, 2, 4, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+[[choice]]
+K = 2048
+M = 8192
+N = 512
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+block_keys = [16, 64]
+block_packed = "q4k"
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["k", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [0, 1, 4, 4]
+spec_layouts = ["k", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 4, 32]
+traversal = [8, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+[[choice]]
+K = 2048
+M = 8192
+N = 512
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+block_keys = [16, 64]
+block_packed = "q6k"
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["k", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [0, 1, 4, 4]
+spec_layouts = ["k", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 4, 32]
+traversal = [8, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+K = 4096
+layouts = ["r", "k"]
+M = 4096
+N = 4224
+order = "pipeliner"
+packed_int8 = true
+padded = true
+pipeline = [1, 1, 2, 1]
+scale_after = true
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [2, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+K = 12288
+layouts = ["r", "k"]
+M = 4096
+N = 4224
+order = "pipeliner"
+packed_int8 = true
+padded = true
+pipeline = [1, 1, 2, 1]
+scale_after = true
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+K = 4096
+layouts = ["r", "k"]
+M = 12288
+N = 4224
+order = "pipeliner"
+packed_int8 = true
+padded = true
+pipeline = [1, 1, 2, 1]
+scale_after = true
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [2, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "StridedOperands"
+exact = true
+facts = "true;16;64;32;65536;1024;40;32;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+K = 4096
+layouts = ["r", "k"]
+M = 24576
+N = 4224
+order = "tensile"
+packed_int8 = true
+padded = true
+pipeline = [1, 1, 2, 1]
+scale_after = true
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [4, 4, 2, 2, 2, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]
+
+[[choice]]
+K = 5120
+M = 53248
+N = 128
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+contract = "SharedMatrixOperands"
+exact = true
+facts = "false;0;64;0;65536;1024;0;0;;UInt8*UInt32=16x16x16@SubgroupScope,UInt8*Int32=16x16x16@SubgroupScope,Int8*UInt32=16x16x16@SubgroupScope,Int8*Int32=16x16x16@SubgroupScope,Float16*Float16=16x16x16@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,;;false;false;false;Int32;staged_matrix=64"
+guarded_output = false
+index = "Int32"
+layouts = ["r", "k"]
+order = "pipeliner"
+packed_int8 = true
+padded = true
+pipeline = [0, 1, 2, 2]
+spec_layouts = ["r", "k"]
+splits = 1
+tile = [2, 4, 1, 1, 2, 64]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]

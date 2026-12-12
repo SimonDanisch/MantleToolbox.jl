@@ -4391,6 +4391,24 @@ function strideview(emitctx::EmitCtx, op::Op, pos::Int, od::Dims)
     return stridedwindow(s, od) === nothing ? nothing : s
 end
 
+MantleBLAS.attention_strides(x::StridedOperand{T,N}) where {T,N} =
+    (x.parent, x.offset + 1, (x.strides..., ntuple(_ -> 0, 4 - N)...))
+
+function emit_vulkan_attention!(ctx, op, out, q, k, v, mask, scale; rounded_scores=false)
+    if mask === nothing ||
+       (eltype(mask) <: AbstractFloat && size(mask, 1) == size(k, 2) &&
+        size(mask, 2) == size(q, 2) && size(mask, 3) in (1, size(q, 3)) &&
+        size(mask, 4) in (1, size(q, 4)))
+        result = MantleBLAS.attention_dispatch!(ctx.g, out, q, k, v;
+                                                name=op.id, scale, mask, rounded_scores)
+        result === nothing || return out
+    end
+    # The general three-pass lowering also handles broadcast score biases.
+    threepass!(ctx, op, out, operand(ctx, op, 1), operand(ctx, op, 2),
+               operand(ctx, op, 3), mask, scale)
+    return out
+end
+
 """
 `aten::_scaled_dot_product_{flash,efficient}_attention`, as declared flash
 attention.
@@ -4438,6 +4456,10 @@ function emitsdpa!(emitctx::EmitCtx, op::Op; dst = dest(emitctx, 0),
           length(dst) == prod(want) ? M.viewof(dst, want) :
           error("DNNKernels: `$(op.aten)` (op $(op.id)) declares a $(size(dst)) " *
                 "result where its operands give $(want).")
+    if M.syncbackend(emitctx.dev) isa M.VulkanAPI
+        emit_vulkan_attention!(emitctx, op, out, qv, kv, vv, bias, scale)
+        return sdparesults(emitctx, dst)
+    end
     # The cooperative-matrix kernels below require a compatible matrix layout.
     # Use native GEMM through threepass! on this route. Portable scalar flash
     # is available explicitly, but regresses the full SAM 2 encoder on Metal.
@@ -4726,6 +4748,10 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("fused.maskedattention")
     dst = dest(emitctx)
     E, Lq, H, B = size(q)
     out = M.viewof(dst, (size(v, 1), Lq, H, B))
+    if M.syncbackend(emitctx.dev) isa M.VulkanAPI
+        emit_vulkan_attention!(emitctx, op, out, q, k, v, mask, scale; rounded_scores=true)
+        return dst
+    end
     if maskedprefill_applicable(caps, q, k, v, mask)
         maskedprefill_dispatch!(emitctx, op, out, q, k, v, mask, scale)
         return dst
@@ -4819,6 +4845,16 @@ function gemm!(emitctx::EmitCtx, op::Op, out, A, B; bias = nothing, epi = identi
     nativebias = bias !== nothing && biasfoldable(bias, size(out, 1)) ? bias : nothing
     native = M.native_gemm_dispatch!(dev, emitctx.g, out, A, B;
                                      bias = nativebias, epilogue = epi, name = op.id)
+    if native === nothing && M.syncbackend(dev) isa M.VulkanAPI &&
+       all((out, A, B)) do x
+           eltype(x) <: Union{Float16,Float32} && applicable(MantleBLAS.gemmstrides, x) &&
+               MantleBLAS.gemmstrides(x) !== nothing
+       end
+        fused_activation = bias === nothing || nativebias !== nothing
+        MantleBLAS.gemm_dispatch!(emitctx.g, out, A, B; name=op.id, bias=nativebias,
+                                 epi=fused_activation ? epi : identity)
+        native = (bias=nativebias !== nothing, epilogue=fused_activation)
+    end
     if native !== nothing
         od = size(out)
         if bias !== nothing && !native.bias
@@ -4968,6 +5004,17 @@ function gemm!(emitctx::EmitCtx, op::Op, out, A, B; bias = nothing, epi = identi
             return q8small_dispatch!(emitctx.g, out, A, B, parts, bias, epi;name=op.id)
         end
 
+        generated = M.syncbackend(dev) isa M.VulkanAPI
+        if generated && eltype(B) === Float16 && (bias === nothing || biasfoldable(bias, Mm))
+            weights = MantleBLAS.PackedInt8Weights(A.q, A.scale, Mm)
+            operation = MantleBLAS.PackedInt8Operation(out, weights, B)
+            choice = MantleBLAS.derived_packed_int8(dev, operation, out, weights, B; β=0f0)
+            if choice !== nothing
+                return MantleBLAS.gemm_dispatch!(emitctx.g, out, weights, B;
+                                                 name=op.id, bias, epi, ranking=(choice,))
+            end
+        end
+
         # The packed cooperative-matrix GEMM, which reads the int8 weight
         # directly: no 100 MB fp16 copy of it per product, and twice the rate
         # where a wide column tile fits. `q8gemm_columns` is what makes it
@@ -4978,7 +5025,7 @@ function gemm!(emitctx::EmitCtx, op::Op, out, A, B; bias = nothing, epi = identi
         # whether the access walk reads that as a dispatch input has not been
         # checked; a bias keeps the path below until it has been.
         NP = q8gemm_columns(N)
-        packed = bias === nothing && eltype(B) === Float16
+        packed = !generated && bias === nothing && eltype(B) === Float16
         # The pipelined kernel for a wide product, where it was measured faster;
         # it reads the activations 16 bytes at a time, so they must be aligned
         # to that, which a padded copy always is and a view may not be.
@@ -5290,6 +5337,11 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("bmm.default")})
     nb == size(b, 3) == size(out, 3) || error(
         "DNNKernels: `bmm` (op $(op.id)) has batch extents " *
         "$(size(a, 3)), $(size(b, 3)) and $(size(out, 3)).")
+    if M.syncbackend(emitctx.dev) isa M.VulkanAPI &&
+       all(x -> x isa Union{M.Buffer,M.TransientBuffer,M.ResourceView} &&
+                eltype(x) <: Union{Float16,Float32}, (out, a, b))
+        return MantleBLAS.batched_gemm_dispatch!(emitctx.g, out, b, a; name=op.id)
+    end
     # The immediate path's choice (`batchedmatmul!`): planes too small to fill a
     # GEMM tile go to ONE flat launch over every plane, not a dispatch per plane.
     # Qwen-Image 2.1's text attention is 32 heads of `22 x 22` and `128 x 22`,
@@ -5633,6 +5685,13 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("convolution.default")})
                  Val(stride[1]), Val(stride[2]), Val(pad[1]), Val(pad[2]),
                  Val(dil[1]), Val(dil[2]), Val(groups))
         return convfollowup!(emitctx, op, out, bias, convact, (bias = true, epilogue = false))
+    end
+
+    if M.syncbackend(emitctx.dev) isa M.VulkanAPI &&
+       all(a -> eltype(a) <: Union{Float16,Float32}, (out, x, w))
+        return MantleBLAS.conv_dispatch!(emitctx.g, out, x, w;
+                                       name=op.id, stride=Tuple(stride), pad=Tuple(pad),
+                                       dilation=Tuple(dil), bias, epi=convact)
     end
 
     KWk, KHk, Cin, Cout = size(w)
