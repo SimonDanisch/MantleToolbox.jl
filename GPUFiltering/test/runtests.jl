@@ -1,8 +1,6 @@
-# Everything that launches a kernel runs on lavapipe, Mesa's Vulkan driver for the
-# CPU: the device code a GPU runs, on any machine. Its ICD has to be loaded
-# before anything makes the first device, so before the packages that use it;
-# `Device("lavapipe")` throws, listing the devices, where there is none.
+# Register the bundled driver before the first Vulkan instance.
 using Lavapipe_jll
+using Lava
 using GPUFiltering
 using Test
 using ColorTypes
@@ -13,7 +11,7 @@ import KernelAbstractions as KA
 using Random: randperm
 
 import Mantle
-const DEV = Mantle.Device("lavapipe")
+const DEV = Mantle.defaultdevice!("llvmpipe")
 
 "`a` on the test device."
 todev(a::AbstractArray) = Mantle.devicearray(DEV, a)
