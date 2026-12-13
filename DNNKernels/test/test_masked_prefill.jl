@@ -1,10 +1,10 @@
 import KernelInterface
+import MantleBLAS
 using Test, DNNKernels, Mantle, KernelAbstractions, Random, LinearAlgebra
 
-# The staged route as a model reaches it: a declared `fused.maskedattention` op
-# with a query long enough for it (`nq >= 2048`, see `maskedprefill.jl`), planned
-# and replayed, against the same fp16-rounded reference the eager form had.
-@testset "staged masked prefill, declared" begin
+# A model's declared masked attention with a long query, against the fp16-rounded
+# reference. Vulkan records a generated MantleBLAS attention kernel.
+@testset "masked prefill, declared" begin
     be=Mantle.defaultbackend(); dev=Mantle.Device(be); caps=DNNKernels.caps(be)
     E,nq,nk,H=128,2048,256,2
     if DNNKernels.maskedprefill_applicable(caps,zeros(Float16,E,nq,H,1),zeros(Float16,E,nk,H,1),
@@ -30,7 +30,11 @@ using Test, DNNKernels, Mantle, KernelAbstractions, Random, LinearAlgebra
             got=Float32.(Array(first(DNNKernels.replay!(plan,"attn",ins))))
             kernels=[d.kernel for pp in plan.plan.passes for d in Mantle.dispatches(pp.pass)]
             Mantle.free!(plan.plan)
-            @test DNNKernels.masked_batch_gemm! in kernels
+            if Mantle.syncbackend(dev) isa Mantle.VulkanAPI
+                @test any(k -> k isa MantleBLAS.AttentionKernel, kernels)
+            else
+                @test DNNKernels.masked_batch_gemm! in kernels
+            end
             want=similar(got)
             for h in 1:H
                 scores=Float16.(Float32.(kh[:,:,h,1])'*Float32.(qh[:,:,h,1]))
