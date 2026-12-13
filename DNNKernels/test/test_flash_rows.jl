@@ -7,6 +7,7 @@ says so.
 
 using Test, DNNKernels, Lava, KernelAbstractions
 import Mantle
+using Random: MersenneTwister
 
 """fp32 attention of fp16 operands, per head, as `(E, Lq, H, B)`."""
 function rowsref(qh, kh, vh, scale)
@@ -52,17 +53,26 @@ end
         end
 
         @testset "scores far from zero" begin
-            # Four times the unit scale puts row maxima near 45 in log2 units, so
-            # the running maximum and its rescale are exercised, not just exp(0).
+            # Scaling both operands exercises the running maximum and its rescale.
             E, Lq, Lk = 128, 128, 700
-            qh = Float16.(4f0 .* randn(Float32, E, Lq, 1, 1))
-            kh = Float16.(4f0 .* randn(Float32, E, Lk, 1, 1))
-            vh = Float16.(randn(Float32, E, Lk, 1, 1))
+            rng = MersenneTwister(927)
+            qh = Float16.(4f0 .* randn(rng, Float32, E, Lq, 1, 1))
+            kh = Float16.(4f0 .* randn(rng, Float32, E, Lk, 1, 1))
+            vh = Float16.(randn(rng, Float32, E, Lk, 1, 1))
             scale = Float32(1 / sqrt(E))
             out = LavaArray(zeros(Float32, E, Lq, 1, 1))
             DNNKernels.sdpaflashrows!(ctx, out, DNNKernels.FlashRowsPlan(E),
                                       LavaArray(qh), LavaArray(kh), LavaArray(vh), scale)
-            @test maximum(abs.(Array(out) .- rowsref(qh, kh, vh, scale))) < 5e-4
+            ref = rowsref(qh, kh, vh, scale)
+            # Each key's fp16 probability rounds by at most half an ulp, including
+            # subnormals. Propagate that bound through V. The final allowance
+            # covers fp32 dot products, exponentials and accumulation.
+            magnitude = rowsref(qh, kh, abs.(vh), scale)
+            normal_error = Float32(eps(Float16)) / 2f0
+            subnormal_error = Float32(nextfloat(Float16(0))) / 2f0
+            bound = normal_error .* magnitude .+
+                subnormal_error .* sum(abs, Float32.(vh); dims = 2) .+ 5f-5
+            @test all(abs.(Array(out) .- ref) .<= bound)
         end
 
         @testset "operands read in place from a packed tensor" begin
