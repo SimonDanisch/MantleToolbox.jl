@@ -303,10 +303,11 @@ function markusedquads!(used, quads, qflag, ns)
     s = Int32(KI.get_global_id().x)
     s <= ns || return nothing
     @inbounds if qflag[s] == Int32(1)
-        used[quads[1, s]] = Int32(1)
-        used[quads[2, s]] = Int32(1)
-        used[quads[3, s]] = Int32(1)
-        used[quads[4, s]] = Int32(1)
+        # Adjacent quads can mark the same vertex concurrently.
+        Atomix.@atomic :monotonic used[quads[1, s]] |= Int32(1)
+        Atomix.@atomic :monotonic used[quads[2, s]] |= Int32(1)
+        Atomix.@atomic :monotonic used[quads[3, s]] |= Int32(1)
+        Atomix.@atomic :monotonic used[quads[4, s]] |= Int32(1)
     end
     return nothing
 end

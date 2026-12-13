@@ -364,7 +364,7 @@ lavaarr(T) = Mantle.Lava.LavaDeviceArray{T,2}
 """The argument types of a launch with these operand types and copy flags; its dynamic
 shape is fourteen scalars and three divisors (`MB.shape_bindings`)."""
 kernelargs(; Ta=Float32, Tc=Float32, va=false, vb=false) =
-    Tuple{lavaarr(Tc),lavaarr(Ta),lavaarr(Ta),Nothing,typeof(identity),Val{:r},Val{:k},Val{va},Val{vb},Val{false},Val{false},
+    Tuple{lavaarr(Tc),lavaarr(Ta),lavaarr(Ta),Nothing,Val{1},typeof(identity),Val{:r},Val{:k},Val{va},Val{vb},Val{false},Val{false},
           Tuple{ntuple(Returns(Int32), 14)..., ntuple(Returns(Mantle.FastDiv32), 3)...},MB.UnitScale,Float32}
 
 """Lava's uncached compile of `kern`: its seconds and the CFG of `main` in the module Lava
@@ -423,9 +423,8 @@ magnitude, so a product's sums over a few of them are exact in Float32."""
 pattern(i, k) = Float32(mod(31i + 17k, 97) - 48) / 64f0
 
 "The dense column-major `X` of `rows` rows filled with `pattern`, in a grid-stride loop."
-function pattern_kernel!(X, rows::Int64)
+function pattern_kernel!(X, rows::Int64, step::Int64)
     i = Int64(KI.get_global_id().x) - 1
-    step = Int64(KI.get_global_size().x)
     n = Int64(length(X))
     while i < n
         @inbounds X[i + 1] = pattern(i % rows, i ÷ rows)
@@ -433,7 +432,10 @@ function pattern_kernel!(X, rows::Int64)
     end
     return nothing
 end
-fill_pattern!(d, X) = MB.launch!(d, (MB.KernelLaunch(pattern_kernel!, (X, Int64(size(X, 1))), 1 << 20, 256),))
+function fill_pattern!(d, X)
+    threads = 1 << 20
+    MB.launch!(d, (MB.KernelLaunch(pattern_kernel!, (X, Int64(size(X, 1)), Int64(threads)), threads, 256),))
+end
 
 "Rows `rows` (from zero) of `C` on the host, one contiguous copy per column."
 sampled(C, rows) = reduce(hcat, [Array(view(C, rows .+ 1, j)) for j in 1:size(C, 2)])
@@ -475,7 +477,7 @@ function past_4gib(d)
                 l = MB.launch(plan, C, A, B; β=0.5f0, static=false)
                 @test typeof(l.kern).parameters[end] === offsets
                 # A register tile's A copies run along M: whole 16-byte vectors where M is a multiple of four.
-                @test l.args[8] === Val(M % 4 == 0)
+                @test l.args[9] === Val(M % 4 == 0)
                 MB.launch!(d, (l,)); KI.synchronize(d)
                 foreach(r -> @test(sampled(C, r) == want(r, 0.5f0)), rows)
                 MB.gemm!(C, A, B); KI.synchronize(d)

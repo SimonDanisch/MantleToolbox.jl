@@ -78,11 +78,9 @@ include("artifacts.jl")
         end
 
         @testset "int8 weights" begin
-            # What CAN be pinned about the quantised path: that stacking the
-            # matmuls does not change it. `fuseqkv` replaces Q/K/V with one
-            # product over the row-stacked weight, and because the int8 scales
-            # are per OUTPUT CHANNEL that is exact — the same scale applies to a
-            # channel whichever matrix it is considered to belong to.
+            # Stacking Q/K/V preserves the per-output-channel scales. The
+            # larger product can choose a different GEMM tile and accumulation
+            # order, so check the logits to a tight absolute tolerance.
             function prefilllogits(mm)
                 k, v = newcache(mm)
                 slots = collect(Int64, 0:(mm.prefill - 1))
@@ -98,7 +96,8 @@ include("artifacts.jl")
             unfused = prefilllogits(horizon32b(; dir = TINY, quantize = true))
             DNNKernels.FUSEQKV[] = true
             fused = prefilllogits(horizon32b(; dir = TINY, quantize = true))
-            @test fused == unfused
+            @test maximum(abs, fused .- unfused) < 1f-6
+            @test argmax(fused; dims=1) == argmax(unfused; dims=1)
 
             # And that int8 stays within the error per-channel int8 actually has.
             # 1e-2 is loose against this model's random weights and far below the

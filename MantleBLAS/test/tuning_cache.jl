@@ -91,7 +91,7 @@ function gpu(d)
     caps = Mantle.caps(d)
     cooperative = Mantle.supports(caps,Mantle.MatrixShape(Float16,Float32,16,16,16,Mantle.SubgroupScope()))
     tile = cooperative ? testtile(MB.Coop,2,2,2,2,2; facts=caps) : testtile(MB.register_atom(MB.register_lanes(caps)),1,1,2,2,16; facts=caps)
-    plan = testplan(tile, caps)
+    plan = testplan(tile, caps; stages=(1,1))
     T = cooperative ? Float16 : Float32
     ah,bh = rand(T,128,128).-T(.5),rand(T,128,128).-T(.5)
     A=KI.allocate(d,T,size(ah));copyto!(A,ah)

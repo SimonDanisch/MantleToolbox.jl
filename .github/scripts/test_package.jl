@@ -13,7 +13,7 @@ const TEST_ARTIFACTS = Dict(
 package = only(ARGS)
 Pkg.instantiate(; allow_autoprecomp=false)
 using Lavapipe_jll
-using Mantle
+import Mantle
 
 Mantle.defaultdevice!("llvmpipe")
 println("Selected llvmpipe from Lavapipe_jll ", pkgversion(Lavapipe_jll))

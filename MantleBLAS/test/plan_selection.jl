@@ -80,7 +80,9 @@ function cpu()
         gemm!(c,a,b;ranking=(split,))
         @test length(d.launches)==2
         @test first(d.launches).group==128 && last(d.launches).group==256
-        @test first(d.launches).args[11]===Val(true)
+        partials = first(d.launches).args[1]
+        @test size(partials) == (128, 128, 2)
+        @test last(d.launches).args[2] === partials
         @test Set(B.tuningchoices((fallback,choice),d,c,a,b,128,128,64))==Set((fallback,choice))
         d.limits=facts(mapped=false)
         @test B.tuningchoices((choice,fallback),d,c,a,b,128,128,64)==[fallback]

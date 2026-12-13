@@ -88,7 +88,7 @@ end
 
 lavaarr(T, N = 2) = Mantle.Lava.LavaDeviceArray{T,N}
 gemm_args(; T, va = true, vb = true, split = false) =
-    Tuple{lavaarr(T),lavaarr(T),lavaarr(T),Nothing,typeof(identity),Val{:r},Val{:k},Val{va},Val{vb},Val{false},Val{split},
+    Tuple{(split ? lavaarr(Float32, 3) : lavaarr(T)),lavaarr(T),lavaarr(T),Nothing,Val{1},typeof(identity),Val{:r},Val{:k},Val{va},Val{vb},Val{false},Val{split},
           Tuple{ntuple(Returns(Int32), 14)..., ntuple(Returns(Mantle.FastDiv32), 3)...},MB.UnitScale,Float32}
 
 "Lava's SPIR-V of `kern` for `tt` and its integer divisions by a run-time value (a
@@ -155,7 +155,7 @@ function cpu()
             ("exact register tile", MB.GemmKernel{register,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), gemm_args(T = Float32), group(register)),
             ("exact cooperative-matrix tile", MB.GemmKernel{coop,true,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), gemm_args(T = Float16), group(coop)),
             ("guarded split register tile", MB.GemmKernel{guarded,false,false,false,Int64,Tuple{UInt32,UInt32,UInt32}}(), gemm_args(T = Float32, va = false, vb = false, split = true), group(guarded)),
-            ("split-K reduction", MB.splitk_reduce!, Tuple{lavaarr(Float32),lavaarr(Float32, 3),Nothing,typeof(identity),Mantle.FastDiv32,
+            ("split-K reduction", MB.splitk_reduce!, Tuple{lavaarr(Float32),lavaarr(Float32, 3),Nothing,Val{1},typeof(identity),Mantle.FastDiv32,
                                                          Int32,Int32,Int32,Int32,Int32,Float32,Float32}, 256),
             ("split matrix-vector", MB.gemv_kernel!, Tuple{lavaarr(Float32, 3),lavaarr(Float32),lavaarr(Float32),Val{256},
                                                           ntuple(Returns(Int32), 7)...,Mantle.FastDiv32}, 256),

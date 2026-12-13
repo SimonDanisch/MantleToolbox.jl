@@ -365,7 +365,7 @@ function blastests(d)
     end
     @testset "split K" begin
         fewcores = Mantle.DeviceCaps(true, 16, 32, 32, 65536, 1024, 48, 32)
-        small = testplan(testtile(Coop, 2, 2, 2, 2, 2; facts = fewcores), fewcores)
+        small = testplan(testtile(Coop, 2, 2, 2, 2, 2; facts = fewcores), fewcores; stages=(1,1))
         @test MantleBLAS.splitsfor(small, fewcores, 4096, 64, 4096) == 3
         @test MantleBLAS.splitsfor(small, fewcores, 4096, 4096, 4096) == 1
         # few output tiles, long K: the selector splits K into fp32 partial planes

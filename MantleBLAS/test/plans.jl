@@ -177,7 +177,7 @@ function host_launch()
             bb=PlanHostArray(Float16,(64,128),d;steps=(1,nb ? 64 : 1<<30),offset)
             planned=B.launch(p,c,aa,bb;static=false)
             @test (planned.ndrange,planned.group)==(128,128)
-            @test planned.args[8:9]===(Val(offset==1),Val(offset==1))
+            @test planned.args[9:10]===(Val(offset==1),Val(offset==1))
             @test typeof(planned.kern)===B.GemmKernel{p,na && offset==1,nb && offset==1,false,Int64,Tuple{UInt32,UInt32,UInt32}}
         end
         # Fallback decided per launch: one K block's offsets fit 32 bits either way,
@@ -187,7 +187,7 @@ function host_launch()
             bb=PlanHostArray(Float16,(k,128),d;steps=(1,k+8))
             planned=B.launch(p,c,aa,bb;static=false)
             @test typeof(planned.kern)===B.GemmKernel{p,uniform,true,false,Int64,Tuple{UInt32,UInt32,UInt32}}
-            @test planned.args[8]===Val(true)
+            @test planned.args[9]===Val(true)
         end
         @test_throws DimensionMismatch B.launch(p,c,a,PlanHostArray(Float16,(63,128),d))
         @test_throws B.UnsupportedPlan B.launch(p,c,a,b;splits=0)
@@ -206,7 +206,7 @@ function host_launch()
         qa=PlanHostArray(Float16,(128,64),qualified); qb=PlanHostArray(Float16,(64,128),qualified)
         accepted=B.launch(mapped,PlanHostArray(Float16,(128,128),qualified;offset=2),qa,qb;β=.5f0,static=false)
         @test accepted.args[end]==.5f0
-        @test accepted.args[10]===Val(false)
+        @test typeof(accepted.kern).parameters[4] === false
         @test_throws B.UnsupportedPlan B.launch(mapped,PlanHostArray(Float64,(128,128),qualified),qa,qb)
         unavailable=PlanHostDevice(caps,false)
         @test_throws B.UnsupportedPlan B.launch(mapped,PlanHostArray(Float16,(128,128),unavailable),

@@ -7,7 +7,7 @@ using ..TestSupport
 function cpu()
     caps = Mantle.DeviceCaps(true,16,32,32,65536,1024,20,32)
     d = RecordedDevice(caps)
-    plan = testplan(testtile(MB.Coop,2,2,2,2,2; facts=caps), caps)
+    plan = testplan(testtile(MB.Coop,2,2,2,2,2; facts=caps), caps; stages=(1,1))
     guard = testplan(testtile(MB.Coop,2,2,2,2,2; exact=false, facts=caps), caps)
     one = ExecutionChoice(plan,1)
     two = ExecutionChoice(plan,2)
@@ -61,7 +61,7 @@ function gpu(d)
     caps = Mantle.caps(d)
     cooperative = Mantle.supports(caps, Mantle.MatrixShape(Float16,Float32,16,16,16,Mantle.SubgroupScope()))
     tile = cooperative ? testtile(MB.Coop,2,2,2,2,2; facts=caps) : testtile(MB.register_atom(MB.register_lanes(caps)),2,2,2,2,16; facts=caps)
-    plan = testplan(tile, caps)
+    plan = testplan(tile, caps; stages=(1,1))
     T = cooperative ? Float16 : Float32
     fits(plan, caps) || return
     @testset "measured split choices" begin

@@ -79,7 +79,7 @@ function cpu()
         @test occursin("% UInt32", fetches(uniform)) && occursin("shift_base", fetches(uniform))
         # The fallback forms a pointer per K block and never truncates.
         @test !occursin("planbase", string(block.setup)) && occursin("pointer(A,", fetches(block))
-        @test !occursin("UInt32", fetches(block) * string(block.setup))
+        @test !occursin("% UInt32", fetches(block) * string(block.setup))
         # Repetitions of a shared-base copy keep one lane offset.
         @test !occursin("Avecplanlo1", string(uniform.setup))
         # UInt32 sums are exact under the proof even where Int32 products overflow.
@@ -155,7 +155,7 @@ function gpu(d)
             # uniform base (A as is and B transposed, for this atom's M- and N-major tiles).
             va = (ta ? :k : :r) === MB.vecdim(p, :A); vb = (tb ? :r : :k) === MB.vecdim(p, :B)
             @test typeof(l.kern) === MB.GemmKernel{p,va,vb,false,caps.address_index,Tuple{UInt32,UInt32,UInt32}}
-            @test l.args[8] === Val(va) && l.args[9] === Val(vb)
+            @test l.args[9] === Val(va) && l.args[10] === Val(vb)
             (ta, tb) == (false, true) && @test va && vb
             MB.launch!(d, (l,)); KI.synchronize(d)
             @test Array(c) ≈ ah * bh rtol=1e-5

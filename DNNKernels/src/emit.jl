@@ -2359,10 +2359,7 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("_fft_r2c.default")})
     N = size(a, 1)
     iseven(N) || error(
         "DNNKernels: `_fft_r2c.default` (op $(op.id)) requires an even length, got $N")
-    pdims = (N ÷ 2, Base.tail(size(a))...)
-    packed = scratch(emitctx, ComplexF32, pdims...)
-    spectrum = scratch(emitctx, ComplexF32, pdims...)
-    M.rfft_dispatch!(emitctx.g, out, a, packed, spectrum;
+    M.rfft_dispatch!(emitctx.g, out, a;
                      scale = fftscale(Int(get(op.attrs, "arg2", 0)), N),
                      name = op.id)
     return out
@@ -2382,10 +2379,7 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("_fft_c2r.default")})
     size(out, 1) == N || error(
         "DNNKernels: `_fft_c2r.default` (op $(op.id)) declares length $N " *
         "but its output has leading extent $(size(out, 1))")
-    fdims = (N, Base.tail(size(a))...)
-    full = scratch(emitctx, ComplexF32, fdims...)
-    transformed = scratch(emitctx, ComplexF32, fdims...)
-    M.irfft_dispatch!(emitctx.g, out, a, full, transformed;
+    M.irfft_dispatch!(emitctx.g, out, a;
                       scale = fftscale(Int(get(op.attrs, "arg2", 0)), N),
                       name = op.id)
     return out

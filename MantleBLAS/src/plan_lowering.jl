@@ -62,6 +62,7 @@ function validate_plan(plan::GemmPlan)
 end
 
 "Whether operand `op`'s copy may read `source`: a matrix through the operand's own strides."
+source_matches(source,op,shape)=false
 source_matches(source::Layout,op,shape)=typeof(source)===typeof(operand_source(shape))
 operand_element_type(source, storage) = eltype(storage)
 

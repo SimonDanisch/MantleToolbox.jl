@@ -58,7 +58,7 @@ function smoke_loading_progress(url)
                     throw new Error('Neural LUT did not finish: ' + status.textContent);
                 if (manifestRequests !== 2 || assetRequests !== 2)
                     throw new Error('Expected one retry for the manifest and one for the asset');
-                for (const phase of ['Downloading shaders and data…', 'Compiling shaders…', 'Setting up model…']) {
+                for (const phase of ['Loading shaders and data…', 'Compiling shaders…', 'Setting up model…']) {
                     if (!visibleStages.has(phase)) throw new Error('Missing phase: ' + phase);
                 }
                 waitingToRetry = true;

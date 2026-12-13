@@ -149,7 +149,7 @@ function cpu(B=MB)
         offsets=Int[]
         for wave in 0:3,i in 0:3,j in 0:3
             cm=output(mma(32),wave,i,j,5,1,137)
-            bias=B.OutputBiasMap(cm)
+            bias=B.OutputBiasMap(cm, Val(1))
             mask=B.OutputBounds(cm,Int64(119),Int64(113))
             @test all(B.matrix_coordinates(cm,r,c)==(expected_m(wave%2,i,c),expected_n(wave÷2,j,r))
                       for r in 0:15,c in 0:15)
