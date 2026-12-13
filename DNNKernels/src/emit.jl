@@ -4389,14 +4389,25 @@ end
 MantleBLAS.attention_strides(x::StridedOperand{T,N}) where {T,N} =
     (x.parent, x.offset + 1, (x.strides..., ntuple(_ -> 0, 4 - N)...))
 
-function emit_vulkan_attention!(ctx, op, out, q, k, v, mask, scale; rounded_scores=false)
+function emit_vulkan_attention!(ctx, op, out, q, k, v, mask, scale;
+                                rounded_scores=false, outperm=nothing)
     if mask === nothing ||
        (eltype(mask) <: AbstractFloat && size(mask, 1) == size(k, 2) &&
         size(mask, 2) == size(q, 2) && size(mask, 3) in (1, size(q, 3)) &&
         size(mask, 4) in (1, size(q, 4)))
-        result = MantleBLAS.attention_dispatch!(ctx.g, out, q, k, v;
+        target = if outperm === nothing
+            out
+        else
+            E, Lq, H, B = size(out)
+            StridedOperand(out, (E, Lq, H, B), (1, E * H, E, E * H * Lq), 0)
+        end
+        result = MantleBLAS.attention_dispatch!(ctx.g, target, q, k, v;
                                                 name=op.id, scale, mask, rounded_scores)
-        result === nothing || return out
+        if result !== nothing
+            outperm === nothing ||
+                (ctx.res[outperm.id] = M.viewof(out, evalshape(outperm.shape, ctx.dims)))
+            return out
+        end
     end
     # The general three-pass lowering also handles broadcast score biases.
     threepass!(ctx, op, out, operand(ctx, op, 1), operand(ctx, op, 2),
@@ -4452,7 +4463,8 @@ function emitsdpa!(emitctx::EmitCtx, op::Op; dst = dest(emitctx, 0),
           error("DNNKernels: `$(op.aten)` (op $(op.id)) declares a $(size(dst)) " *
                 "result where its operands give $(want).")
     if M.syncbackend(emitctx.dev) isa M.VulkanAPI
-        emit_vulkan_attention!(emitctx, op, out, qv, kv, vv, bias, scale)
+        outperm = sdpaoutputpermute(emitctx, op, want)
+        emit_vulkan_attention!(emitctx, op, out, qv, kv, vv, bias, scale; outperm)
         return sdparesults(emitctx, dst)
     end
     # The cooperative-matrix kernels below require a compatible matrix layout.
