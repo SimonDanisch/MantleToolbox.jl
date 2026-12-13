@@ -2,7 +2,7 @@ name: WebGPU demo
 
 on:
   push:
-    branches: [main, sd/webgpu-pages]
+    branches: [main]
     paths:
       - 'DemoApp/web/**'
       - '.github/workflows/webgpu-pages.yml'
@@ -41,12 +41,12 @@ jobs:
           done
       - name: Install the Mantle WebGPU executor
         env:
-          MANTLE_REVISION: ee721e6520ad6a2380ef0de783eb0d490bf1b6bc
-          EXECUTOR_SHA256: f2d55e199b2ee04ec26beb9b7596a6e108438ecd4f99d829642f321f313bf251
+          MANTLE_REVISION: 3e76eef961a2cf3bdf7515223d2003880343a2c0
+          EXECUTOR_SHA256: 276c9f66088000afdff390149cb631a8b1bc3260b9c2adc9fea67945597686ba
         run: |
           executor="$RUNNER_TEMP/site/mantle-executor.js"
           curl --fail --silent --show-error --retry 3 \
-            "https://raw.githubusercontent.com/SimonDanisch/Mantle.jl/$MANTLE_REVISION/ext/MantleWebGPUExt/executor.js" \
+            "https://raw.githubusercontent.com/SimonDanisch/Mantle.jl/$MANTLE_REVISION/Mantle/ext/MantleWebGPUExt/executor.js" \
             --output "$executor"
           printf '%s  %s\n' "$EXECUTOR_SHA256" "$executor" | sha256sum --check
       - name: Build the static Bonito page

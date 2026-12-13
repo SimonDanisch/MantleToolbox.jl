@@ -170,7 +170,7 @@ Start and reuses them through Cache Storage.
 ## Publish
 
 The **WebGPU demo** workflow builds the Bonito page and deploys it through
-GitHub Actions on pushes to `sd/webgpu-pages` and `main` that change the demo.
+GitHub Actions on pushes to `main` that change the demo.
 The workflow verifies and unpacks the GPU captures listed in `capture.sha256`
 in order. A model-only archive can extend an existing site capture.
 Git tracks the exporter and page source. The model data, WGSL, and command
