@@ -27,3 +27,10 @@ between 256 and 512 pixels.
 
 The weights are governed by the [Ideogram model agreement](https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL).
 Each archive includes the agreement and attribution notice.
+
+## Tests
+
+Toolbox CI loads the published tokenizer artifact and checks packed NF4
+decoding and two-reference token packing on lavapipe. To test the full
+checkpoint, run `test/runtests.jl` with `--model-smoke` on a device with
+cooperative matrix support and enough memory to run the model.
