@@ -34,6 +34,7 @@ DNNKernels = "b7e4a0c2-3f51-4d8e-9a1b-6c2d5e8f7a30"
 MantleBLAS = "8a555623-cf84-4ff4-a9da-84ed3ee42d35"
 DepthAnythingRunner = "acf050f5-8d8b-44a6-839a-ace43aa41d7c"
 FluxKleinRunner = "df7e011a-8407-4227-af4d-11f9843eaa40"
+IdeogramRunner = "b9ccde16-87a9-4ba8-afff-bb66a5837c05"
 PPOCRRunner = "e16c7811-b8c1-4791-91d8-75b683fe5914"
 UVDocRunner = "7c6dc493-cef7-40e2-b25f-97e481222d57"
 PPDocLayoutRunner = "af74545c-bb7d-41de-988c-5d37636a6f7a"
@@ -66,6 +67,7 @@ DNNKernels = {path = "DNNKernels"}
 MantleBLAS = {path = "MantleBLAS"}
 DepthAnythingRunner = {path = "DepthAnythingRunner"}
 FluxKleinRunner = {path = "FluxKleinRunner"}
+IdeogramRunner = {path = "IdeogramRunner"}
 PPOCRRunner = {path = "PPOCRRunner"}
 UVDocRunner = {path = "UVDocRunner"}
 PPDocLayoutRunner = {path = "PPDocLayoutRunner"}

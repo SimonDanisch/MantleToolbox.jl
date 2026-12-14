@@ -1,0 +1,6 @@
+name = "QwenTokenizers"
+uuid = "9b5baba3-40fd-4d1a-9dd9-9253b7ff622b"
+version = "0.1.0"
+
+[deps]
+JSON3 = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"

@@ -1,0 +1,22 @@
+[[choice]]
+K = 12288
+M = 4608
+N = 1068
+atom = "Cooperative"
+atom_params = [16, 16, 16]
+block_keys = [8, 64]
+block_packed = "nf4"
+contract = "StridedOperands"
+exact = false
+facts = "true;16;32;32;49152;1024;48;48;32x16x16x16,64x16x16x16,128x32x16x16,256x32x32x16,;Float16*Float16=16x16x16@SubgroupScope,Float16*Float16=16x8x16@SubgroupScope,Float16*Float16=16x8x8@SubgroupScope,Float16*Float32=16x16x16@SubgroupScope,Float16*Float32=16x8x16@SubgroupScope,Float16*Float32=16x8x8@SubgroupScope,UInt8*UInt32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,UInt8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,Int8*Int32=16x16x32@SubgroupScope,UInt8*UInt32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,UInt8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,Int8*Int32=16x8x32@SubgroupScope,;Float16*Float16=16x16x16@SubgroupScope<=1024,Float16*Float32=16x16x16@SubgroupScope<=1024,UInt8*UInt32=16x16x32@SubgroupScope<=1024,Int8*Int32=16x16x32@SubgroupScope<=1024,;false;false;false;Int64"
+guarded_output = false
+index = "Int32"
+layouts = ["k", "k"]
+order = "pipeliner"
+padded = true
+pipeline = [0, 1, 4, 4]
+spec_layouts = ["k", "k"]
+splits = 1
+tile = [2, 4, 2, 2, 4, 32]
+traversal = [1, 0, 0]
+types = ["Float16", "Float16", "Float16"]

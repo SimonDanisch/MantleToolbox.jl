@@ -76,6 +76,7 @@ interactive SAM 2.1 directly in a browser. See the [demo build guide](DemoApp/we
 | [`Qwen3EmbeddingRunner`](Qwen3EmbeddingRunner/README.md) | Qwen3-Embedding-0.6B: text embeddings for retrieval | Apache-2.0 |
 | [`Trellis2Runner`](Trellis2Runner/README.md) | TRELLIS.2: image to textured mesh | see upstream |
 | [`FluxKleinRunner`](FluxKleinRunner/README.md) | FLUX.2-klein 4B and 9B text-to-image and multi-reference editing in 4 steps. Select the original checkpoint or the packed 4B INT8 artifacts. | Apache-2.0 (4B); 9B weights are **non-commercial** |
+| [`IdeogramRunner`](IdeogramRunner/README.md) | Ideogram 4.6 Dev NF4 generation and editing with up to two references | [Ideogram model agreement](https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL) |
 
 The repository itself has no LICENSE file yet. The pictures on this page start
 from Qwen-Image 2.1, whose licence is for non-commercial research use.

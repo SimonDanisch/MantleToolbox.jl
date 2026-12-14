@@ -1,0 +1,23 @@
+name = "IdeogramRunner"
+uuid = "b9ccde16-87a9-4ba8-afff-bb66a5837c05"
+version = "0.1.0"
+
+[deps]
+ColorTypes = "3da002f7-5984-5a60-b8a6-cbb66c0b333f"
+DNNKernels = "b7e4a0c2-3f51-4d8e-9a1b-6c2d5e8f7a30"
+FixedPointNumbers = "53c48c17-4a7d-5ca2-90c5-79b7896eea93"
+JSON3 = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"
+KernelInterface = "4ee993da-d684-4d17-a7dd-4e58e78d92bf"
+LazyArtifacts = "4af54fe1-eca0-43a8-85a7-787d91b784e3"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+Mantle = "8f4c1f2e-6a3d-4b71-9c05-2e7d8a1b6f34"
+MantleBLAS = "8a555623-cf84-4ff4-a9da-84ed3ee42d35"
+PNGFiles = "f57f5aa1-a3ce-4bc8-8ab9-96f992907883"
+QwenTokenizers = "9b5baba3-40fd-4d1a-9dd9-9253b7ff622b"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+
+[sources]
+DNNKernels = {path = "../DNNKernels"}
+MantleBLAS = {path = "../MantleBLAS"}
+QwenTokenizers = {path = "../QwenTokenizers"}

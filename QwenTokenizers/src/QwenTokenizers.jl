@@ -1,16 +1,9 @@
-"""
-Qwen's byte-level BPE, read from the processor directory the checkpoint ships:
-`vocab.json`, `merges.txt` and `added_tokens.json`.
+"""Qwen's byte-level BPE tokenizer for model prompts."""
+module QwenTokenizers
 
-The same scheme as GPT-2 — NFC, a split regex, the 256-byte printable map, then
-merges by rank — with Qwen's own vocabulary and its 26 special tokens. Those are
-matched before anything else: `<|im_start|>` is one token and must never be
-split into the pieces its characters would make.
+using JSON3
 
-This is the text half of `Qwen3VLProcessor`. The image half is not here: the
-condition-image path of Qwen-Image 2.1 needs the vision tower as well, and
-neither is ported yet.
-"""
+export QwenTokenizer, encode, decode
 
 # `Base.Unicode`, not the `Unicode` stdlib: the same `normalize`, without a
 # dependency entry for one call.
@@ -65,7 +58,7 @@ function QwenTokenizer(dir::AbstractString)
     addedpath = joinpath(dir, "added_tokens.json")
     for path in (vocabpath, mergepath, addedpath)
         isfile(path) || throw(ArgumentError(
-            "QwenImageRunner: no tokenizer at $path. It is the `processor/` " *
+            "No tokenizer table at $path. It is in the `processor/` " *
             "directory of https://huggingface.co/Qwen/Qwen-Image-2.1"))
     end
     vocab = JSON3.read(read(vocabpath, String))
@@ -132,7 +125,7 @@ function _encodeordinary!(out, tk::QwenTokenizer, text::AbstractString)
             if !isempty(s)
                 id = get(tk.strtotoken, s, nothing)
                 id === nothing ? throw(ArgumentError(
-                    "QwenImageRunner: $(repr(s)) is not in the tokenizer vocabulary")) :
+                    "$(repr(s)) is not in the Qwen tokenizer vocabulary")) :
                     push!(out, id)
             end
             i = next[i]
@@ -188,3 +181,5 @@ function decode(tk::QwenTokenizer, ids::AbstractVector{<:Integer})
     end
     String(bytes)
 end
+
+end # module

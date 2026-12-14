@@ -1,0 +1,71 @@
+[ideogram46-nf4]
+git-tree-sha1 = "80e16cb9c24b7945bd349e4f0ce67839b3f0d1ef"
+lazy = true
+
+    [[ideogram46-nf4.download]]
+    sha256 = "2fb9c7d30bb03f8e8cd5f69431de4522b8ecf7204c17d2ae0b29733855aa3634"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/ideogram46-nf4.tar.gz"
+
+[ideogram46-nf4-dit-1]
+git-tree-sha1 = "069a467f84a8784edb74893b79ca2198887f1692"
+lazy = true
+
+    [[ideogram46-nf4-dit-1.download]]
+    sha256 = "b2b0cd35082820f0a36307544af25478fa6d1e398c951018359ea53f56d34f76"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/ideogram46-nf4-dit-1.tar.gz"
+
+[ideogram46-nf4-dit-2]
+git-tree-sha1 = "23edf336824352edc3c4a22fadb6d0ab499ca8fd"
+lazy = true
+
+    [[ideogram46-nf4-dit-2.download]]
+    sha256 = "27580febf4f7cd6e8078277027c41e077a4a3946e9a7d21547b75b53ad2289f8"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/ideogram46-nf4-dit-2.tar.gz"
+
+[ideogram46-nf4-dit-3]
+git-tree-sha1 = "7e82b1178e465c635d8c0989d9c740a6f445433e"
+lazy = true
+
+    [[ideogram46-nf4-dit-3.download]]
+    sha256 = "80a962a0fd574756be1f14634fcd07ce60ddaee2fa5cd921fc0350de854cbbdd"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/ideogram46-nf4-dit-3.tar.gz"
+
+[ideogram46-nf4-dit-4]
+git-tree-sha1 = "ac1bd54be21752884a6c34736f5b5c0e4d61879f"
+lazy = true
+
+    [[ideogram46-nf4-dit-4.download]]
+    sha256 = "ee04bcb2bb5e7c5dffd320dbfa136980386db3c86446387c2c1f1c671d69b0e0"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/ideogram46-nf4-dit-4.tar.gz"
+
+[ideogram46-nf4-text-1]
+git-tree-sha1 = "3bda7f5659895297302afae20d4fac58816ffad8"
+lazy = true
+
+    [[ideogram46-nf4-text-1.download]]
+    sha256 = "a475edd2fa537d6aaad5ecbb654418684724c64fd600106055ab30afcfa20693"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/ideogram46-nf4-text-1.tar.gz"
+
+[ideogram46-nf4-text-2]
+git-tree-sha1 = "e3f0049743f19e05776489a1d020c99db9b66342"
+lazy = true
+
+    [[ideogram46-nf4-text-2.download]]
+    sha256 = "e89a33fd471c4af8644f7e018cbb34dcdbb4f44cf857c23ac0d421b3296e8406"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/ideogram46-nf4-text-2.tar.gz"
+
+[ideogram46-nf4-text-3]
+git-tree-sha1 = "1cc7b66c0c0ac3e7bf3ec84e42a6b9193d413a39"
+lazy = true
+
+    [[ideogram46-nf4-text-3.download]]
+    sha256 = "4d83cb88d5d66dd311fda44d6b7e5ba62540b273ec1b4f08a12f173f3b63e3dc"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/ideogram46-nf4-text-3.tar.gz"
+
+[ideogram46-nf4-text-4]
+git-tree-sha1 = "76e21f9cf86d7f9149eff3223d8e26fc2b85b5ce"
+lazy = true
+
+    [[ideogram46-nf4-text-4.download]]
+    sha256 = "6f7ce8cecdd68ad2ae83aa1cd70d74737f8fd1a75c4103427d373873781fde53"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/ideogram46-nf4-text-4.tar.gz"

@@ -30,9 +30,6 @@ module QwenImageRunner
 using DNNKernels
 using DNNKernels: loadgraph, readsafetensors, Model, planfor, replay!
 using DNNKernels: linspace, flowschedule, ExponentialShift, calculate_shift, eulerstep!
-# JSON3 comes through DNNKernels, which reads every exported graph with it. The
-# tokenizer's `vocab.json` is the only other JSON this package reads, and a
-# second copy in the manifest would be a second version to keep in step.
 using DNNKernels: JSON3
 # `Random` the same way, for the one seeded draw `generate` makes: DNNKernels
 # already loads it, and a dependency of this package would be a second entry in
@@ -42,6 +39,7 @@ using KernelAbstractions
 using Lava
 import Mantle
 using LazyArtifacts
+using QwenTokenizers: QwenTokenizer, encode, decode
 using Artifacts: artifact_hash, artifact_exists
 
 # `@artifact_str` finds this itself; `ready` needs the path explicitly, because
@@ -972,7 +970,6 @@ function generate(prompt::AbstractString; width::Integer=1024, height::Integer=1
     return Float32.(image[:, :, :, 1]) ./ 2f0 .+ 0.5f0
 end
 
-include("tokenizer.jl")
 include("textencoder.jl")
 include("condition.jl")
 
