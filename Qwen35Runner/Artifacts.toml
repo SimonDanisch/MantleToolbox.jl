@@ -1,0 +1,7 @@
+[qwen35-08b-q4k]
+git-tree-sha1 = "66c90d9049287206072f7ebccfb058ad66db5733"
+lazy = true
+
+    [[qwen35-08b-q4k.download]]
+    sha256 = "347bec026c81a865ca4b9298d254f64813d14d545d9e63eb4eae4969df5f83ae"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen35-08b-q4k.tar.gz"

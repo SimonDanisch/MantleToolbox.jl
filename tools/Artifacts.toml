@@ -46,6 +46,158 @@ lazy = true
     sha256 = "151c0691d9327ac5e930202cc47e6e70dbaa67519173ae23716502cbd948e64d"
     url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/matanyone-src.tar.gz"
 
+[qwen4-35b-a3b-q4kxl-s1-p01]
+git-tree-sha1 = "ad9def0c204c73b6f43a2a88d83e243ea1234612"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s1-p01.download]]
+    sha256 = "966d40d548991470a3e747952fe01270dad106edd2a995c7e31b011731d9228b"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s1-p01-aa1a06b4228a90a84b496643005ea2fedf6e2f8c.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s1-p02]
+git-tree-sha1 = "812df99d2168cdb105ad44d9794fec4df1d497c3"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s1-p02.download]]
+    sha256 = "566bf58c294eeb77afa6d7623d33e166886ab380409dd839be3fb3dc9ce8790c"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s1-p02-d2ee748b98c8e48e3be669923e0535c7611058a8.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s1-p03]
+git-tree-sha1 = "4bb0759a8dde8de3eb57f68a2b7cab6e3eb704a8"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s1-p03.download]]
+    sha256 = "e9c0863283d4b77cd7c28f7980ab35faac239a314ef70e9d931afffc826b1fb3"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s1-p03-b6f63fd10d8e0e77f91810df73cd05b4a787fdc7.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s1-p04]
+git-tree-sha1 = "c250d114a9b1c2b01ed1c2c0250a93887e31d045"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s1-p04.download]]
+    sha256 = "688a839794cae21884c78b2d8c73f3c4103a584487472e85a6022dfc311e5d80"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s1-p04-91898cd755e3e27bbf48a66d6ff3554c655d531b.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s1-p05]
+git-tree-sha1 = "2a8380e4f830e14e73ea5a26c8ff76ae9b85b815"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s1-p05.download]]
+    sha256 = "9ebec4ec679247978523ab94d9131eb49b537e0babc86d72e246ae2ac64ffe4f"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s1-p05-8cfd636dc95f51e672acfde224a31c4188397743.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s1-p06]
+git-tree-sha1 = "ac92740cff6428609f436d3cdd27877799cb57a9"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s1-p06.download]]
+    sha256 = "b258bd6a798ef26e528a24a68937d00bf27ca47d41d949aa3cbb88c3fcca1736"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s1-p06-28d4ef7586bcd497b65a04cab1f75894d68aa4c9.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s1-p07]
+git-tree-sha1 = "93e946e10146db5387b73ea07d4be90af7b7ece8"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s1-p07.download]]
+    sha256 = "a5c073a84f47dfaa44b0a6b2d64977ccad6ed1a836c0088d0135e803e1e73322"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s1-p07-eb5c2b5e57551407638cddfae35dd28b93e43355.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s1-p08]
+git-tree-sha1 = "4befc54074713227ac19dab07a5402e453b42680"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s1-p08.download]]
+    sha256 = "f4a2e43ed02f9f7cb6125ffc0f11564b7805b1c55f63c970bd18f0a3561de6f1"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s1-p08-58f8f9e0f3e06e06ea838600b08d1ad2ca09b627.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s1-p09]
+git-tree-sha1 = "6475999e67ed6958eab783862e77d649c608c437"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s1-p09.download]]
+    sha256 = "fc2bb3f2f61d95e47d39ed6f9cf8a78f0b1a927088e6f5920641c5b07703441c"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s1-p09-8d26891b12f54b81ca611d8d472777c2f2f86e8f.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s1-p10]
+git-tree-sha1 = "b2d02887504e111db4387cbd9f03e4dbf805d556"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s1-p10.download]]
+    sha256 = "2b70636abf3e4183ac34463e8e3fca50a20415291a466646eb2fabffa72846d5"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s1-p10-491d09ee06326d17a6bf35b28f2787a9722533c3.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s1-p11]
+git-tree-sha1 = "8acfe2d8461ea120c9559f3afdd600ba9cba590b"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s1-p11.download]]
+    sha256 = "8a047544602d25adb0a3f1cd2392196c2588baa7a6380245b6452487fa749b8e"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s1-p11-11ad77fbf87c3815efe1c1e424f529891d09fcf7.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s1-p12]
+git-tree-sha1 = "59086a4d8090b78e0431d29a56860e624732b784"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s1-p12.download]]
+    sha256 = "0c8a86594b937465e0c7e8cfee0fb839666e9bef23ca604f7cded05895dffc4a"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s1-p12-88cd018a84b560d7d675614aa79de57e779f2084.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s1-p13]
+git-tree-sha1 = "28ee0bab6e0eb8cae4307f6eb24a83988a5d91e0"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s1-p13.download]]
+    sha256 = "0da85f3aa4cd4ec5925c069c07480d8d859dd8b0677067842fe2a56d9a4c3482"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s1-p13-ba344bf71bd849ada3873fe53535ad2cb56fc0c8.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s2-p01]
+git-tree-sha1 = "41e0796547b934c91f14fd01e71f9b6b5eb0e061"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s2-p01.download]]
+    sha256 = "05e33b11a65d338a4c54d42bbae7a76101650f8e1d89818fb2e1c640d392c284"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s2-p01-f46d32ba50ded3066625253b1b41e90e121d09ce.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s2-p02]
+git-tree-sha1 = "8add79852efd4bc9c3d639bc719c4c6586e44c2b"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s2-p02.download]]
+    sha256 = "ddd69a91dc192a91837cc0999ba5535932a07ef2b59717e38562bf47e5e9f064"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s2-p02-f283479d5d84352944281d11f39192749f783156.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s2-p03]
+git-tree-sha1 = "5db4c41d201e92f3b57e5e2ebc627aa2396b5582"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s2-p03.download]]
+    sha256 = "0bc0197a63b0a291b39b978f1a2a271de20b449049713208fb396937cb230713"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s2-p03-d38b65a631d1fe3bfaa0efc360e2777507356a24.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s2-p04]
+git-tree-sha1 = "1918477947b8bd73603addbc602c940f9edd181e"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s2-p04.download]]
+    sha256 = "eb3edb95a9dd0cff3ec10b9cb0d7ee6201ca083b1bb36c2221042b422a2578f4"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s2-p04-0a30b28df1a28c2737e08ff98a5e3cb54d45d0bc.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s2-p05]
+git-tree-sha1 = "a4d019a2012daef15cfb50b7e0e3f1347d7a7517"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s2-p05.download]]
+    sha256 = "1eedad0e14f0303b913d629a88035d21fb1733c06a3518e57782deb8b15268ff"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s2-p05-7af2784f0b41105e1dfbc630cfa8bcbbae48be48.tar.gz"
+
+[qwen4-35b-a3b-q4kxl-s2-p06]
+git-tree-sha1 = "e44cf0304ce3a3fd4c2e8db534c379ea3b4d082d"
+lazy = true
+
+    [[qwen4-35b-a3b-q4kxl-s2-p06.download]]
+    sha256 = "bc6f178214ccca33070ca6f32b9adc092328a042897547ecb39e9d5feb1386df"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/qwen4-35b-a3b-q4kxl-s2-p06-8cb8aea1d4e0df00ead9315c2c4f6f24f3149976.tar.gz"
+
 [rife-ckpt]
 git-tree-sha1 = "bc7b54833430ab9d0de462455ecd1ae994289964"
 lazy = true

@@ -11,13 +11,11 @@ python3 tools/mantle_chat_server.py --device "7900 XTX"
 Bonsai 27B is the default and loads its checkpoint through BonsaiRunner's
 Julia artifacts. The existing `tools/bonsai_server.py` command still works.
 
-For Qwen4, pass all checkpoint shards and the Mantle device placement.
-This example uses two 400K-context sessions on two GPUs.
+Qwen4 loads its checkpoint through Julia artifacts on first use. This example
+places the layers across two GPUs and runs two 400K-context sessions.
 
 ```sh
 python3 tools/mantle_chat_server.py --model qwen4-35b-a3b \
-  --gguf /path/to/checkpoint-00001-of-00002.gguf \
-  --gguf /path/to/checkpoint-00002-of-00002.gguf \
   --placement "4000 Ada=19" --placement "7900 XTX=21" \
   --context 400256 --sessions 2 --prefill-chunk 1536 --lookahead
 ```

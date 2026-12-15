@@ -47,6 +47,7 @@ MatAnyoneRunner = "7c4d9e15-2b83-4f6a-a0d7-3e1b8f5c9a24"
 NeuralLUTRunner = "0f237b2a-cdac-4549-9dcd-ab780cc4b910"
 OIDNRunner = "c0681f9f-e3ab-4ed5-8bbd-529d2383fb4f"
 Qwen3EmbeddingRunner = "a0da806b-184c-4dd8-a6a3-d2ae0c554ade"
+Qwen35Runner = "0fbe6cd2-1c2c-4734-8067-79b20d3d6625"
 QwenImageRunner = "c9f7083c-8461-4622-afdd-95dfb5dadffd"
 RIFERunner = "091c3b0f-d4d3-44b9-a2bb-d2bc125c3573"
 SAM2Runner = "3f5b1e8a-9d42-4c7e-b16a-2c9d0e4f7a51"
@@ -80,6 +81,7 @@ MatAnyoneRunner = {path = "MatAnyoneRunner"}
 NeuralLUTRunner = {path = "NeuralLUTRunner"}
 OIDNRunner = {path = "OIDNRunner"}
 Qwen3EmbeddingRunner = {path = "Qwen3EmbeddingRunner"}
+Qwen35Runner = {path = "Qwen35Runner"}
 QwenImageRunner = {path = "QwenImageRunner"}
 RIFERunner = {path = "RIFERunner"}
 SAM2Runner = {path = "SAM2Runner"}

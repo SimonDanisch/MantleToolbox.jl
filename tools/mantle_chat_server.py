@@ -452,8 +452,6 @@ def main(default_device=None):
         args.gguf or args.placement or args.lookahead
     ):
         parser.error("GGUF shards, layer placement and lookahead apply to Qwen4")
-    if args.adapter is None and args.model == "qwen4-35b-a3b" and not args.gguf:
-        parser.error("Supply all Qwen4 checkpoint shards with --gguf")
     config = vars(args).copy()
     del config["port"], config["project"]
     config["adapter"] = str(args.adapter.resolve(strict=True)) if args.adapter else None

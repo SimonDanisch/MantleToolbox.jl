@@ -61,6 +61,7 @@ export KQuantMatrix, Q4KMatrix, Q6KMatrix, quantizeq4k, quantizeq6k, kqgemv!, Qu
 export hadamard!, gated_delta_net!, depthwise_conv4!
 
 include("assets.jl")
+include("runner_api.jl")
 include("safetensors.jl")
 include("gguf.jl")
 include("graph.jl")

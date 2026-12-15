@@ -5,8 +5,8 @@ import BonsaiRunner as BR
 import DNNKernels as DK
 import KernelInterface as KI
 import Mantle
-import Mmap
 import Random
+using Pkg.Artifacts: ensure_artifact_installed
 include("moe_qwen35.jl")
 const MoE = Qwen35MoE
 include("qwen4_sparse_attention.jl")
@@ -23,11 +23,47 @@ struct HostWeight{T}
     stride::Int32
 end
 
+struct SplitHostWeight{T}
+    parts::Vector{T}
+    ends::Vector{Int}
+    width::Int
+end
+
 function host_weight(file, tensor)
     tag, stride, rows = tensor_encoding(tensor)
     tag === Val(:iq4nl) || throw(ArgumentError("Expected IQ4_NL for $(tensor.name)"))
     data = reinterpret(UInt16, mapped_tensor(file, tensor, stride * rows))
     return HostWeight(data, tensor.dims[1], rows, Int32(stride))
+end
+
+function host_weight(file::DK.GGUFFile{<:DK.GGUFSplit}, tensor)
+    tag, stride, rows = tensor_encoding(tensor)
+    tag === Val(:iq4nl) || throw(ArgumentError("Expected IQ4_NL for $(tensor.name)"))
+    start = file.data_offset + tensor.offset
+    stop = start + UInt64(stride) * UInt64(rows)
+    stop <= last(file.path.ends) || error("Truncated tensor $(tensor.name)")
+    first_part = findfirst(>(start), file.path.ends)::Int
+    last_part = findfirst(>=(stop), file.path.ends)::Int
+    first_part == last_part && return HostWeight(
+        reinterpret(UInt16, DK.ggufrange(file.path, start, stride * rows)),
+        tensor.dims[1], rows, Int32(stride))
+    parts = map(first_part:last_part) do i
+        base = i == 1 ? UInt64(0) : file.path.ends[i - 1]
+        offset = max(start, base)
+        bytes = Int(min(stop, file.path.ends[i]) - offset)
+        count, remainder = divrem(bytes, stride)
+        iszero(remainder) || error("Checkpoint part splits an embedding row in $(tensor.name)")
+        data = reinterpret(UInt16, DK.ggufrange(file.path.paths[i], offset - base, bytes))
+        HostWeight(data, tensor.dims[1], count, Int32(stride))
+    end
+    return SplitHostWeight(parts, cumsum(map(p -> p.rows, parts)), tensor.dims[1])
+end
+
+function decode_row!(out, weight::SplitHostWeight, row)
+    0 <= row < last(weight.ends) || throw(BoundsError(weight, row))
+    index = searchsortedfirst(weight.ends, row + 1)
+    base = index == 1 ? 0 : weight.ends[index - 1]
+    return decode_row!(out, weight.parts[index], row - base)
 end
 
 function decode_row!(out, weight::HostWeight, row)
@@ -152,6 +188,14 @@ struct Model{S,E,P,T}
     owned::Vector{Any}
 end
 
+function artifact_checkpoint()
+    toml = joinpath(@__DIR__, "..", "Artifacts.toml")
+    download(shard, part) = joinpath(ensure_artifact_installed(
+        "qwen4-35b-a3b-q4kxl-s$shard-p$(lpad(part, 2, '0'))", toml), "weights.gguf.part")
+    return (DK.GGUFSplit(ntuple(part -> download(1, part), 13)),
+            DK.GGUFSplit(ntuple(part -> download(2, part), 6)))
+end
+
 function validated_shards(paths)
     files = map(DK.readgguf, paths)
     isempty(files) && throw(ArgumentError("Expected Qwen4 GGUF paths"))
@@ -172,7 +216,7 @@ function validated_shards(paths)
         metadata["qwen4exp." * key] == value || error("Unsupported Qwen4 configuration for $key")
     end
     metadata["split.count"] == length(files) || error("Incomplete Qwen4 checkpoint")
-    tables = Dict{String,typeof(first(files))}()
+    tables = Dict{String,DK.GGUFFile}()
     for file in files, name in keys(file.tensors)
         haskey(tables, name) && error("Duplicate tensor $name")
         tables[name] = file

@@ -3,7 +3,7 @@ include("qwen4_codebooks.jl")
 const IQ4_VALUES = (-127f0, -104f0, -83f0, -65f0, -49f0, -35f0, -22f0, -10f0,
                     1f0, 13f0, 25f0, 38f0, 53f0, 69f0, 89f0, 113f0)
 const FORMATS = Dict(0 => (:f32, 1, 4), 1 => (:f16, 1, 2), 8 => (:q8, 32, 34),
-                     12 => (:q4k, 256, 144), 14 => (:q6k, 256, 210),
+                     12 => (:q4k, 256, 144), 13 => (:q5k, 256, 176), 14 => (:q6k, 256, 210),
                      18 => (:iq3xxs, 256, 98), 20 => (:iq4nl, 32, 18),
                      21 => (:iq3s, 256, 110), 23 => (:iq4xs, 256, 136),
                      30 => (:bf16, 1, 2))
@@ -23,13 +23,7 @@ function tensor_encoding(t)
     return Val(tag), (width ÷ count) * bytes, prod(t.dims[2:end])
 end
 
-function mapped_tensor(file, tensor, n::Int)
-    offset = file.data_offset + tensor.offset
-    offset + UInt64(n) <= filesize(file.path) || error("Truncated tensor $(tensor.name)")
-    open(file.path, "r") do io
-        Mmap.mmap(io, Vector{UInt8}, n, offset)
-    end
-end
+mapped_tensor(file, tensor, n::Int) = DK.ggufrange(file.path, file.data_offset + tensor.offset, n)
 
 storage_type(::Val{:f32}) = Float32
 storage_type(::Val) = UInt16
@@ -58,10 +52,8 @@ end
     return half(data, base) * Float32(reinterpret(Int8, UInt8(q)))
 end
 
-@inline function component(::Val{:q4k}, data, row, d, _, __)
-    base = row + (d >> 8) * Int32(144)
-    group = (d & Int32(255)) >> 5
-    scale, offset = if group < 4
+@inline function kquant_scale_offset(data, base, group)
+    if group < 4
         byte(data, base + group + Int32(4)) & UInt32(63),
         byte(data, base + group + Int32(8)) & UInt32(63)
     else
@@ -69,8 +61,26 @@ end
         ((byte(data, base + group) >> 6) << 4) | (mixed & UInt32(15)),
         ((byte(data, base + group + Int32(4)) >> 6) << 4) | (mixed >> 4)
     end
+end
+
+@inline function component(::Val{:q4k}, data, row, d, _, __)
+    base = row + (d >> 8) * Int32(144)
+    group = (d & Int32(255)) >> 5
+    scale, offset = kquant_scale_offset(data, base, group)
     code = byte(data, base + Int32(16) + ((group >> 1) << 5) + (d & Int32(31)))
     value = (code >> ((group & Int32(1)) << 2)) & UInt32(15)
+    return half(data, base) * Float32(scale * value) - half(data, base + Int32(2)) * Float32(offset)
+end
+
+@inline function component(::Val{:q5k}, data, row, d, _, __)
+    base = row + (d >> 8) * Int32(176)
+    group = (d & Int32(255)) >> 5
+    lane = d & Int32(31)
+    scale, offset = kquant_scale_offset(data, base, group)
+    code = byte(data, base + Int32(48) + ((group >> 1) << 5) + lane)
+    low = (code >> ((group & Int32(1)) << 2)) & UInt32(15)
+    high = (byte(data, base + Int32(16) + lane) >> group) & UInt32(1)
+    value = low | (high << 4)
     return half(data, base) * Float32(scale * value) - half(data, base + Int32(2)) * Float32(offset)
 end
 

@@ -56,6 +56,22 @@ with the repository instead of with one checkout.
 """
 
 using Artifacts
-using LazyArtifacts
 
+"""
+    artifactdir(owner::Module, name::String)
+
+Resolve a packaged artifact, downloading it on first use when it is absent.
+An installed artifact can be opened without loading Julia's package manager.
+"""
+function artifactdir(owner::Module, name::String)
+    toml = joinpath(pkgdir(owner), "Artifacts.toml")
+    pkg_uuid = Base.PkgId(owner).uuid
+    hash = artifact_hash(name, toml; pkg_uuid)
+    hash === nothing && throw(ArgumentError("Artifact $name is missing from $toml"))
+    artifact_exists(hash) && return artifact_path(hash)
+    lazy = Base.require(@__MODULE__, :LazyArtifacts)
+    return Base.invokelatest() do
+        lazy.ensure_artifact_installed(name, toml; pkg_uuid)
+    end
+end
 

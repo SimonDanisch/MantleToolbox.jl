@@ -20,12 +20,25 @@ The parsed metadata and tensor directory of a GGUF v2/v3 file. Tensor payloads
 are mapped only when requested, so opening a multi-gigabyte checkpoint does not
 read it or duplicate it in host memory.
 """
-struct GGUFFile
-    path::String
+struct GGUFFile{Source}
+    path::Source
     version::UInt32
     metadata::Dict{String,Any}
     tensors::Dict{String,GGUFTensor}
     data_offset::UInt64
+end
+
+struct GGUFSplit{N}
+    paths::NTuple{N,String}
+    ends::NTuple{N,UInt64}
+end
+
+function GGUFSplit(paths::Tuple{Vararg{AbstractString}})
+    isempty(paths) && throw(ArgumentError("A split GGUF needs at least one file"))
+    absolute = map(abspath, paths)
+    sizes = map(path -> UInt64(filesize(path)), absolute)
+    all(>(0), sizes) || throw(ArgumentError("GGUF parts must be nonempty"))
+    return GGUFSplit(absolute, Tuple(cumsum(collect(sizes))))
 end
 
 const GGUF_UINT8   = UInt32(0)
@@ -84,7 +97,10 @@ end
 Read a GGUF v2/v3 header and tensor directory without touching tensor data.
 Custom tensor type ids are retained verbatim.
 """
-function readgguf(path::AbstractString)
+readgguf(path::AbstractString) = readgguf_header(abspath(path), abspath(path))
+readgguf(source::GGUFSplit) = readgguf_header(first(source.paths), source)
+
+function readgguf_header(path::String, source)
     open(path, "r") do io
         read(io, 4) == UInt8['G', 'G', 'U', 'F'] || error("$path is not a GGUF file")
         version = read(io, UInt32)
@@ -117,7 +133,7 @@ function readgguf(path::AbstractString)
         alignment > 0 || error("invalid GGUF alignment $alignment")
         pos = position(io)
         data_offset = UInt64(cld(pos, alignment) * alignment)
-        GGUFFile(abspath(path), version, metadata, tensors, data_offset)
+        GGUFFile(source, version, metadata, tensors, data_offset)
     end
 end
 
@@ -141,10 +157,38 @@ function ggufbytes(f::GGUFFile, tensor::Union{GGUFTensor,AbstractString})
     t = tensor isa GGUFTensor ? tensor : f[tensor]
     n = _gguf_nbytes(t)
     off = f.data_offset + t.offset
-    off + UInt64(n) <= UInt64(filesize(f.path)) || error("tensor $(t.name) extends past end of GGUF")
-    open(f.path, "r") do io
+    return ggufrange(f.path, off, n)
+end
+
+function ggufrange(path::String, off::UInt64, n::Int)
+    off + UInt64(n) <= UInt64(filesize(path)) || error("Tensor extends past end of GGUF")
+    open(path, "r") do io
         Mmap.mmap(io, Vector{UInt8}, n, off)
     end
+end
+
+function ggufrange(source::GGUFSplit, off::UInt64, n::Int)
+    off + UInt64(n) <= last(source.ends) || error("Tensor extends past end of GGUF")
+    iszero(n) && return UInt8[]
+    index = findfirst(>(off), source.ends)::Int
+    start = index == 1 ? UInt64(0) : source.ends[index - 1]
+    if off + UInt64(n) <= source.ends[index]
+        return ggufrange(source.paths[index], off - start, n)
+    end
+    bytes = Vector{UInt8}(undef, n)
+    filled = 0
+    for i in index:length(source.paths)
+        start = i == 1 ? UInt64(0) : source.ends[i - 1]
+        offset = max(off, start)
+        count = min(n - filled, Int(source.ends[i] - offset))
+        open(source.paths[i], "r") do io
+            seek(io, offset - start)
+            read!(io, view(bytes, filled + 1:filled + count))
+        end
+        filled += count
+        filled == n && break
+    end
+    return bytes
 end
 
 """
