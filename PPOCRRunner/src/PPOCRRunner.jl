@@ -683,4 +683,6 @@ read_lines(m::PPOCR, img::AbstractMatrix{<:Colorant}) = read_lines(m, upload!(m,
     end
 end
 
+include("demo.jl")
+
 end # module

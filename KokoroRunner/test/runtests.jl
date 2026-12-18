@@ -107,6 +107,7 @@ k = Kokoro()
 @testset "assets" begin
     @test length(voices(k)) == 54
     @test "af_heart" in voices(k)
+    @test KokoroRunner.RunnerAPI.choicevalues(KokoroRunner.inputs().voice) == voices(k)
     # The boundary token at both ends is what the model was trained with.
     ids = tokenize(k, "hˈɛlO")
     @test first(ids) == 0 && last(ids) == 0

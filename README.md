@@ -102,6 +102,19 @@ every picture here.
 The whole thing as one site: `julia --project=<env> docs/make.jl` writes it to
 `docs/build/` with [Bonito](https://github.com/SimonDanisch/Bonito.jl).
 
+### Native runner demo
+
+In the instantiated MantleToolbox project, start the demo and open
+`http://127.0.0.1:8080` in a browser.
+
+```julia
+using DemoApp
+server = DemoApp.serve()
+```
+
+The demo discovers the runner packages in the active Julia project. Open a runner
+in its own tab and choose its GPU. Inference runs on the machine serving the app.
+
 ## On a Radeon 8060S, from the examples
 
 One warm run each, 2026-09-30, RADV. These are what the examples took, not

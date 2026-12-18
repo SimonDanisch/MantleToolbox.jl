@@ -359,4 +359,6 @@ end
     @info "Hunyuan3DRunner: no workload yet, nothing precompiled"
 end
 
+include("demo.jl")
+
 end # module

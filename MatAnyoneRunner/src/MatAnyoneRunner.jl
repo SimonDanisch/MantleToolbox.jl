@@ -473,4 +473,6 @@ end
     end
 end
 
+include("demo.jl")
+
 end # module

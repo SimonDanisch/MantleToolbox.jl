@@ -264,4 +264,6 @@ Mantle.@setup_workload begin
     end
 end
 
+include("demo.jl")
+
 end

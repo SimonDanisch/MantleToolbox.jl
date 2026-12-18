@@ -538,4 +538,6 @@ function generate(m::Horizon32B, ids::AbstractVector{<:Integer}; maxnew::Int = 3
 end
 
 
+include("demo.jl")
+
 end # module

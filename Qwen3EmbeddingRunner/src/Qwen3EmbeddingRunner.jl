@@ -161,4 +161,6 @@ The unit-length embedding of a search query, under the export's retrieval instru
 """
 embed_query(m::Qwen3Embedding, query::AbstractString) = embed(m, "Instruct: $(m.task)\nQuery:$(query)")
 
+include("demo.jl")
+
 end

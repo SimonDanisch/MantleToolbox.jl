@@ -333,4 +333,6 @@ const decode_tokens = decode
     end
 end
 
+include("demo.jl")
+
 end # module

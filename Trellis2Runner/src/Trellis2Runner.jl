@@ -60,4 +60,6 @@ include("remesh.jl")
 include("texture.jl")
 include("generate.jl")
 
+include("demo.jl")
+
 end # module
