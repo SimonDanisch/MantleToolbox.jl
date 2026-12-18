@@ -259,12 +259,15 @@ function save_tuning(path)
     path
 end
 
+const TUNING_SOLUTIONS = joinpath(@__DIR__, "..", "tuning", "solutions.toml")
+Base.include_dependency(TUNING_SOLUTIONS)
+
 """
     load_tuning!(path = the package's table)
 
 Add the choices of the TOML table `path` ([`save_tuning`](@ref)) to the tuned choices.
 """
-function load_tuning!(path = joinpath(pkgdir(@__MODULE__), "tuning", "solutions.toml"))
+function load_tuning!(path = TUNING_SOLUTIONS)
     table = TOML.parsefile(path)
     rows = get(table, "choice", Any[])
     loaded = map(rows) do row
