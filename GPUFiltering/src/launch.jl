@@ -17,25 +17,26 @@
 # kernel takes its index from `workitem` and returns when it is outside.
 
 """
-    launch!(device, kernel, args::Tuple, ndrange; name = nothing)
+    launch!(device, kernel, args::Tuple, ndrange; name = nothing, groupsize = group(ndrange))
 
 Launch the plain-function `kernel` over `ndrange` with `args`: now, on a device
 (any KernelInterface backend: a Mantle `Device`, lavapipe included), or as a node
-of a Mantle graph.
+of a Mantle graph. `groupsize` is the work-group, for a kernel that shares memory
+across one; `nothing` leaves it to the device.
 
 A graph orders its nodes by the array objects they name, so name each array by
 one object in every operation of a graph: two views of one buffer, such as two
 calls of `Mantle.storage` or `reshape`, are two resources to it, and nothing
 orders a write through one before a read through the other.
 """
-function launch!(device::KA.Backend, kernel, args::Tuple, ndrange; name = nothing)
+function launch!(device::KA.Backend, kernel, args::Tuple, ndrange; name = nothing, groupsize = group(ndrange))
     k = KI.kernel_function(device, kernel, KI.argument_types(device, args))
-    k(args...; ndrange, workgroupsize = something(group(ndrange), ()))
+    k(args...; ndrange, workgroupsize = something(groupsize, ()))
     return nothing
 end
 
-function launch!(g::Mantle.Graph, kernel, args::Tuple, ndrange; name = nothing)
-    Mantle.dispatch!(g, kernel, args, ndrange; group = group(ndrange), name)
+function launch!(g::Mantle.Graph, kernel, args::Tuple, ndrange; name = nothing, groupsize = group(ndrange))
+    Mantle.dispatch!(g, kernel, args, ndrange; group = groupsize, name)
     return nothing
 end
 

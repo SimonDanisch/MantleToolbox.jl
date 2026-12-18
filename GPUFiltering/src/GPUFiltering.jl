@@ -35,6 +35,7 @@ export nv12torgb!, lumatogray!
 export blend!
 export pointwise!, stencil!
 export lut3d!
+export valuerange!, valuemap!
 export resizeplanar!
 export tofloat, topixel, alphaof, straight, premul, AnyRGB
 export paramvalue
@@ -188,5 +189,6 @@ include("morphology.jl")
 include("histogram.jl")
 include("sauvola.jl")
 include("gridsample.jl")
+include("valuemap.jl")
 
 end

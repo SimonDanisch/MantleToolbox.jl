@@ -39,7 +39,7 @@ function gridsample_kernel!(out, img, grid)
         g = lerp(lerp(p00.g, p10.g, tx), lerp(p01.g, p11.g, tx), ty)
         bl = lerp(lerp(p00.b, p10.b, tx), lerp(p01.b, p11.b, tx), ty)
     end
-    @inbounds out[I] = topixel(eltype(out), r, g, bl)
+    @inbounds out[I] = topixel(eltype(out), r, g, bl, 1.0f0)
     return nothing
 end
 

@@ -31,7 +31,7 @@
 # cannot walk off the table. Upstream would read whatever followed it in memory.
 
 """
-    lut3d!(out, img, lut; binsize = nothing)
+    lut3d!([device,] out, img, lut; binsize = nothing)
     lut3d!(img, lut)
 
 Apply a 3D colour LUT by trilinear interpolation.
@@ -107,7 +107,9 @@ function lut3d_kernel!(out, inp, lut, binsize::Float32, dim::Int32)
     return nothing
 end
 
-function lut3d!(out::AbstractMatrix{<:AnyRGB}, img::AbstractMatrix{<:AnyRGB},
+lut3d!(out::AbstractMatrix{<:AnyRGB}, img::AbstractMatrix{<:AnyRGB}, lut::AbstractArray{Float32,4};
+       binsize::Union{Nothing,Real} = nothing) = lut3d!(device(img), out, img, lut; binsize)
+function lut3d!(dev, out::AbstractMatrix{<:AnyRGB}, img::AbstractMatrix{<:AnyRGB},
                 lut::AbstractArray{Float32,4}; binsize::Union{Nothing,Real} = nothing)
     size(out) == size(img) ||
         throw(DimensionMismatch("out $(size(out)) does not match img $(size(img))"))
@@ -117,7 +119,7 @@ function lut3d!(out::AbstractMatrix{<:AnyRGB}, img::AbstractMatrix{<:AnyRGB},
     d > 1 || throw(ArgumentError("lut dimension must be > 1, got $d"))
 
     bs = Float32(binsize === nothing ? 1.000001 / (d - 1) : binsize)
-    launch!(device(img), lut3d_kernel!, (out, img, lut, bs, Int32(d)), size(img))
+    launch!(dev, lut3d_kernel!, (out, img, lut, bs, Int32(d)), size(img))
     return out
 end
 
