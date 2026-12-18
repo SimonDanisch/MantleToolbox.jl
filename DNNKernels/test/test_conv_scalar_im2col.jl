@@ -43,7 +43,11 @@ const DSI = DNNKernels
             n = MSI.submissions(dev)
             MSI.run!(pl)
             got = fetch(future)
-            @test MSI.submissions(dev) == n + 1
+            if ismissing(n)  # Metal.jl without a commit counter
+                @test_broken !ismissing(n)
+            else
+                @test MSI.submissions(dev) == n + 1
+            end
             @test all(isfinite, got)
             @test maximum(abs.(got .- want)) < 1e-5
         finally
