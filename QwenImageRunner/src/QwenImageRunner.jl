@@ -949,25 +949,42 @@ function generate(prompt::AbstractString; width::Integer=1024, height::Integer=1
     lw, lh = w ÷ QWEN_IMAGE_21.vae_scale_factor, h ÷ QWEN_IMAGE_21.vae_scale_factor
     channels = QWEN_IMAGE_21.latent_channels
 
-    encoder = qwenimagetextencoder(; backend)
-    embeds_host = encode_prompt(encoder, prompt)
-    Mantle.release!(encoder)
+    embeds_host = with_component(qwenimagetextencoder(; backend)) do encoder
+        encode_prompt(encoder, prompt)
+    end
 
-    transformer = qwenimagetransformer(; backend, context_tokens=size(embeds_host, 2),
-                                       latent=(lh, lw))
-    noise = randn(Random.Xoshiro(seed), Float32, channels, image_sequence_length(w, h), 1)
-    latents = DNNKernels.toback(backend, Float16.(noise))
-    embeds = DNNKernels.toback(backend, Float16.(embeds_host))
-    sample!(transformer, latents, embeds; width=w, height=h, steps)
-    denoised = Array(latents)
-    Mantle.release!(transformer)
+    denoised = with_component(qwenimagetransformer(; backend, context_tokens=size(embeds_host, 2),
+                                                  latent=(lh, lw))) do transformer
+        noise = randn(Random.Xoshiro(seed), Float32, channels, image_sequence_length(w, h), 1)
+        latents = DNNKernels.toback(backend, Float16.(noise))
+        embeds = nothing
+        try
+            embeds = DNNKernels.toback(backend, Float16.(embeds_host))
+            sample!(transformer, latents, embeds; width=w, height=h, steps)
+            Array(latents)
+        finally
+            DNNKernels.releasedevice!(latents)
+            embeds === nothing || DNNKernels.releasedevice!(embeds)
+        end
+    end
 
-    vae = qwenimagevae(; backend)
-    grid = unpacklatents(denoised, lw, lh)
-    image = Array(decode!(vae, DNNKernels.toback(backend,
-                                                 reshape(Float16.(grid), lw, lh, 1, channels, 1))))
-    Mantle.release!(vae)
+    image = with_component(qwenimagevae(; backend)) do vae
+        decode_host(vae, denoised, lw, lh, channels)
+    end
     return Float32.(image[:, :, :, 1]) ./ 2f0 .+ 0.5f0
+end
+
+function with_component(f, component)
+    try
+        return f(component)
+    finally
+        Mantle.release!(component)
+    end
+end
+
+function decode_host(vae, denoised, lw, lh, channels)
+    grid = unpacklatents(denoised, lw, lh)
+    return Array(decode!(vae, reshape(Float16.(grid), lw, lh, 1, channels, 1)))
 end
 
 include("textencoder.jl")
@@ -1040,5 +1057,7 @@ function Mantle.release!(component::Union{QwenTextEncoder,QwenTransformer,QwenVA
     GC.gc(true)
     nothing
 end
+
+include("demo.jl")
 
 end # module

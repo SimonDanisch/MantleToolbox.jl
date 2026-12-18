@@ -40,7 +40,7 @@ import KernelAbstractions
 using DNNKernels
 using DNNKernels: loadgraph, readsafetensors, Model, call, toback,
                   linspace, flowschedule, ExponentialShift, eulerstep!
-using QwenImageRunner: QwenTokenizer, encode
+using QwenTokenizers: QwenTokenizer, encode
 
 export generate, FluxJob, assets, FluxEncoder, FluxTransformer, FluxVAE, References,
        encodeprompt, encodereferences, sample!, decode!
@@ -250,13 +250,19 @@ function promptinputs(enc::FluxEncoder, prompt::AbstractString)
     padded = vcat(ids, fill(PAD_TOKEN, TEXT_TOKENS - real))
     hidden = size(enc.embed, 1)
     embeds = Array{Float16,3}(undef, hidden, TEXT_TOKENS, 1)
-    for (p, id) in enumerate(padded)
-        0 <= id < size(enc.embed, 2) || throw(ArgumentError("token id $id is outside the vocabulary"))
+    fill_prompt_embeddings!(embeds, enc.embed, padded)
+    return embeds, encodermask(real)
+end
+
+function fill_prompt_embeddings!(embeds, table::AbstractMatrix, ids)
+    hidden, vocab = size(table)
+    for (p, id) in enumerate(ids)
+        0 <= id < vocab || throw(ArgumentError("token id $id is outside the vocabulary"))
         @inbounds for i in 1:hidden
-            embeds[i, p, 1] = Float16(bf16(enc.embed[i, id + 1]))
+            embeds[i, p, 1] = Float16(bf16(table[i, id + 1]))
         end
     end
-    return embeds, encodermask(real)
+    return embeds
 end
 
 function encodeprompt(enc::FluxEncoder, prompt::AbstractString)
@@ -641,41 +647,50 @@ function generate(jobs::AbstractVector{FluxJob}; steps::Integer = 4, variant::Ab
     encache = quantcache === nothing ? nothing : joinpath(quantcache, "encoder")
     trcache = quantcache === nothing ? nothing : joinpath(quantcache, "transformer")
     enc = FluxEncoder(a; backend, quantize, quantcache=encache)
-    prompts = Dict(p => encodeprompt(enc, p) for p in unique(j.prompt for j in jobs))
-    release!(enc.model)
+    prompts = try
+        Dict(p => encodeprompt(enc, p) for p in unique(j.prompt for j in jobs))
+    finally
+        release!(enc.model)
+    end
 
     # Built before the transformer, as the references need it, and kept (0.3 GB) for the decodes.
     vae = FluxVAE(a; backend)
-    refs = Dict{Vector{Array{Float32,3}},References}()
-    for r in unique(j.references for j in jobs)
-        refs[r] = encodereferences(vae, r)
-        releaseplans!(vae.model)
-    end
-
-    tr = FluxTransformer(a; backend, quantize, quantcache=trcache)
-    latents = Vector{Array{Float16,3}}(undef, length(jobs))
-    for group in groupindices(j -> (j.width, j.height, refs[j.references].grids), jobs)
-        for i in group
-            j = jobs[i]
-            lh, lw = j.height ÷ 16, j.width ÷ 16
-            x = Float16.(randn(Random.Xoshiro(j.seed), Float32, tr.channels, lh * lw, 1))
-            latents[i] = sample!(tr, x, prompts[j.prompt], lh, lw; steps, refs = refs[j.references])
+    try
+        refs = Dict{Vector{Array{Float32,3}},References}()
+        for r in unique(j.references for j in jobs)
+            refs[r] = encodereferences(vae, r)
+            releaseplans!(vae.model)
         end
-        releaseplans!(tr.model)
-    end
-    release!(tr.model)
 
-    images = Vector{Array{Float32,3}}(undef, length(jobs))
-    for group in groupindices(j -> (j.width, j.height), jobs)
-        for i in group
-            j = jobs[i]
-            image = decode!(vae, latents[i], j.height ÷ 16, j.width ÷ 16)
-            images[i] = clamp.(image[:, :, :, 1] .* 0.5f0 .+ 0.5f0, 0f0, 1f0)
+        tr = FluxTransformer(a; backend, quantize, quantcache=trcache)
+        latents = Vector{Array{Float16,3}}(undef, length(jobs))
+        try
+            for group in groupindices(j -> (j.width, j.height, refs[j.references].grids), jobs)
+                for i in group
+                    j = jobs[i]
+                    lh, lw = j.height ÷ 16, j.width ÷ 16
+                    x = Float16.(randn(Random.Xoshiro(j.seed), Float32, tr.channels, lh * lw, 1))
+                    latents[i] = sample!(tr, x, prompts[j.prompt], lh, lw; steps, refs = refs[j.references])
+                end
+                releaseplans!(tr.model)
+            end
+        finally
+            release!(tr.model)
         end
-        releaseplans!(vae.model)
+
+        images = Vector{Array{Float32,3}}(undef, length(jobs))
+        for group in groupindices(j -> (j.width, j.height), jobs)
+            for i in group
+                j = jobs[i]
+                image = decode!(vae, latents[i], j.height ÷ 16, j.width ÷ 16)
+                images[i] = clamp.(image[:, :, :, 1] .* 0.5f0 .+ 0.5f0, 0f0, 1f0)
+            end
+            releaseplans!(vae.model)
+        end
+        return images
+    finally
+        release!(vae.model)
     end
-    release!(vae.model)
-    return images
 end
 
 """
@@ -689,5 +704,7 @@ pictures pass the jobs together, which builds every component once.
 """
 generate(prompt::AbstractString; references = (), width::Integer = 1024, height::Integer = 1024,
          seed::Integer = 42, kw...) = only(generate([FluxJob(prompt; references, width, height, seed)]; kw...))
+
+include("demo.jl")
 
 end # module

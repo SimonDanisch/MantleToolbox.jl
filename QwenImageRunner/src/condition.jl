@@ -413,10 +413,8 @@ same size, `grid` the patch grid `(gh, gw)`. Host arrays.
 function encode_image(encoder::QwenConditionEncoder, rgb::AbstractArray{UInt8,3})
     patches, (gh, gw) = vision_patches(rgb)
     indices, weights, positions = vision_grid_inputs(gh, gw)
-    dev(x) = DNNKernels.toback(encoder.backend, x)
     n = (gh * gw) ÷ 4
-    outs = DNNKernels.call(encoder.model, VISIONGRAPH, dev(patches), dev(indices), dev(weights),
-                           dev(positions); dims=(n=n,))
+    outs = DNNKernels.call(encoder.model, VISIONGRAPH, patches, indices, weights, positions; dims=(n=n,))
     host = [Array(o) for o in outs]
     host[1], host[2:4], (gh, gw)
 end
@@ -436,7 +434,11 @@ over white): the last decoder layer's output with the system turn dropped, as
 """
 function encode_condition(encoder::QwenConditionEncoder, prompt::AbstractString,
                           images::AbstractVector{<:AbstractArray{UInt8,3}})
-    features = [encode_image(encoder, img) for img in images]
+    features = map(images) do img
+        encoded = encode_image(encoder, img)
+        DNNKernels.releaseplans!(encoder.model)
+        encoded
+    end
     grids = [f[3] for f in features]
     ids = condition_tokens(encoder.tokenizer, prompt, grids)
     positions = mrope_positions(ids, grids)
@@ -462,10 +464,8 @@ function encode_condition(encoder::QwenConditionEncoder, prompt::AbstractString,
     # Padding continues the text positions; nothing kept reads it.
     last = maximum(positions) + 1
     pos = hcat(positions, repeat(reshape(last .+ (0:tokens-T-1), 1, :), 3, 1))
-    dev(x) = DNNKernels.toback(encoder.backend, x)
-    out = DNNKernels.call(encoder.model, VLGRAPH, dev(reshape(Float16.(embeds), hidden, tokens, 1)),
-                          dev(reshape(permutedims(pos), tokens, 1, 3)),
-                          dev(Float16.(deepstack)); dims=(t=tokens,))
+    out = DNNKernels.call(encoder.model, VLGRAPH, reshape(Float16.(embeds), hidden, tokens, 1),
+                          reshape(permutedims(pos), tokens, 1, 3), Float16.(deepstack); dims=(t=tokens,))
     host = Array(first(out))
     kept = (encoder.drop + 1):T
     Float16.(host[:, kept, 1]), ids[kept] .== IMAGE_PAD_ID
@@ -523,8 +523,7 @@ function encode_latents(vae::QwenVAEEncoder, rgba::AbstractArray{UInt8,3})
     @inbounds for j in 1:H, i in 1:W, c in 1:4
         image[i, j, 1, c, 1] = Float32(rgba[c, i, j]) / 255f0 * 2f0 - 1f0
     end
-    out = DNNKernels.call(vae.model, VAEENCODERGRAPH, DNNKernels.toback(vae.backend, image);
-                          dims=(h=H, w=W))
+    out = DNNKernels.call(vae.model, VAEENCODERGRAPH, image; dims=(h=H, w=W))
     latents = Array(first(out))                     # (lw, lh, 1, 64, 1)
     lw, lh = size(latents, 1), size(latents, 2)
     Float16.(packlatents(reshape(latents, lw, lh, size(latents, 4), 1))[:, :, 1])
@@ -688,7 +687,6 @@ order. Returns `2 * layers` host arrays `(head_dim, heads, prefix, 1)`,
 """
 function prefill(t::QwenConditionedTransformer, layout::JointLayout, embeds::AbstractMatrix,
                  references::AbstractVector{<:AbstractMatrix})
-    dev(x) = DNNKernels.toback(t.backend, x)
     past = nothing
     text, image = 0, 0
     for (kind, r) in layout.segments
@@ -703,21 +701,21 @@ function prefill(t::QwenConditionedTransformer, layout::JointLayout, embeds::Abs
             size(lat, 2) == n || error("reference image $image has $(size(lat, 2)) latent tokens for a $n-token block")
             reshape(Float16.(lat), size(lat, 1), n, 1)
         end
-        args = (dev(x), dev(layout.cos[:, r]), dev(layout.sin[:, r]))
+        args = (x, layout.cos[:, r], layout.sin[:, r])
         outs = if past === nothing
             kind === :text || error("the prefix has to open with text")
             DNNKernels.call(t.model, PREFIXGRAPHS[1], args...; dims=(n=n,))
         else
             name = kind === :text ? PREFIXGRAPHS[2] : PREFIXGRAPHS[3]
-            DNNKernels.call(t.model, name, args..., (dev(p) for p in past)...;
-                            dims=(n=n, p=size(past[1], 3)))
+            DNNKernels.call(t.model, name, args..., past...; dims=(n=n, p=size(past[1], 3)))
         end
         segment = [Array(o) for o in outs]
+        # The next segment has a different prefix length, so it cannot reuse this plan.
+        DNNKernels.releaseplans!(t.model)
+        DNNKernels.trimpool!(t.model.device)
         past = past === nothing ? segment : [cat(a, b; dims=3) for (a, b) in zip(past, segment)]
     end
     size(past[1], 3) == layout.prefix || error("the prefix came out $(size(past[1], 3)) tokens, expected $(layout.prefix)")
-    # The segment plans hold their inputs, which are copies of the cache.
-    DNNKernels.releaseplans!(t.model)
     past
 end
 
@@ -737,16 +735,16 @@ function sample_conditioned!(t::QwenConditionedTransformer, latents, layout::Joi
     plan = planfor(t.model.device, g, t.model.weights, (; i, p=layout.prefix))
     try
         target = layout.prefix+1:layout.total
-        dev(x) = DNNKernels.toback(t.backend, x)
-        rc, rs = dev(layout.cos[:, target]), dev(layout.sin[:, target])
+        _, timestep, rc, rs = plan.inputs[1:4]
+        copyto!(rc, layout.cos[:, target])
+        copyto!(rs, layout.sin[:, target])
         stored = plan.inputs[5:end]
         for (dst, src) in zip(stored, cache)
             copyto!(dst, src)
         end
         schedule = qwen_schedule(width, height; steps)
-        timestep = similar(latents, eltype(latents), 1)
         for k in eachindex(schedule.timesteps)
-            fill!(timestep, convert(eltype(timestep), schedule.timesteps[k] / 1000f0))
+            fill!(timestep, convert(eltype(latents), schedule.timesteps[k] / 1000f0))
             prediction = first(replay!(plan, STEPGRAPH, (latents, timestep, rc, rs, stored...)))
             eulerstep!(latents, prediction, schedule.sigmas[k], schedule.sigmas[k + 1])
         end
@@ -806,30 +804,36 @@ function generate(prompt::AbstractString, images::AbstractVector;
     w, h = qwen_resolution(something(width, cw), something(height, ch))
     lw, lh = w ÷ QWEN_IMAGE_21.vae_scale_factor, h ÷ QWEN_IMAGE_21.vae_scale_factor
 
-    encoder = qwenimageconditionencoder(; backend)
-    embeds, slots = encode_condition(encoder, prompt, [over_white(x) for x in resized])
-    Mantle.release!(encoder)
+    embeds, slots = with_component(qwenimageconditionencoder(; backend)) do encoder
+        encode_condition(encoder, prompt, [over_white(x) for x in resized])
+    end
 
-    vaeenc = qwenimagevaeencoder(; backend)
-    references = [encode_latents(vaeenc, x) for x in resized]
-    Mantle.release!(vaeenc)
+    references = with_component(qwenimagevaeencoder(; backend)) do vaeenc
+        map(resized) do image
+            latent = encode_latents(vaeenc, image)
+            DNNKernels.releaseplans!(vaeenc.model)
+            latent
+        end
+    end
 
     shapes = vcat([(s[2] ÷ 16, s[1] ÷ 16) for s in sizes], [(lh, lw)])
     layout = joint_layout(slots, shapes)
-    transformer = qwenimageconditionedtransformer(; backend)
-    cache = prefill(transformer, layout, embeds, references)
     channels = QWEN_IMAGE_21.latent_channels
-    noise = randn(Random.Xoshiro(seed), Float32, channels, lw * lh, 1)
-    latents = DNNKernels.toback(backend, Float16.(noise))
-    sample_conditioned!(transformer, latents, layout, cache; width=w, height=h, steps)
-    denoised = Array(latents)
-    cache = nothing
-    Mantle.release!(transformer)
+    denoised = with_component(qwenimageconditionedtransformer(; backend)) do transformer
+        cache = prefill(transformer, layout, embeds, references)
+        noise = randn(Random.Xoshiro(seed), Float32, channels, lw * lh, 1)
+        latents = DNNKernels.toback(backend, Float16.(noise))
+        try
+            sample_conditioned!(transformer, latents, layout, cache; width=w, height=h, steps)
+            Array(latents)
+        finally
+            DNNKernels.releasedevice!(latents)
+        end
+    end
 
-    vae = qwenimagevae(; backend)
-    grid = unpacklatents(denoised, lw, lh)
-    image = Array(decode!(vae, DNNKernels.toback(backend, reshape(Float16.(grid), lw, lh, 1, channels, 1))))
-    Mantle.release!(vae)
+    image = with_component(qwenimagevae(; backend)) do vae
+        decode_host(vae, denoised, lw, lh, channels)
+    end
     return Float32.(image[:, :, :, 1]) ./ 2f0 .+ 0.5f0
 end
 
