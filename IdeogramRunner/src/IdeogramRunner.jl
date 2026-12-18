@@ -8,7 +8,7 @@ import DNNKernels as DK
 import KernelInterface as KI
 import Mantle as M
 import MantleBLAS as BLAS
-using QwenTokenizers: QwenTokenizer, encode, _bytemap
+using QwenTokenizers: QwenTokenizer, encode, bytemap
 
 export Resident512, generate
 
@@ -36,7 +36,7 @@ function load_tokenizer(snapshot)
     for (token, id) in special
         vocab[token] = id
     end
-    enc, dec = _bytemap()
+    enc, dec = bytemap()
     return QwenTokenizer(Dict(v => k for (k,v) in vocab), vocab, ranks, special, enc, dec)
 end
 
@@ -610,5 +610,7 @@ function generate(dev,snapshot,prompt,output; size=512,seed=46,decoder=joinpath(
 end
 
 include("resident512.jl")
+
+include("demo.jl")
 
 end # module
