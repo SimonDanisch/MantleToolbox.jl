@@ -124,20 +124,22 @@ end
     # lazy-broadcast set, and re-ran the interpreter per call.
     @testset "predictlut" begin
         model = NeuralLUTRunner.neurallut()
-        # A frame, as the API takes it: a matrix of colours at any resolution.
-        frame = [RGB{Float32}((i + j) % 97 / 97, i % 61 / 61, j % 53 / 53)
-                 for i in 1:180, j in 1:320]
-        lut = NeuralLUTRunner.predictlut(model, frame)
-        @test size(lut) == (33, 33, 33, 3)
-        a = Array(lut)
-        @test all(isfinite, a)
-        # Called twice, the second replay has to land on the same table to
-        # within the convolution's own reproducibility floor. NOT exactly: a
-        # `splitk > 1` convolution accumulates with atomics, the order they
-        # land in is not fixed, and float addition is not associative, so two
-        # runs on identical inputs differ by ~1e-7 here and ~3e-5 inside the
-        # graph. That is the price of the 4-8x the split buys, and it is why
-        # this bound exists rather than `==`.
-        @test maximum(abs.(Array(NeuralLUTRunner.predictlut(model, frame)) .- a)) < 1e-5
+        execution = model.execution
+        try
+            @test only(values(model.model.scratch)) === execution
+            frame = [RGB{Float32}((i + j) % 97 / 97, i % 61 / 61, j % 53 / 53)
+                     for i in 1:180, j in 1:320]
+            lut = NeuralLUTRunner.predictlut(model, frame)
+            @test size(lut) == (33, 33, 33, 3)
+            a = Array(lut)
+            @test all(isfinite, a)
+            # Split-K convolutions can accumulate in different orders.
+            @test maximum(abs.(Array(NeuralLUTRunner.predictlut(model, frame)) .- a)) < 1e-5
+        finally
+            close(model)
+        end
+        @test isempty(model.model.scratch)
+        @test isempty(execution.owned)
+        @test isempty(model.model.weights)
     end
 end

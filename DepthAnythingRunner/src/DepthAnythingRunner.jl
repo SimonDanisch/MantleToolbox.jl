@@ -53,8 +53,8 @@ import Mantle
 using Mantle: @setup_workload, @compile_workload
 using LazyArtifacts
 using DNNKernels: loadgraph, readsafetensors, toback, Model
-using GPUFiltering: resizeplanar!
-using ColorTypes: AbstractRGB, RGB
+using GPUFiltering: resizeplanar!, valuerange!, valuemap!
+using ColorTypes: AbstractRGB, RGB, RGBA, N0f8
 
 export depthanythinggraph, depthanythingweights
 export depthanything, depthmap!, DepthAnything
@@ -220,6 +220,35 @@ function depthmap!(model::DepthAnything, img::AbstractMatrix{<:AbstractRGB})
     return first(DNNKernels.call(model.model, "depthanything", model.input; dims = (;)))
 end
 
+"""
+    graph(model, dims) -> (; plan, inputs, outputs, buffers)
+
+The depth of one `dims`-sized frame, shown as grey pixels, as one recorded plan:
+the form `Mantle.export!` writes for a web page. `inputs.image` is the frame and
+`outputs.pixels` the depth map at the frame's size, nearest white and farthest
+black, both `RGBA{N0f8}` in the layout of a canvas's `ImageData`. The plan reads
+and writes `buffers` as well, so keep them with it.
+"""
+function graph(m::DepthAnything, dims::NTuple{2, Int})
+    buffer(T, size) = Mantle.Buffer(m.backend, T, size)
+    aten = m.model.graphs["depthanything"]
+    shape(id) = Tuple(DNNKernels.evalshape(aten.buffers[id].shape, (;)))
+    input, output = only(aten.inputs), only(aten.outputs)
+    image, pixels = buffer(RGBA{N0f8}, dims), buffer(RGBA{N0f8}, dims)
+    planar, depth, range = buffer(Float32, shape(input)), buffer(Float32, shape(output)), buffer(Float32, 2)
+    # One array object per buffer in every pass: the graph orders passes by them.
+    frame, shown, resized, values, span = map(Mantle.storage, (image, pixels, planar, depth, range))
+    g = Mantle.Graph(m.backend)
+    resizeplanar!(g, resized, frame; mean = IMAGENET_MEAN, std = IMAGENET_STD)
+    DNNKernels.emitgraph!(g, m.model, "depthanything"; dims = (;), inputs = Dict(input => resized),
+                          outputs = Dict(output => values))
+    valuerange!(g, span, values)
+    valuemap!(g, shown, values, span)
+    plan = Mantle.Plan(g)
+    Mantle.record!(plan)
+    return (; plan, inputs = (; image), outputs = (; pixels), buffers = (planar, depth, range))
+end
+
 # ---------------------------------------------------------------- the workload
 #
 # Guarded on the assets and on a working device: precompilation must not fail on
@@ -269,5 +298,7 @@ end
         @info "DepthAnythingRunner: no export at $(assetdir()) — nothing precompiled"
     end
 end
+
+include("demo.jl")
 
 end # module

@@ -4,12 +4,15 @@ using JSON3
 import DNNKernels as DK
 import DNNKernels: RunnerAPI
 import Mantle
+import KernelInterface as KI
 
 include("qwen35.jl")
 include("qwen_text.jl")
 
 const Qwen = Qwen35Experiment
 const CONTEXT = 256
+
+include("graph.jl")
 
 inputs() = (messages=RunnerAPI.Chat(), max_tokens=RunnerAPI.Scalar("Max new tokens", 1:128; default=128))
 outputs() = RunnerAPI.Text("Reply")
@@ -85,7 +88,7 @@ function (chat::QwenChat)(messages, max_tokens=128; progress=identity)
     tokens = Int[]
     for i in 1:limit
         token = Qwen.greedy(state)
-        token in (tokenizer.bpe.bos, tokenizer.bpe.eos) && break
+        token in QwenText.stops(tokenizer) && break
         push!(tokens, token)
         if i % 4 == 0
             progress(RunnerAPI.PartialText(QwenText.decode(tokenizer, tokens)))

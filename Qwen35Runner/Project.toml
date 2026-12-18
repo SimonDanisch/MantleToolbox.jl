@@ -9,12 +9,13 @@ JSON3 = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"
 KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
 KernelInterface = "4ee993da-d684-4d17-a7dd-4e58e78d92bf"
 Mantle = "8f4c1f2e-6a3d-4b71-9c05-2e7d8a1b6f34"
+QwenTokenizers = "9b5baba3-40fd-4d1a-9dd9-9253b7ff622b"
 SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
-Unicode = "4ec0a83e-493e-50e2-b9ac-8f72acf5a8f5"
 
 [sources]
 BonsaiRunner = {path = "../BonsaiRunner"}
 DNNKernels = {path = "../DNNKernels"}
+QwenTokenizers = {path = "../QwenTokenizers"}
 
 [compat]
 julia = "1.12"

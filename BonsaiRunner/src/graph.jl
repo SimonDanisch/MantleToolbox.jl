@@ -112,3 +112,90 @@ function DNNKernels.emitop!(ctx::DNNKernels.EmitCtx,op::DNNKernels.Op,::Val{Symb
     out,w,x=DNNKernels.semanticargument(ctx,op,op.attrs["arguments"]);a=op.attrs
     _coop_gemm!(ctx.g, out, w, x; name=a["label"])
 end
+
+function zero_kernel!(a)
+    i = KI.get_global_id(Int32).x
+    i <= length(a) && (@inbounds a[i] = zero(eltype(a)))
+    return nothing
+end
+
+"""A new conversation: nothing read yet, and decoding runs if the prompt has tokens."""
+function start_kernel!(position, running, count)
+    if KI.get_global_id(Int32).x == 1
+        @inbounds position[1] = Int32(0)
+        @inbounds running[1] = count[1] > Int32(0) ? Int32(1) : Int32(0)
+    end
+    return nothing
+end
+
+"""The token the step reads next: the prompt's while it lasts, then the last prediction."""
+function feed_kernel!(token, position, tokens, best, count)
+    if KI.get_global_id(Int32).x == 1
+        @inbounds begin
+            p = position[1]
+            token[1] = p < count[1] ? tokens[p + Int32(1)] : best[1]
+        end
+    end
+    return nothing
+end
+
+"""The prediction after the token read, one more token read, and whether decoding goes on."""
+function advance_kernel!(predictions, position, running, best, count, capacity::Int32, stops::NTuple{2, Int32})
+    if KI.get_global_id(Int32).x == 1
+        @inbounds begin
+            p = position[1] + Int32(1)
+            token = best[1]
+            predictions[p] = token
+            position[1] = p
+            reading = p < count[1]
+            running[1] = p < capacity && (reading || (token != stops[1] && token != stops[2])) ? Int32(1) : Int32(0)
+        end
+    end
+    return nothing
+end
+
+"""
+    graph(model; steps = 8) -> (; plan, inputs, outputs, buffers)
+
+A greedy conversation with `model` as one recorded plan, in a context of
+`model.maxcontext` tokens: the form `Mantle.export!` writes for a web page. Each
+step reads one token through all 64 layers: the prompt's while it lasts, then the
+last prediction. A run with `reset` 1 starts over with the prompt; every run takes
+up to `steps` steps, until a stop token follows the prompt or the context is full.
+So a page calls `run` once with the prompt and then again until `running` is 0.
+
+  * `tokens`: the prompt, `Int32` token ids; `count`: how many are given.
+  * `reset`: 1 to start a conversation with the prompt, 0 to continue it.
+  * `predictions`: `Int32`, the token after each prefix of the conversation. The
+    reply is the tokens from `count` to `position`, a stop token last if decoding
+    ended there.
+  * `position`: the tokens read so far; `running`: 1 while decoding goes on.
+"""
+function graph(model::Bonsai2; steps::Int = 8)
+    capacity = model.maxcontext
+    s = BonsaiSession(model; kv_page = capacity)
+    dev = Mantle.Device(model.backend)
+    vocab = model.tokenizer.bpe.strtotoken
+    stops = (Int32(vocab["<|endoftext|>"]), Int32(vocab["<|im_end|>"]))
+    tokens, count, reset = Mantle.Buffer(dev, zeros(Int32, capacity)), Mantle.Buffer(dev, Int32[0]), Mantle.Buffer(dev, Int32[0])
+    running, predictions = Mantle.Buffer(dev, Int32[0]), Mantle.Buffer(dev, zeros(Int32, capacity))
+    g = Mantle.Graph(dev)
+    Mantle.repeat!(g, 1, reset) do _
+        for state in Iterators.flatten(values(s.recurrent))
+            Mantle.dispatch!(g, zero_kernel!, (state,), length(state); name = "reset state")
+        end
+        Mantle.dispatch!(g, start_kernel!, (s.positionref, running, count), 1; group = 1, name = "start")
+    end
+    Mantle.repeat!(g, steps; while_nonzero = running) do _
+        Mantle.dispatch!(g, feed_kernel!, (s.tokenref, s.positionref, tokens, s.best, count), 1; group = 1, name = "feed")
+        sg = _neuralgraph(s, g)
+        _declarestep!(s, sg, _stepscratch(sg, s.logits, capacity))
+        DNNKernels.emitsemantic!(sg)
+        Mantle.dispatch!(g, advance_kernel!, (predictions, s.positionref, running, s.best, count, Int32(capacity), stops), 1;
+                         group = 1, name = "advance")
+    end
+    plan = Mantle.Plan(g)
+    Mantle.record!(plan)
+    return (; plan, inputs = (; tokens, count, reset), outputs = (; predictions, position = s.positionref, running),
+            buffers = (s, tokens, count, reset, running, predictions))
+end

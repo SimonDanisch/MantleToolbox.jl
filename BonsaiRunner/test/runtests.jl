@@ -17,7 +17,7 @@ include("test_semantic_graph.jl")
 end
 
 @testset "Qwen35 GGUF tokenizer" begin
-    enc, _ = BonsaiRunner._bytemap()
+    enc, _ = BonsaiRunner.bytemap()
     tokens = string.(enc)
     push!(tokens, string(enc[Int(UInt8('h'))+1], enc[Int(UInt8('i'))+1]))
     md = Dict{String,Any}(

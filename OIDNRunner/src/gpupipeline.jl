@@ -228,9 +228,27 @@ function denoise_plan!(d, dev, images, clean_aux, scale)
 end
 
 function build_denoise_graph(d, dev, images, clean_aux, scale)
-    out, color, albedo, normal = images
-    w, h = size(color)
     g = Mantle.Graph(dev)
+    denoise!(d, g, images...; clean_aux, scale)
+    plan = Mantle.Plan(g)
+    try
+        return Mantle.record!(plan)
+    catch
+        Mantle.free!(plan)
+        rethrow()
+    end
+end
+
+"""
+    denoise!(d, g::Mantle.Graph, out, color, albedo, normal; clean_aux=false, scale=nothing) -> g
+
+Declare the Float32 denoise of `color` into `out` in graph `g`, so a larger graph can run
+it between its own passes. Without `scale`, the graph computes the input exposure itself.
+"""
+function denoise!(d::OIDNDenoiser, g::Mantle.Graph, out, color, albedo, normal;
+                  clean_aux::Bool = false, scale = nothing)
+    d.precision === Float32 || throw(ArgumentError("a denoise graph requires Float32 precision"))
+    w, h = size(color)
     tw, th, tiles = tileplan(d, w, h)
     il = interleaved(w)
     flat(a) = reinterpret(Float32, vec(a))
@@ -262,13 +280,7 @@ function build_denoise_graph(d, dev, images, clean_aux, scale)
         Mantle.dispatch!(g, copy_denoised_pixels!, (dest, target), length(dest);
                          group = 128, name = "OIDN copy denoised image")
     end
-    plan = Mantle.Plan(g)
-    try
-        return Mantle.record!(plan)
-    catch
-        Mantle.free!(plan)
-        rethrow()
-    end
+    return g
 end
 
 function copy_denoised_pixels!(dest, src)

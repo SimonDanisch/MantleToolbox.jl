@@ -40,10 +40,9 @@ module NeuralLUTRunner
 using Lava, DNNKernels, KernelAbstractions, GPUFiltering
 import Mantle
 using Mantle: @setup_workload, @compile_workload
-using LazyArtifacts
-using DNNKernels: loadgraph, readsafetensors, toback, Model, emitgraph
+using DNNKernels: loadgraph, readsafetensors, toback, Model, recordedplan
 using GPUFiltering: lut3d!, resizeplanar!
-using ColorTypes: AbstractRGB, RGB
+using ColorTypes: AbstractRGB, RGB, RGBA, N0f8
 
 export neurallutgraph, neurallutweights
 export neurallut, predictlut, grade!, NeuralLUT
@@ -61,7 +60,7 @@ Re-export, then `julia --project=. tools/make_artifacts.jl neurallut` — that h
 the new content and rewrites `../Artifacts.toml`, so this call resolves to it
 immediately. Uploading is only needed to publish it to anyone else.
 """
-assetdir() = @artifact_str("neurallut")
+assetdir() = DNNKernels.artifactdir(@__MODULE__, "neurallut")
 
 """
     neurallutgraph() -> Graph
@@ -124,18 +123,12 @@ stored, so the caller decides whether this frame's look replaces the last one or
 is smoothed against it (`models-to-port.md` wants temporal stability to come from
 smoothing the prediction, not from the network).
 """
-struct NeuralLUT{B,D,G,P,T,O}
+struct NeuralLUT{B,D,M,P}
     backend::B
     device::D
     graph::DNNKernels.Graph
-    # The declared Mantle graph and the plan compiled from it. `predictlut`
-    # writes the input, replays the plan and reads the output; nothing between
-    # those three is allocated per call, because the plan holds every
-    # intermediate at the offset the placer chose.
-    mgraph::G
-    plan::P
-    input::T
-    out::O
+    model::M
+    execution::P
 end
 
 """
@@ -154,20 +147,16 @@ function neurallut(; backend = Mantle.defaultbackend())
     # and a runner that skipped them would be slower than its own benchmark.
     model = Model(Dict("neurallut" => neurallutgraph()),
                   neurallutweights(); backend)
-    graph = model.graphs["neurallut"]
-    # `emitgraph` DECLARES the ops into a Mantle graph and runs nothing; `Plan`
-    # then runs all seven phases over the whole of it, so placement, aliasing
-    # and barriers are decided before a byte is touched. A slab, a scratch arena
-    # and a lazy-broadcast set are four mechanisms for recovering what the graph
-    # had
-    # already stated.
-    dev = model.device
-    mgraph, ec = emitgraph(dev, graph, model.weights, (;))
-    plan = Mantle.Plan(mgraph)
-    Mantle.record!(plan)
-    return NeuralLUT(model.backend, dev, graph, mgraph, plan,
-                     ec.res[only(graph.inputs)], ec.res[only(graph.outputs)])
+    execution = try
+        recordedplan(model, "neurallut")
+    catch
+        close(model)
+        rethrow()
+    end
+    return NeuralLUT(model.backend, model.device, model.graphs["neurallut"], model, execution)
 end
+
+Base.close(m::NeuralLUT) = close(m.model)
 
 """
     predictlut(model, img) -> lut
@@ -175,20 +164,18 @@ end
 Predict a grading LUT for `img`, a frame of any resolution on `model`'s backend.
 
 Returns a `(33, 33, 33, 3)` device array indexed `[r, g, b, channel]` — the
-argument [`grade!`](@ref) and `GPUFiltering.lut3d!` take. It is a fresh table per
-call, so keeping one is the caller's business.
+argument [`grade!`](@ref) and `GPUFiltering.lut3d!` take. The model reuses this
+output buffer, so copy the table to retain it across predictions or model closure.
 
 Costs about 1.8 ms at 4K on an RTX 3070 laptop, nearly all of it the
 classifier's six convolutions; the resize into 256x256 is 0.03 ms of it. That is a per-shot
 cost, not a per-frame one — see [`grade!`](@ref).
 """
 function predictlut(model::NeuralLUT, img::AbstractMatrix{<:AbstractRGB})
-    resizeplanar!(Mantle.storage(model.input), img)
-    # A replay: the plan was recorded at load, so this submits a recording and
-    # allocates nothing. The output buffer is the one the graph declared, which
-    # is why it is a field rather than something looked up per call.
-    Mantle.run!(model.plan)
-    return Mantle.storage(model.out)
+    execution = model.execution
+    resizeplanar!(only(execution.inputs), img)
+    Mantle.run!(execution.plan)
+    return only(execution.outputs)
 end
 
 """
@@ -237,6 +224,32 @@ function grade!(model::NeuralLUT, out::AbstractMatrix{<:AbstractRGB},
         out[i] = eltype(out)(host[i])
     end
     return out
+end
+
+"""
+    graph(model, dims) -> (; plan, inputs, outputs, buffers)
+
+Predicting and applying the look of one `dims`-sized frame as one recorded plan, the
+form `Mantle.export!` writes for a web page: `inputs.image` is the frame and
+`outputs.pixels` the graded frame, both `RGBA{N0f8}` in the layout of a canvas's
+`ImageData`. The plan reads and writes `buffers` as well, so keep them with it.
+"""
+function graph(m::NeuralLUT, dims::NTuple{2, Int})
+    buffer(T, size) = Mantle.Buffer(m.device, T, size)
+    shape(id) = Tuple(DNNKernels.evalshape(m.graph.buffers[id].shape, (;)))
+    input, output = only(m.graph.inputs), only(m.graph.outputs)
+    image, pixels = buffer(RGBA{N0f8}, dims), buffer(RGBA{N0f8}, dims)
+    classifier, table = buffer(Float32, shape(input)), buffer(Float32, shape(output))
+    # One array object per buffer in every pass: the graph orders passes by them.
+    frame, graded, resized, lut = map(Mantle.storage, (image, pixels, classifier, table))
+    g = Mantle.Graph(m.device)
+    resizeplanar!(g, resized, frame)
+    DNNKernels.emitgraph!(g, m.model, "neurallut"; dims = (;), inputs = Dict(input => resized),
+                          outputs = Dict(output => lut))
+    lut3d!(g, graded, frame, lut)
+    plan = Mantle.Plan(g)
+    Mantle.record!(plan)
+    return (; plan, inputs = (; image), outputs = (; pixels), buffers = (classifier, table))
 end
 
 # ---------------------------------------------------------------- the workload
@@ -289,6 +302,7 @@ end
                 finally
                     Mantle.free!(output)
                     Mantle.free!(image)
+                    close(model)
                 end
             end
         catch err
@@ -298,5 +312,7 @@ end
         @info "NeuralLUTRunner: no export at $(assetdir()) — nothing precompiled"
     end
 end
+
+include("demo.jl")
 
 end # module

@@ -17,7 +17,9 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 test = ["Random", "Statistics", "Test"]
 
 [weakdeps]
+Hikari = "afc56b53-c9a9-482a-a956-d1d800e05558"
 VideoEditor = "416681b5-7ab7-4a69-a1bd-52421eb96239"
 
 [extensions]
+OIDNRunnerHikariExt = "Hikari"
 OIDNRunnerVideoEditorExt = "VideoEditor"

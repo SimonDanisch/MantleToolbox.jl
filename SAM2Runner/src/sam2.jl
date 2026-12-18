@@ -328,3 +328,128 @@ function segment(s::SAM2, feats, points, labels; pick=:best)
     end
     (view(masks, :, :, i, 1), scores[i])
 end
+
+"""The point slots of decoder graph `name`: its prompt holds exactly that many points."""
+pointslots(s::SAM2, name::AbstractString) =
+    s.model.graphs[name].buffers[s.model.graphs[name].inputs[5]].shape[end]
+
+# Decoder `k`'s prompt from the page's: its first `k` points scaled from 0..1 to
+# the model's pixels, and its flag, set when the page gave exactly `k` points.
+function prompt_kernel!(pts, lab, flag, points, labels, count, res::Float32)
+    i = Int(KI.get_global_id().x)
+    k = length(lab)
+    i <= k || return nothing
+    @inbounds pts[1, i, 1] = points[1, i] * res
+    @inbounds pts[2, i, 1] = points[2, i] * res
+    @inbounds lab[i, 1] = labels[i]
+    if i == 1
+        @inbounds flag[1] = count[1] == k ? Int32(1) : Int32(0)
+    end
+    return nothing
+end
+
+# The page's mask: proposal `proposal[1]`, or the best scored for 0, bilinear at
+# each pixel centre as SAM's postprocessing resizes logits, tinted where positive.
+function overlay_kernel!(out, masks, scores, proposal)
+    id = KI.get_global_id()
+    x, y = Int(id.x), Int(id.y)
+    w, h = size(out)
+    x <= w && y <= h || return nothing
+    k = Int(@inbounds proposal[1])
+    if !(1 <= k <= 3)
+        k = 1
+        for j in 2:3
+            @inbounds scores[j] > scores[k] && (k = j)
+        end
+    end
+    rw, rh = size(masks, 1), size(masks, 2)
+    u = clamp((x - 0.5f0) * (Float32(rw) / w) - 0.5f0, 0.0f0, Float32(rw - 1))
+    v = clamp((y - 0.5f0) * (Float32(rh) / h) - 0.5f0, 0.0f0, Float32(rh - 1))
+    a, b = unsafe_trunc(Int, u), unsafe_trunc(Int, v)
+    c, d = min(a + 1, rw - 1), min(b + 1, rh - 1)
+    fu, fv = u - a, v - b
+    @inbounds top = masks[a + 1, b + 1, k, 1] * (1.0f0 - fu) + masks[c + 1, b + 1, k, 1] * fu
+    @inbounds bottom = masks[a + 1, d + 1, k, 1] * (1.0f0 - fu) + masks[c + 1, d + 1, k, 1] * fu
+    byte(n) = reinterpret(N0f8, UInt8(n))
+    @inbounds out[x, y] = top * (1.0f0 - fv) + bottom * fv > 0.0f0 ?
+        RGBA{N0f8}(byte(95), byte(232), byte(172), byte(130)) : RGBA{N0f8}(byte(0), byte(0), byte(0), byte(0))
+    return nothing
+end
+
+function widen_kernel!(out, x)
+    i = Int(KI.get_global_id().x)
+    i <= length(out) && (@inbounds out[i] = Float32(x[i]))
+    return nothing
+end
+
+"""
+    graph(s, dims) -> (; plan, inputs, outputs, buffers)
+
+SAM 2.1 on one `dims`-sized frame as one recorded plan: the form `Mantle.export!`
+writes for a web page. The encoder sits in a region gated by `inputs.encode`: a
+run with 1 embeds `image`, a run with 0 decodes against the embedding the last
+encode left. So a new picture costs an encode and a click only a decode, as
+with [`encode`](@ref) and [`decode`](@ref).
+
+  * `image`: the frame, `RGBA{N0f8}` in the layout of a canvas's `ImageData`.
+  * `points`: `(2, n)` `Float32`, each point's `(x, y)` in 0..1 of the frame,
+    origin top-left; `labels`: `n` `Int32`, 1 to include and 0 to exclude;
+    `count`: how many of them are given.
+  * `proposal`: which of the three masks `overlay` shows, 1 to 3, or 0 for the
+    one with the best score.
+  * `overlay`: that mask at the frame's size, `RGBA{N0f8}`, tinted inside and
+    clear outside; `masks`: the three proposals' logits, `(r, r, 3, 1)`
+    `Float32` (positive inside); `scores`: their predicted IoUs.
+
+The model has a decoder graph per number of points (`sam2_decoder`,
+`sam2_decoder_2`, ...), each holding exactly that many. All of them are in the
+plan, and each runs only when `count` is its number, so a prompt is decoded the
+way SAM decodes that many points. `n` is the largest of them.
+"""
+function graph(s::SAM2, dims::NTuple{2, Int})
+    dev = s.model.device
+    enc = s.model.graphs["sam2_encoder"]
+    decoders = sort!([n for n in keys(s.model.graphs) if startswith(n, "sam2_decoder")]; by = n -> pointslots(s, n))
+    smallest = s.model.graphs[decoders[1]]
+    shape(g, id) = Tuple(DNNKernels.evalshape(g.buffers[id].shape, s.dims))
+    buffer(g, id) = Mantle.Buffer(dev, g.buffers[id].dtype, shape(g, id))
+    n = pointslots(s, last(decoders))
+    image = Mantle.Buffer(dev, RGBA{N0f8}, dims)
+    encode, count, proposal = Mantle.Buffer(dev, Int32[1]), Mantle.Buffer(dev, Int32[0]), Mantle.Buffer(dev, Int32[0])
+    overlay = Mantle.Buffer(dev, RGBA{N0f8}, dims)
+    points, labels = Mantle.Buffer(dev, zeros(Float32, 2, n)), Mantle.Buffer(dev, zeros(Int32, n))
+    planar = buffer(enc, only(enc.inputs))
+    feats = Tuple(buffer(smallest, id) for id in smallest.inputs[1:3])
+    logits, quality = (buffer(smallest, id) for id in smallest.outputs)
+    masks, scores = Mantle.Buffer(dev, Float32, size(logits)), Mantle.Buffer(dev, Float32, size(quality))
+    prompts = [(buffer(s.model.graphs[d], s.model.graphs[d].inputs[4]), buffer(s.model.graphs[d], s.model.graphs[d].inputs[5]),
+                Mantle.Buffer(dev, Int32[0])) for d in decoders]
+    # One array object per buffer in every pass: the graph orders passes by them.
+    st = Mantle.storage
+    frame, gate, given, xy, marks, resized = map(st, (image, encode, count, points, labels, planar))
+    feat, logit, iou, mask, score = map(st, feats), st(logits), st(quality), st(masks), st(scores)
+    pick, tinted = st(proposal), st(overlay)
+    g = Mantle.Graph(dev)
+    Mantle.repeat!(g, 1, gate) do _
+        GPUFiltering.resizeplanar!(g, resized, frame)
+        DNNKernels.emitgraph!(g, s.model, "sam2_encoder"; dims = s.dims, inputs = Dict(only(enc.inputs) => resized),
+                              outputs = Dict(zip(enc.outputs[1:3], feat)))
+    end
+    for (name, prompt) in zip(decoders, prompts)
+        dec = s.model.graphs[name]
+        pts, lab, flag = map(st, prompt)
+        Mantle.dispatch!(g, prompt_kernel!, (pts, lab, flag, xy, marks, given, Float32(s.res)), length(lab);
+                         name = "$name prompt")
+        Mantle.repeat!(g, 1, flag) do _
+            DNNKernels.emitgraph!(g, s.model, name; dims = s.dims, inputs = Dict(zip(dec.inputs, (feat..., pts, lab))),
+                                  outputs = Dict(zip(dec.outputs, (logit, iou))))
+        end
+    end
+    Mantle.dispatch!(g, widen_kernel!, (mask, logit), length(mask); name = "sam2 masks")
+    Mantle.dispatch!(g, widen_kernel!, (score, iou), length(score); name = "sam2 scores")
+    Mantle.dispatch!(g, overlay_kernel!, (tinted, mask, score, pick), dims; group = (16, 16), name = "sam2 overlay")
+    plan = Mantle.Plan(g)
+    Mantle.record!(plan)
+    return (; plan, inputs = (; image, encode, points, labels, count, proposal), outputs = (; overlay, masks, scores),
+            buffers = (planar, feats..., logits, quality, Iterators.flatten(prompts)...))
+end

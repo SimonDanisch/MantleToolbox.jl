@@ -339,8 +339,16 @@ function gdn_lanes(device)
     return max_lanes >= 4 ? 4 : max_lanes >= 2 ? 2 : 1
 end
 
-function session(m::Model;capacity=4096,debug_layers=false,logit_hook=nothing,profile=false,
-                 kv_type=Float32,attention=:split,record=true)
+"""
+    Session(model; capacity, kv_type, attention, logit_hook, debug_layers) -> Session
+
+The state of one conversation: token and position, logits, selection, the
+predictions, and every layer's recurrent state or KV cache, all zeroed. Graphs
+that run on it are declared with [`declare_decode!`](@ref) and
+[`declare_prefill!`](@ref).
+"""
+function Session(m::Model;capacity=4096,kv_type=Float32,attention=:split,logit_hook=nothing,
+                 debug_layers=false)
     c=m.config; 0<capacity<=c.max_position_embeddings || throw(ArgumentError("invalid capacity"))
     kv_type in (Float32,Float16,Int8,Q4_0) || throw(ArgumentError("KV storage must be Float32, Float16, Int8 (q8_0) or Q4_0"))
     kv_type in (Int8,Q4_0) && attention!==:flash && throw(ArgumentError("a quantized KV cache needs flash attention"))
@@ -352,84 +360,32 @@ function session(m::Model;capacity=4096,debug_layers=false,logit_hook=nothing,pr
     persistent(T,dims)=begin a=Mantle.Buffer(m.device,T,dims);fill!(a,zero(T));push!(owned,a);a;end
     token=Mantle.GPURef(m.device,Int32(0));pos=Mantle.GPURef(m.device,Int32(0))
     push!(owned,token,pos)
-    logits=persistent(Float32,(Int(c.vocab_size),));best=persistent(Int32,(1,))
-    predictions=persistent(Int32,(capacity,))
-    s=Session(m,capacity,0,token,pos,logits,best,predictions,nothing,owned,Any[],
+    s=Session(m,capacity,0,token,pos,nothing,nothing,nothing,nothing,owned,Any[],
               Dict{Int,Any}(),Dict{Int,Any}(),Dict{Int,Any}(),logit_hook,attention,nothing)
     try
-        g=DK.SemanticGraph(m.device;name="qwen35_decode")
-        DK.semanticweights!(g,neuralweights(m))
-        scratch(n)=Mantle.Transient.Buffer(g,Float32,(Int(n),))
-        w=Int(c.hidden_size);f=Int(c.intermediate_size);nh=Int(c.linear_num_value_heads)
-        nkh=Int(c.linear_num_key_heads);kd=128nkh;vd=128nh
-        nqh=Int(c.num_attention_heads);nkv=Int(c.num_key_value_heads);chunks=attention_slots(attention,capacity)
-        x=scratch(w);norm=scratch(w);branch=scratch(w)
-        gate=scratch(f);up=scratch(f)
-        qkv=scratch(2kd+vd);z=scratch(vd);conv=scratch(2kd+vd)
-        rq=scratch(vd);rk=scratch(vd);alpha=scratch(nh);beta=scratch(nh);gdn=scratch(vd)
-        qfull=scratch(512nqh);kproj=scratch(256nkv);vproj=scratch(256nkv)
-        aq=scratch(256nqh);qgate=scratch(256nqh);attn=scratch(256nqh)
-        pm=scratch(nqh*chunks);ps=scratch(nqh*chunks);pa=scratch(nqh*chunks*256)
-        wt(name)=m.weights[name]
-        eps=Float32(c.rms_norm_eps);theta=Float32(c.rope_parameters.rope_theta)
-        lanes = gdn_lanes(m.device)
-        declare_embedding!(g,x,wt("embed_tokens.weight"),token,w)
+        s.logits=persistent(Float32,(Int(c.vocab_size),));s.best=persistent(Int32,(1,))
+        s.predictions=persistent(Int32,(capacity,))
+        nh=Int(c.linear_num_value_heads);kd=128Int(c.linear_num_key_heads);vd=128nh
+        nkv=Int(c.num_key_value_heads);w=Int(c.hidden_size)
         for il in 0:Int(c.num_hidden_layers)-1
-            p="layers.$il."
-            dispatch(g,BR.rmsnorm_batch_kernel!,
-                (norm,x,wt(p*"input_layernorm.weight"),Int32(w),eps),256;name=p*"input_norm")
             if String(c.layer_types[il+1])=="linear_attention"
-                a=p*"linear_attn."
-                linear!(g,qkv,wt(a*"in_proj_qkv.weight"),norm;name=a*"qkv")
-                linear!(g,z,wt(a*"in_proj_z.weight"),norm;name=a*"z")
-                linear!(g,alpha,wt(a*"in_proj_a.weight"),norm;name=a*"alpha")
-                linear!(g,beta,wt(a*"in_proj_b.weight"),norm;name=a*"beta")
-                hist=persistent(Float32,(3,2kd+vd));state=persistent(Float32,(128,128,nh))
-                s.recurrent[il]=(hist,state)
-                dispatch(g,DK.depthwise_conv4_kernel!,
-                    (conv,hist,qkv,wt(a*"conv1d.weight"),Int32(2kd+vd)),2kd+vd;name=a*"conv")
-                dispatch(g,repeat_qk!,(rq,rk,conv,Int32(nh),Int32(nkh)),vd;name=a*"repeat_qk")
-                v=Mantle.viewof(conv,(vd,);offset=2kd)
-                dispatch(g,DK.gated_delta_net_kernel!,
-                    (gdn,state,rq,rk,v,alpha,beta,wt(a*"dt_bias"),wt(a*"A_log"),z,
-                     wt(a*"norm.weight"),eps,Int32(nh),Int32(nh),Val(lanes)),
-                    nh*128*lanes;group=128*lanes,name=a*"gdn")
-                linear!(g,branch,wt(a*"out_proj.weight"),gdn;name=a*"out")
+                s.recurrent[il]=(persistent(Float32,(3,2kd+vd)),persistent(Float32,(128,128,nh)))
             else
-                a=p*"self_attn."
-                linear!(g,qfull,wt(a*"q_proj.weight"),norm;name=a*"q")
-                linear!(g,kproj,wt(a*"k_proj.weight"),norm;name=a*"k")
-                linear!(g,vproj,wt(a*"v_proj.weight"),norm;name=a*"v")
-                dispatch(g,BR.prepare_q_kernel!,
-                    (aq,qgate,qfull,wt(a*"q_norm.weight"),pos,theta,eps),nqh*256;name=a*"prepare_q")
-                kc=kvcache(persistent,kv_type,nkv,capacity);vc=kvcache(persistent,kv_type,nkv,capacity)
-                s.kv[il]=(kc,vc)
-                declare_prepare_kv!(g,kc,vc,kproj,vproj,wt(a*"k_norm.weight"),pos,nkv,theta,eps;name=a*"prepare_kv")
-                declare_attention!(g,s.attention,pm,ps,pa,aq,kc,vc,pos,nkv,nqh,chunks;name=a*"attention")
-                declare_attention_combine!(g,s.attention,attn,pm,ps,pa,qgate,pos,chunks,nqh;name=a*"combine")
-                linear!(g,branch,wt(a*"o_proj.weight"),attn;name=a*"out")
+                s.kv[il]=(kvcache(persistent,kv_type,nkv,capacity),kvcache(persistent,kv_type,nkv,capacity))
             end
-            dispatch(g,BR.add_rmsnorm_batch_kernel!,
-                (norm,x,branch,wt(p*"post_attention_layernorm.weight"),Int32(w),eps,
-                 Val(Mantle.caps(m.device).subgroup)),256;name=p*"residual_norm")
-            mlp=declare_mlp!(g,m,branch,norm,gate,up,p;columns=1)
-            residual=Mantle.viewof(x,(w,1))
-            DK.standardop!(g,"add.Tensor",(residual,mlp);out=residual,name=p*"residual")
-            if debug_layers
-                dest=persistent(Float32,(w,));push!(s.layer_outputs,dest)
-                dispatch(g,BR.copy_kernel!,(dest,x,Int32(w)),w;name=p*"debug_copy")
-            end
+            debug_layers && push!(s.layer_outputs,persistent(Float32,(w,)))
         end
-        dispatch(g,BR.rmsnorm_batch_kernel!,
-            (norm,x,wt("norm.weight"),Int32(w),eps),256;name="final_norm")
-        linear!(g,logits,wt("lm_head"),norm;name="lm_head")
-        # Selection and token feedback follow the network in the same Mantle
-        # graph. The hook declares GPU work before selection; its resources must
-        # outlive the session.
-        neural=DK.emitsemantic!(g);mg=neural.mantle;s.fusion=neural.report
-        logit_hook===nothing || logit_hook(mg,logits)
-        BR.declare_argmax!(mg,best,logits;name="argmax")
-        dispatch(mg,advance_decode!,(token,pos,predictions,best),1;group=1,name="advance_decode")
+        s
+    catch
+        close(s);rethrow()
+    end
+end
+
+function session(m::Model;capacity=4096,debug_layers=false,logit_hook=nothing,profile=false,
+                 kv_type=Float32,attention=:split,record=true)
+    s=Session(m;capacity,kv_type,attention,logit_hook,debug_layers)
+    try
+        mg=declare_decode!(DK.SemanticGraph(m.device;name="qwen35_decode"),s)
         # Keep this linear decode graph in one submission batch.
         s.plan=Mantle.Plan(mg;budget=Inf,profile)
         record && Mantle.record!(s.plan)
@@ -437,6 +393,87 @@ function session(m::Model;capacity=4096,debug_layers=false,logit_hook=nothing,pr
     catch
         close(s);rethrow()
     end
+end
+
+"""
+    declare_decode!(g::DK.SemanticGraph, s::Session) -> Mantle.Graph
+
+One decode step on `s`, emitted into `g`'s Mantle graph: the network for
+`s.token` at `s.posref`, greedy selection into `s.best`, and the feedback that
+makes it the next token and advances the position.
+"""
+function declare_decode!(g::DK.SemanticGraph,s::Session)
+    m=s.model;c=m.config
+    DK.semanticweights!(g,neuralweights(m))
+    scratch(n)=Mantle.Transient.Buffer(g,Float32,(Int(n),))
+    w=Int(c.hidden_size);f=Int(c.intermediate_size);nh=Int(c.linear_num_value_heads)
+    nkh=Int(c.linear_num_key_heads);kd=128nkh;vd=128nh
+    nqh=Int(c.num_attention_heads);nkv=Int(c.num_key_value_heads);chunks=attention_slots(s.attention,s.capacity)
+    x=scratch(w);norm=scratch(w);branch=scratch(w)
+    gate=scratch(f);up=scratch(f)
+    qkv=scratch(2kd+vd);z=scratch(vd);conv=scratch(2kd+vd)
+    rq=scratch(vd);rk=scratch(vd);alpha=scratch(nh);beta=scratch(nh);gdn=scratch(vd)
+    qfull=scratch(512nqh);kproj=scratch(256nkv);vproj=scratch(256nkv)
+    aq=scratch(256nqh);qgate=scratch(256nqh);attn=scratch(256nqh)
+    pm=scratch(nqh*chunks);ps=scratch(nqh*chunks);pa=scratch(nqh*chunks*256)
+    wt(name)=m.weights[name]
+    eps=Float32(c.rms_norm_eps);theta=Float32(c.rope_parameters.rope_theta)
+    lanes = gdn_lanes(m.device)
+    token,pos=s.token,s.posref
+    declare_embedding!(g,x,wt("embed_tokens.weight"),token,w)
+    for il in 0:Int(c.num_hidden_layers)-1
+        p="layers.$il."
+        dispatch(g,BR.rmsnorm_batch_kernel!,
+            (norm,x,wt(p*"input_layernorm.weight"),Int32(w),eps),256;name=p*"input_norm")
+        if String(c.layer_types[il+1])=="linear_attention"
+            a=p*"linear_attn."
+            linear!(g,qkv,wt(a*"in_proj_qkv.weight"),norm;name=a*"qkv")
+            linear!(g,z,wt(a*"in_proj_z.weight"),norm;name=a*"z")
+            linear!(g,alpha,wt(a*"in_proj_a.weight"),norm;name=a*"alpha")
+            linear!(g,beta,wt(a*"in_proj_b.weight"),norm;name=a*"beta")
+            hist,state=s.recurrent[il]
+            dispatch(g,DK.depthwise_conv4_kernel!,
+                (conv,hist,qkv,wt(a*"conv1d.weight"),Int32(2kd+vd)),2kd+vd;name=a*"conv")
+            dispatch(g,repeat_qk!,(rq,rk,conv,Int32(nh),Int32(nkh)),vd;name=a*"repeat_qk")
+            v=Mantle.viewof(conv,(vd,);offset=2kd)
+            dispatch(g,DK.gated_delta_net_kernel!,
+                (gdn,state,rq,rk,v,alpha,beta,wt(a*"dt_bias"),wt(a*"A_log"),z,
+                 wt(a*"norm.weight"),eps,Int32(nh),Int32(nh),Val(lanes)),
+                nh*128*lanes;group=128*lanes,name=a*"gdn")
+            linear!(g,branch,wt(a*"out_proj.weight"),gdn;name=a*"out")
+        else
+            a=p*"self_attn."
+            linear!(g,qfull,wt(a*"q_proj.weight"),norm;name=a*"q")
+            linear!(g,kproj,wt(a*"k_proj.weight"),norm;name=a*"k")
+            linear!(g,vproj,wt(a*"v_proj.weight"),norm;name=a*"v")
+            dispatch(g,BR.prepare_q_kernel!,
+                (aq,qgate,qfull,wt(a*"q_norm.weight"),pos,theta,eps),nqh*256;name=a*"prepare_q")
+            kc,vc=s.kv[il]
+            declare_prepare_kv!(g,kc,vc,kproj,vproj,wt(a*"k_norm.weight"),pos,nkv,theta,eps;name=a*"prepare_kv")
+            declare_attention!(g,s.attention,pm,ps,pa,aq,kc,vc,pos,nkv,nqh,chunks;name=a*"attention")
+            declare_attention_combine!(g,s.attention,attn,pm,ps,pa,qgate,pos,chunks,nqh;name=a*"combine")
+            linear!(g,branch,wt(a*"o_proj.weight"),attn;name=a*"out")
+        end
+        dispatch(g,BR.add_rmsnorm_batch_kernel!,
+            (norm,x,branch,wt(p*"post_attention_layernorm.weight"),Int32(w),eps,
+             Val(Mantle.caps(m.device).subgroup)),256;name=p*"residual_norm")
+        mlp=declare_mlp!(g,m,branch,norm,gate,up,p;columns=1)
+        residual=Mantle.viewof(x,(w,1))
+        DK.standardop!(g,"add.Tensor",(residual,mlp);out=residual,name=p*"residual")
+        isempty(s.layer_outputs) ||
+            dispatch(g,BR.copy_kernel!,(s.layer_outputs[il+1],x,Int32(w)),w;name=p*"debug_copy")
+    end
+    dispatch(g,BR.rmsnorm_batch_kernel!,
+        (norm,x,wt("norm.weight"),Int32(w),eps),256;name="final_norm")
+    linear!(g,s.logits,wt("lm_head"),norm;name="lm_head")
+    # Selection and token feedback follow the network in the same Mantle
+    # graph. The hook declares GPU work before selection; its resources must
+    # outlive the session.
+    neural=DK.emitsemantic!(g);mg=neural.mantle;s.fusion=neural.report
+    s.logit_hook===nothing || s.logit_hook(mg,s.logits)
+    BR.declare_argmax!(mg,s.best,s.logits;name="argmax")
+    dispatch(mg,advance_decode!,(token,pos,s.predictions,s.best),1;group=1,name="advance_decode")
+    mg
 end
 
 """The gated MLP of one layer, `down(swiglu(gate(norm), up(norm)))`, returned

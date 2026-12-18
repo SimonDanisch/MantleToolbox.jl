@@ -25,7 +25,9 @@ using Lava, DNNKernels, KernelAbstractions, ColorTypes
 # `Mantle.run!` and `Mantle.Buffer` collide with names here and in Base.
 import Mantle
 const M = Mantle
-using ColorTypes: RGB, red, green, blue
+using ColorTypes: RGB, RGBA, red, green, blue
+import GPUFiltering
+import KernelInterface as KI
 # Through ColorTypes rather than as a direct dependency: the workload needs the
 # editor's exact frame element type and nothing else from FixedPointNumbers.
 const N0f8 = ColorTypes.FixedPointNumbers.N0f8
@@ -525,5 +527,7 @@ end
         @info "SAM2Runner: no assets at $dir — nothing precompiled"
     end
 end
+
+include("demo.jl")
 
 end # module

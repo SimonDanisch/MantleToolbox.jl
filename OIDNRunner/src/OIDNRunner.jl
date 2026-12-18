@@ -11,6 +11,9 @@ const KA = Mantle.KA
 export OIDNDenoiser, denoise, prefilter, release!, install!
 install!(d) = error("load VideoEditor to activate OIDNRunner's editor extension")
 
+"""Configure GPU OIDN for a Hikari film. Available when Hikari is loaded."""
+function hikari_denoiser end
+
 # Port of OIDN v2.5.1 core/color.{h,cpp} and GPU input/output processing.
 # Copyright 2018-2022 Intel Corporation; SPDX-License-Identifier: Apache-2.0.
 # Modified: Julia array operations and DNNKernels/Mantle inference.
@@ -235,4 +238,6 @@ function denoise(d::OIDNDenoiser, color; albedo, normal, clean_aux = false, scal
         return output
     end
 end
+include("demo.jl")
+
 end

@@ -20,6 +20,7 @@ Mantle submits from there.
 module UVDocRunner
 
 using Artifacts, LazyArtifacts, DNNKernels, ColorTypes
+using ColorTypes: N0f8
 using DNNKernels: recordedplan
 import Mantle, GPUFiltering
 using GPUFiltering: PlanarMap, Bilinear
@@ -189,6 +190,37 @@ end
 
 # Keep first-page compilation out of an interactive scan. Never fetch weights
 # during precompilation, and allow environments without a usable GPU to load.
+"""
+    graph(m, dims) -> (; plan, inputs, outputs, buffers)
+
+Flattening one `dims`-sized page as one recorded plan: the form `Mantle.export!`
+writes for a web page. `inputs.image` is the page and `outputs.pixels` the
+flattened page at its size, both `RGBA{N0f8}` in the layout of a canvas's
+`ImageData`. The plan reads and writes `buffers` as well, so keep them with it.
+"""
+function graph(m::UVDoc, dims::NTuple{2, Int})
+    min(dims...) > 0 || throw(ArgumentError("UVDoc needs a nonempty image, got size $dims"))
+    buffer(T, size) = Mantle.Buffer(m.device, T, size)
+    aten = m.model.graphs["uvdoc"]
+    shape(id) = Tuple(DNNKernels.evalshape(aten.buffers[id].shape, (;)))
+    input, output = only(aten.inputs), only(aten.outputs)
+    image, pixels = buffer(RGBA{N0f8}, dims), buffer(RGBA{N0f8}, dims)
+    planar, grid = buffer(Float32, shape(input)), buffer(Float32, shape(output))
+    # One array object per buffer in every pass: the graph orders passes by them.
+    page, flat, resized, coords = map(Mantle.storage, (image, pixels, planar, grid))
+    w, h = dims
+    s = Vec2f((w - 1) / (WIDTH - 1), (h - 1) / (HEIGHT - 1))
+    cover = PlanarMap(s, 0.5f0 .- 0.5f0 .* s, Vec{2, Int32}(WIDTH, HEIGHT))
+    g = Mantle.Graph(m.device)
+    GPUFiltering.sampleplanar!(g, resized, page, cover, Bilinear(), (0.0f0, 0.0f0, 0.0f0), (1.0f0, 1.0f0, 1.0f0), 0.0f0)
+    DNNKernels.emitgraph!(g, m.model, "uvdoc"; dims = (;), inputs = Dict(input => resized),
+                          outputs = Dict(output => coords))
+    GPUFiltering.gridsample!(g, flat, page, coords)
+    plan = Mantle.Plan(g)
+    Mantle.record!(plan)
+    return (; plan, inputs = (; image), outputs = (; pixels), buffers = (planar, grid))
+end
+
 Mantle.@setup_workload begin
     if ready()
         try
@@ -206,5 +238,7 @@ Mantle.@setup_workload begin
         end
     end
 end
+
+include("demo.jl")
 
 end

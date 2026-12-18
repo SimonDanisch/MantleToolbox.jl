@@ -13,6 +13,8 @@ using LazyArtifacts
 using Scratch
 using SHA
 import Mantle
+using QwenTokenizers: QwenTokenizer, QWEN35_SPLIT, bytemap
+import QwenTokenizers: encode, decode
 
 export Bonsai2, BonsaiSession, BonsaiTokenizer, session, step!, prefill!, generate
 export encode, decode, chatprompt, loadweights!, checkpointpath
@@ -133,9 +135,12 @@ Metadata parsing is immediate; packed and dense tensors are uploaded when
 `loadweights` is true. `loadweights=false` is useful for inspecting/tokenizing
 a checkpoint without allocating model memory.
 """
-function Bonsai2(path::AbstractString; device=Mantle.Device(), context=nothing,
+function Bonsai2(path::AbstractString; kw...)
+    return Bonsai2(readgguf(path); kw...)
+end
+
+function Bonsai2(file::GGUFFile; device=Mantle.Device(), context=nothing,
                  loadweights::Bool=true, progress::Bool=true)
-    file = readgguf(path)
     md = file.metadata
     get(md, "general.architecture", "") == "qwen35" || error("checkpoint is not qwen35")
     Int(md["qwen35.block_count"]) == NLAYERS || error("BonsaiRunner expects 64 blocks")
@@ -156,13 +161,23 @@ function Bonsai2(path::AbstractString; device=Mantle.Device(), context=nothing,
         Set(String.(get(md, "prism.hadamard.inverse_weight_names", String[]))),
         BonsaiTokenizer(file), Int(context), Float32(md["qwen35.rope.freq_base"]),
         Float32(md["qwen35.attention.layer_norm_rms_epsilon"]))
-    _loadsigns!(model)
-    loadweights && loadweights!(model; progress)
-    model
+    try
+        _loadsigns!(model)
+        loadweights && loadweights!(model; progress)
+        return model
+    catch
+        close(model)
+        rethrow()
+    end
 end
 
 """Load Bonsai from the package's lazy, content-addressed checkpoint artifacts."""
-Bonsai2(; kw...) = Bonsai2(checkpointpath(); kw...)
+function Bonsai2(; kw...)
+    paths = ntuple(i -> joinpath(_checkpointpart(Val(i)), CHECKPOINT_PART_FILES[i]), 4)
+    source = DNNKernels.GGUFSplit(paths)
+    last(source.ends) == CHECKPOINT_BYTES || error("Bonsai checkpoint has an unexpected size")
+    return Bonsai2(readgguf(source); kw...)
+end
 
 """
     close(m::Bonsai2)
@@ -288,13 +303,13 @@ function _q8cache(model::Bonsai2, capacity::Integer)
 end
 
 """
-    session(model; kv_page=4096)
+    BonsaiSession(model; kv_page=4096)
 
-Allocate recurrent state and the first page of a lazily growing Q8 KV cache.
-Capacity doubles in page-sized increments as the sequence grows, up to the
-model's declared context limit.
+The state of a conversation with `model`: the recurrent state, the first page of the
+Q8 KV cache, the logits with their argmax, and the token and position a step reads.
+Nothing is recorded; [`session`](@ref) records the step plan.
 """
-function session(model::Bonsai2; kv_page::Integer=4096)
+function BonsaiSession(model::Bonsai2; kv_page::Integer=4096)
     isempty(model.weights) && error("weights are not loaded")
     kv_page > 0 || throw(ArgumentError("kv_page must be positive"))
     initial = min(Int(kv_page), model.maxcontext)
@@ -314,12 +329,23 @@ function session(model::Bonsai2; kv_page::Integer=4096)
     # replaced on every rebuild with nothing freeing the old one.
     logits = _zeros(model, Float32, 248320)
     best = Mantle.Buffer(dev, Int32, (1,))
-    s = BonsaiSession(model, 0, recurrent, kv, logits, best, nothing,
-                      Mantle.GPURef(dev, Int32(0)),
-                      Mantle.GPURef(dev, Int32(0)), nothing, Int(kv_page),
-                      Dict{Int,Any}())
+    return BonsaiSession(model, 0, recurrent, kv, logits, best, nothing,
+                         Mantle.GPURef(dev, Int32(0)),
+                         Mantle.GPURef(dev, Int32(0)), nothing, Int(kv_page),
+                         Dict{Int,Any}())
+end
+
+"""
+    session(model; kv_page=4096)
+
+Allocate recurrent state and the first page of a lazily growing Q8 KV cache, and
+record the step plan. Capacity doubles in page-sized increments as the sequence
+grows, up to the model's declared context limit.
+"""
+function session(model::Bonsai2; kv_page::Integer=4096)
+    s = BonsaiSession(model; kv_page)
     try
-        s.plan, s.scratch = _recordstep(s, dev)
+        s.plan, s.scratch = _recordstep(s, Mantle.Device(model.backend))
     catch
         close(s)
         rethrow()
@@ -960,7 +986,8 @@ Advance the recorded 64-layer decoder by one zero-based token id. The returned
 """
 function step!(s::BonsaiSession, token::Integer)
     s.position < s.model.maxcontext || error("session context is full")
-    0 <= token < length(s.model.tokenizer.tokentostr) || throw(BoundsError(s.model.tokenizer.tokentostr, token + 1))
+    vocab = length(s.model.tokenizer)
+    0 <= token < vocab || throw(ArgumentError("token id $token is not in 0:$(vocab - 1)"))
     _ensure_kv!(s, s.position + 1)
     s.tokenref[] = Int32(token)
     s.positionref[] = Int32(s.position)
@@ -986,8 +1013,8 @@ function prefill!(s::BonsaiSession, ids::AbstractVector{<:Integer};
     chunk <= PREFILL_CHUNK || throw(ArgumentError(
         "chunk must be at most $PREFILL_CHUNK"))
     s.position + length(ids) <= s.model.maxcontext || error("session context is full")
-    vocab = length(s.model.tokenizer.tokentostr)
-    all(id -> 0 <= id < vocab, ids) || throw(BoundsError(s.model.tokenizer.tokentostr))
+    vocab = length(s.model.tokenizer)
+    all(id -> 0 <= id < vocab, ids) || throw(ArgumentError("token ids must be in 0:$(vocab - 1)"))
     logits = nothing
     first = 1
     while first <= length(ids)
@@ -1023,13 +1050,14 @@ _declaregreedy!(s::BonsaiSession, g, logits) = declare_argmax!(g, s.best, logits
 before each prompt chunk and each decode step, for cooperative scheduling."""
 function generate(s::BonsaiSession, ids::AbstractVector{<:Integer}; max_tokens::Integer=32,
                   stop=(s.model.tokenizer.eos,), prefill_chunk::Integer=PREFILL_CHUNK,
-                  before_step=()->nothing)
+                  before_step=()->nothing, on_token=identity)
     isempty(ids) && throw(ArgumentError("prompt must contain at least one token"))
     logits = prefill!(s, ids; chunk=prefill_chunk,before_step)
     out = Int[]
     for i in 1:max_tokens
         id = _greedy(s, logits)
         push!(out, id)
+        on_token(out)
         (id in stop || i == max_tokens) && break
         before_step()
         logits = step!(s, id)
@@ -1045,5 +1073,7 @@ function generate(s::BonsaiSession, prompt::AbstractString; max_tokens::Integer=
 end
 
 include("graph.jl")
+
+include("demo.jl")
 
 end # module

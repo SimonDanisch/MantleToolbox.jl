@@ -143,164 +143,13 @@ for (kernel,writes) in ((embedding_batch!,(1,)),(embedding_batch_q6k!,(1,)),(pro
 end
 
 function record_prefill(s::Session,n::Int; record=true,padded=false)
-    m=s.model;c=m.config
+    m=s.model
     tokens=Mantle.Buffer(m.device,zeros(Int32,n+padded))
     positions=nothing;plan=nothing
     try
         positions=Mantle.Buffer(m.device,zeros(Int32,n))
         count = padded ? Mantle.viewof(tokens, (1,); offset=n) : Int32(n)
-        g=DK.SemanticGraph(m.device;name="qwen35_prefill_$n")
-        DK.semanticweights!(g,neuralweights(m))
-        scratch(rows)=Mantle.Transient.Buffer(g,Float32,(Int(rows),n))
-        w=Int(c.hidden_size);f=Int(c.intermediate_size)
-        nh=Int(c.linear_num_value_heads);nkh=Int(c.linear_num_key_heads)
-        kd=128nkh;vd=128nh;channels=2kd+vd
-        nqh=Int(c.num_attention_heads);nkv=Int(c.num_key_value_heads)
-        chunks=attention_slots(s.attention,s.capacity);eps=Float32(c.rms_norm_eps)
-        theta=Float32(c.rope_parameters.rope_theta);sg=Mantle.caps(m.device).subgroup
-        lanes = gdn_lanes(m.device)
-        webgpu = Mantle.syncbackend(m.device) isa Mantle.WebGPUAPI && sg in (32, 64, 128)
-        exact_gdn = exactchunk(n) && !webgpu
-        x=scratch(w);norm=scratch(w);branch=scratch(w)
-        gate=scratch(f);up=scratch(f)
-        qkv=scratch(channels);z=scratch(vd);conv=scratch(channels)
-        rq=exact_gdn ? scratch(vd) : nothing;rk=exact_gdn ? scratch(vd) : nothing;alpha=scratch(nh);beta=scratch(nh);gdn=scratch(vd)
-        qfull=scratch(512nqh);kproj=scratch(256nkv);vproj=scratch(256nkv)
-        aq=scratch(256nqh);qgate=scratch(256nqh);attn=scratch(256nqh)
-        # A chunk wider than the bit-exact products attends over the cache once;
-        # narrower ones run the decode attention token by token, with one
-        # query's split scratch at a time.
-        batched=chunk_attention(m.device,n,nkv,nqh)
-        portable_attention = webgpu && all(kv -> first(kv) isa Mantle.Buffer, values(s.kv))
-        padded && !portable_attention && throw(ArgumentError("Padded prefill requires WebGPU and a floating-point KV cache"))
-        # Long cached prefixes still need the split attention path to spread
-        # each query's work across workgroups and share KV reads across heads.
-        split_attention = !batched && (!portable_attention || s.attention === :flash)
-        pm=split_attention ? Mantle.Transient.Buffer(g,Float32,(nqh*chunks,)) : nothing
-        ps=split_attention ? Mantle.Transient.Buffer(g,Float32,(nqh*chunks,)) : nothing
-        pa=split_attention ? Mantle.Transient.Buffer(g,Float32,(nqh*chunks*256,)) : nothing
-        wt(name)=m.weights[name]
-        dispatch(g,prompt_positions!,(positions,s.posref,Int32(n),count),n;name="prompt.positions")
-        declare_embedding_batch!(g,x,wt("embed_tokens.weight"),tokens,w,n)
-        for il in 0:Int(c.num_hidden_layers)-1
-            p="layers.$il."
-            dispatch(g,BR.rmsnorm_batch_kernel!,
-                (norm,x,wt(p*"input_layernorm.weight"),Int32(w),eps),n*256;name=p*"input_norm")
-            if String(c.layer_types[il+1])=="linear_attention"
-                a=p*"linear_attn."
-                linear_batch!(g,qkv,wt(a*"in_proj_qkv.weight"),norm,n;name=a*"qkv")
-                linear_batch!(g,z,wt(a*"in_proj_z.weight"),norm,n;name=a*"z")
-                linear_batch!(g,alpha,wt(a*"in_proj_a.weight"),norm,n;name=a*"alpha")
-                linear_batch!(g,beta,wt(a*"in_proj_b.weight"),norm,n;name=a*"beta")
-                hist,state=s.recurrent[il]
-                dispatch(g,BR.depthwise_conv4_batch_kernel!,
-                    (conv,hist,qkv,wt(a*"conv1d.weight"),Int32(channels),count),channels;name=a*"conv")
-                if exact_gdn
-                    for j in 0:n-1
-                        dispatch(g,repeat_qk!,
-                            (column(rq,vd,j),column(rk,vd,j),column(conv,channels,j),Int32(nh),Int32(nkh)),
-                            vd;name=a*"repeat_qk.$j")
-                        v=Mantle.viewof(conv,(vd,);offset=j*channels+2kd)
-                        dispatch(g,DK.gated_delta_net_kernel!,
-                            (column(gdn,vd,j),state,column(rq,vd,j),column(rk,vd,j),v,
-                             column(alpha,nh,j),column(beta,nh,j),wt(a*"dt_bias"),wt(a*"A_log"),
-                             column(z,vd,j),wt(a*"norm.weight"),eps,Int32(nh),Int32(nh),Val(lanes)),
-                            nh*128*lanes;group=128*lanes,name=a*"gdn.$j")
-                    end
-                elseif webgpu
-                    columns, tile_lanes = 32, 4
-                    raw = scratch(vd)
-                    dispatch(g,DK.gated_delta_net_prepare_chunk!,
-                        (conv,alpha,beta,wt(a*"dt_bias"),wt(a*"A_log"),eps,Int32(nh),Int32(nkh),Val(sg),
-                         padded ? count : nothing),
-                        nh*n*sg;group=sg,name=a*"gdn_prepare")
-                    dispatch(g,DK.gated_delta_net_chunk_kernel!,
-                        (raw,state,conv,alpha,beta,wt(a*"dt_bias"),wt(a*"A_log"),z,wt(a*"norm.weight"),
-                         eps,Int32(nh),Int32(nkh),count,Val(tile_lanes),Val(false),Val(columns),Val(true)),
-                        nh*128*tile_lanes;group=columns*tile_lanes,name=a*"gdn")
-                    dispatch(g,DK.gated_delta_net_output_kernel!,
-                        (gdn,raw,z,wt(a*"norm.weight"),eps,Val(sg),Int32(nh),padded ? count : nothing),
-                        nh*n*sg;group=sg,name=a*"gdn_norm")
-                else
-                    dispatch(g,DK.gated_delta_net_chunk_kernel!,
-                        (gdn,state,conv,alpha,beta,wt(a*"dt_bias"),wt(a*"A_log"),z,wt(a*"norm.weight"),
-                         eps,Int32(nh),Int32(nkh),Int32(n),Val(lanes),Val(false)),
-                        nh*128*lanes;group=128*lanes,name=a*"gdn")
-                end
-                linear_batch!(g,branch,wt(a*"out_proj.weight"),gdn,n;name=a*"out")
-            else
-                a=p*"self_attn."
-                linear_batch!(g,qfull,wt(a*"q_proj.weight"),norm,n;name=a*"q")
-                linear_batch!(g,kproj,wt(a*"k_proj.weight"),norm,n;name=a*"k")
-                linear_batch!(g,vproj,wt(a*"v_proj.weight"),norm,n;name=a*"v")
-                kc,vc=s.kv[il]
-                if batched
-                    # The chunk's keys and values go into the cache first; then
-                    # one causal pass reads it.
-                    declare_prepare_chunk!(g,aq,qgate,qfull,wt(a*"q_norm.weight"),kc,vc,kproj,vproj,wt(a*"k_norm.weight"),
-                        positions,nqh,nkv,theta,eps,n;name=a[1:end-1])
-                    declare_prefill_attention!(g,attn,aq,qgate,kc,vc,s.posref,nkv,nqh,n;name=a*"attention")
-                elseif portable_attention
-                    declare_prepare_chunk!(g,aq,qgate,qfull,wt(a*"q_norm.weight"),kc,vc,kproj,vproj,
-                        wt(a*"k_norm.weight"),positions,nqh,nkv,theta,eps,n;name=a[1:end-1])
-                    if split_attention
-                        for j in 0:n-1
-                            pos = column(positions,1,j)
-                            declare_attention!(g,s.attention,pm,ps,pa,column(aq,256nqh,j),kc,vc,pos,
-                                nkv,nqh,chunks;name=a*"attention.$j")
-                            declare_attention_combine!(g,s.attention,column(attn,256nqh,j),pm,ps,pa,
-                                column(qgate,256nqh,j),pos,chunks,nqh;name=a*"combine.$j")
-                        end
-                    else
-                        dispatch(g,attention_portable_chunk!,
-                            (attn,aq,qgate,kc,vc,positions,Int32(nkv),Int32(nqh),Val(sg)),
-                            n*nqh*sg;group=sg,name=a*"attention")
-                    end
-                else
-                    for j in 0:n-1
-                        pos=column(positions,1,j)
-                        dispatch(g,BR.prepare_q_kernel!,
-                            (column(aq,256nqh,j),column(qgate,256nqh,j),column(qfull,512nqh,j),
-                             wt(a*"q_norm.weight"),pos,theta,eps),nqh*256;name=a*"prepare_q.$j")
-                        declare_prepare_kv!(g,kc,vc,column(kproj,256nkv,j),column(vproj,256nkv,j),wt(a*"k_norm.weight"),
-                            pos,nkv,theta,eps;name=a*"prepare_kv.$j")
-                        declare_attention!(g,s.attention,pm,ps,pa,column(aq,256nqh,j),kc,vc,pos,
-                            nkv,nqh,chunks;name=a*"attention.$j")
-                        declare_attention_combine!(g,s.attention,column(attn,256nqh,j),pm,ps,pa,column(qgate,256nqh,j),
-                            pos,chunks,nqh;name=a*"combine.$j")
-                    end
-                end
-                linear_batch!(g,branch,wt(a*"o_proj.weight"),attn,n;name=a*"out")
-            end
-            dispatch(g,BR.add_rmsnorm_batch_kernel!,
-                (norm,x,branch,wt(p*"post_attention_layernorm.weight"),Int32(w),eps,Val(sg)),
-                n*256;name=p*"residual_norm")
-            mlp=declare_mlp!(g,m,branch,norm,gate,up,p;columns=n)
-            DK.standardop!(g,"add.Tensor",(x,mlp);out=x,name=p*"residual")
-            if !isempty(s.layer_outputs)
-                if padded
-                    dispatch(g,copy_prompt_tail!,(s.layer_outputs[il+1],x,Int32(w),count),w;name=p*"debug_copy")
-                else
-                    dispatch(g,BR.copy_kernel!,
-                        (s.layer_outputs[il+1],column(x,w,n-1),Int32(w)),w;name=p*"debug_copy")
-                end
-            end
-        end
-        lastnorm=Mantle.Transient.Buffer(g,Float32,(w,))
-        last = if padded
-            tail = Mantle.Transient.Buffer(g, Float32, (w,))
-            dispatch(g,copy_prompt_tail!,(tail,x,Int32(w),count),w;name="prompt.tail")
-            tail
-        else
-            column(x,w,n-1)
-        end
-        dispatch(g,BR.rmsnorm_batch_kernel!,
-            (lastnorm,last,wt("norm.weight"),Int32(w),eps),256;name="final_norm")
-        linear!(g,s.logits,wt("lm_head"),lastnorm;name="lm_head")
-        mg=DK.emitsemantic!(g).mantle
-        s.logit_hook===nothing || s.logit_hook(mg,s.logits)
-        BR.declare_argmax!(mg,s.best,s.logits;name="argmax")
-        dispatch(mg,advance_prompt!,(s.token,s.posref,s.predictions,s.best,count),1;group=1,name="advance_prompt")
+        mg=declare_prefill!(DK.SemanticGraph(m.device;name="qwen35_prefill_$n"),s,tokens,positions,count,n)
         # The default submission budget: a wide chunk deep in a long context runs
         # for seconds, and one submission that long is cancelled by the driver
         # (RADV: "guilty of a hard recovery"), losing the device.
@@ -313,6 +162,173 @@ function record_prefill(s::Session,n::Int; record=true,padded=false)
         Mantle.free!(tokens)
         rethrow()
     end
+end
+
+"""
+    declare_prefill!(g::DK.SemanticGraph, s, tokens, positions, count, n) -> Mantle.Graph
+
+A prompt chunk of `n` columns on `s`, emitted into `g`'s Mantle graph: the
+network over `tokens` from position `s.posref`, greedy selection after the
+chunk's last token, and the feedback that makes it the next token and advances
+the position. `count` is `n`, or a one-element device view holding the number
+of columns in use (a padded chunk; WebGPU only). `positions` is `n` `Int32`s of
+scratch.
+"""
+function declare_prefill!(g::DK.SemanticGraph,s::Session,tokens,positions,count,n::Int)
+    m=s.model;c=m.config
+    padded=!(count isa Integer)
+    DK.semanticweights!(g,neuralweights(m))
+    scratch(rows)=Mantle.Transient.Buffer(g,Float32,(Int(rows),n))
+    w=Int(c.hidden_size);f=Int(c.intermediate_size)
+    nh=Int(c.linear_num_value_heads);nkh=Int(c.linear_num_key_heads)
+    kd=128nkh;vd=128nh;channels=2kd+vd
+    nqh=Int(c.num_attention_heads);nkv=Int(c.num_key_value_heads)
+    chunks=attention_slots(s.attention,s.capacity);eps=Float32(c.rms_norm_eps)
+    theta=Float32(c.rope_parameters.rope_theta);sg=Mantle.caps(m.device).subgroup
+    lanes = gdn_lanes(m.device)
+    webgpu = Mantle.syncbackend(m.device) isa Mantle.WebGPUAPI && sg in (32, 64, 128)
+    exact_gdn = exactchunk(n) && !webgpu
+    x=scratch(w);norm=scratch(w);branch=scratch(w)
+    gate=scratch(f);up=scratch(f)
+    qkv=scratch(channels);z=scratch(vd);conv=scratch(channels)
+    rq=exact_gdn ? scratch(vd) : nothing;rk=exact_gdn ? scratch(vd) : nothing;alpha=scratch(nh);beta=scratch(nh);gdn=scratch(vd)
+    qfull=scratch(512nqh);kproj=scratch(256nkv);vproj=scratch(256nkv)
+    aq=scratch(256nqh);qgate=scratch(256nqh);attn=scratch(256nqh)
+    # A chunk wider than the bit-exact products attends over the cache once;
+    # narrower ones run the decode attention token by token, with one
+    # query's split scratch at a time.
+    batched=chunk_attention(m.device,n,nkv,nqh)
+    portable_attention = webgpu && all(kv -> first(kv) isa Mantle.Buffer, values(s.kv))
+    padded && !portable_attention && throw(ArgumentError("Padded prefill requires WebGPU and a floating-point KV cache"))
+    # Long cached prefixes still need the split attention path to spread
+    # each query's work across workgroups and share KV reads across heads.
+    split_attention = !batched && (!portable_attention || s.attention === :flash)
+    pm=split_attention ? Mantle.Transient.Buffer(g,Float32,(nqh*chunks,)) : nothing
+    ps=split_attention ? Mantle.Transient.Buffer(g,Float32,(nqh*chunks,)) : nothing
+    pa=split_attention ? Mantle.Transient.Buffer(g,Float32,(nqh*chunks*256,)) : nothing
+    wt(name)=m.weights[name]
+    dispatch(g,prompt_positions!,(positions,s.posref,Int32(n),count),n;name="prompt.positions")
+    declare_embedding_batch!(g,x,wt("embed_tokens.weight"),tokens,w,n)
+    for il in 0:Int(c.num_hidden_layers)-1
+        p="layers.$il."
+        dispatch(g,BR.rmsnorm_batch_kernel!,
+            (norm,x,wt(p*"input_layernorm.weight"),Int32(w),eps),n*256;name=p*"input_norm")
+        if String(c.layer_types[il+1])=="linear_attention"
+            a=p*"linear_attn."
+            linear_batch!(g,qkv,wt(a*"in_proj_qkv.weight"),norm,n;name=a*"qkv")
+            linear_batch!(g,z,wt(a*"in_proj_z.weight"),norm,n;name=a*"z")
+            linear_batch!(g,alpha,wt(a*"in_proj_a.weight"),norm,n;name=a*"alpha")
+            linear_batch!(g,beta,wt(a*"in_proj_b.weight"),norm,n;name=a*"beta")
+            hist,state=s.recurrent[il]
+            dispatch(g,BR.depthwise_conv4_batch_kernel!,
+                (conv,hist,qkv,wt(a*"conv1d.weight"),Int32(channels),count),channels;name=a*"conv")
+            if exact_gdn
+                for j in 0:n-1
+                    dispatch(g,repeat_qk!,
+                        (column(rq,vd,j),column(rk,vd,j),column(conv,channels,j),Int32(nh),Int32(nkh)),
+                        vd;name=a*"repeat_qk.$j")
+                    v=Mantle.viewof(conv,(vd,);offset=j*channels+2kd)
+                    dispatch(g,DK.gated_delta_net_kernel!,
+                        (column(gdn,vd,j),state,column(rq,vd,j),column(rk,vd,j),v,
+                         column(alpha,nh,j),column(beta,nh,j),wt(a*"dt_bias"),wt(a*"A_log"),
+                         column(z,vd,j),wt(a*"norm.weight"),eps,Int32(nh),Int32(nh),Val(lanes)),
+                        nh*128*lanes;group=128*lanes,name=a*"gdn.$j")
+                end
+            elseif webgpu
+                columns, tile_lanes = 32, 4
+                raw = scratch(vd)
+                dispatch(g,DK.gated_delta_net_prepare_chunk!,
+                    (conv,alpha,beta,wt(a*"dt_bias"),wt(a*"A_log"),eps,Int32(nh),Int32(nkh),Val(sg),
+                     padded ? count : nothing),
+                    nh*n*sg;group=sg,name=a*"gdn_prepare")
+                dispatch(g,DK.gated_delta_net_chunk_kernel!,
+                    (raw,state,conv,alpha,beta,wt(a*"dt_bias"),wt(a*"A_log"),z,wt(a*"norm.weight"),
+                     eps,Int32(nh),Int32(nkh),count,Val(tile_lanes),Val(false),Val(columns),Val(true)),
+                    nh*128*tile_lanes;group=columns*tile_lanes,name=a*"gdn")
+                dispatch(g,DK.gated_delta_net_output_kernel!,
+                    (gdn,raw,z,wt(a*"norm.weight"),eps,Val(sg),Int32(nh),padded ? count : nothing),
+                    nh*n*sg;group=sg,name=a*"gdn_norm")
+            else
+                dispatch(g,DK.gated_delta_net_chunk_kernel!,
+                    (gdn,state,conv,alpha,beta,wt(a*"dt_bias"),wt(a*"A_log"),z,wt(a*"norm.weight"),
+                     eps,Int32(nh),Int32(nkh),Int32(n),Val(lanes),Val(false)),
+                    nh*128*lanes;group=128*lanes,name=a*"gdn")
+            end
+            linear_batch!(g,branch,wt(a*"out_proj.weight"),gdn,n;name=a*"out")
+        else
+            a=p*"self_attn."
+            linear_batch!(g,qfull,wt(a*"q_proj.weight"),norm,n;name=a*"q")
+            linear_batch!(g,kproj,wt(a*"k_proj.weight"),norm,n;name=a*"k")
+            linear_batch!(g,vproj,wt(a*"v_proj.weight"),norm,n;name=a*"v")
+            kc,vc=s.kv[il]
+            if batched
+                # The chunk's keys and values go into the cache first; then
+                # one causal pass reads it.
+                declare_prepare_chunk!(g,aq,qgate,qfull,wt(a*"q_norm.weight"),kc,vc,kproj,vproj,wt(a*"k_norm.weight"),
+                    positions,nqh,nkv,theta,eps,n;name=a[1:end-1])
+                declare_prefill_attention!(g,attn,aq,qgate,kc,vc,s.posref,nkv,nqh,n;name=a*"attention")
+            elseif portable_attention
+                declare_prepare_chunk!(g,aq,qgate,qfull,wt(a*"q_norm.weight"),kc,vc,kproj,vproj,
+                    wt(a*"k_norm.weight"),positions,nqh,nkv,theta,eps,n;name=a[1:end-1])
+                if split_attention
+                    for j in 0:n-1
+                        pos = column(positions,1,j)
+                        declare_attention!(g,s.attention,pm,ps,pa,column(aq,256nqh,j),kc,vc,pos,
+                            nkv,nqh,chunks;name=a*"attention.$j")
+                        declare_attention_combine!(g,s.attention,column(attn,256nqh,j),pm,ps,pa,
+                            column(qgate,256nqh,j),pos,chunks,nqh;name=a*"combine.$j")
+                    end
+                else
+                    dispatch(g,attention_portable_chunk!,
+                        (attn,aq,qgate,kc,vc,positions,Int32(nkv),Int32(nqh),Val(sg)),
+                        n*nqh*sg;group=sg,name=a*"attention")
+                end
+            else
+                for j in 0:n-1
+                    pos=column(positions,1,j)
+                    dispatch(g,BR.prepare_q_kernel!,
+                        (column(aq,256nqh,j),column(qgate,256nqh,j),column(qfull,512nqh,j),
+                         wt(a*"q_norm.weight"),pos,theta,eps),nqh*256;name=a*"prepare_q.$j")
+                    declare_prepare_kv!(g,kc,vc,column(kproj,256nkv,j),column(vproj,256nkv,j),wt(a*"k_norm.weight"),
+                        pos,nkv,theta,eps;name=a*"prepare_kv.$j")
+                    declare_attention!(g,s.attention,pm,ps,pa,column(aq,256nqh,j),kc,vc,pos,
+                        nkv,nqh,chunks;name=a*"attention.$j")
+                    declare_attention_combine!(g,s.attention,column(attn,256nqh,j),pm,ps,pa,column(qgate,256nqh,j),
+                        pos,chunks,nqh;name=a*"combine.$j")
+                end
+            end
+            linear_batch!(g,branch,wt(a*"o_proj.weight"),attn,n;name=a*"out")
+        end
+        dispatch(g,BR.add_rmsnorm_batch_kernel!,
+            (norm,x,branch,wt(p*"post_attention_layernorm.weight"),Int32(w),eps,Val(sg)),
+            n*256;name=p*"residual_norm")
+        mlp=declare_mlp!(g,m,branch,norm,gate,up,p;columns=n)
+        DK.standardop!(g,"add.Tensor",(x,mlp);out=x,name=p*"residual")
+        if !isempty(s.layer_outputs)
+            if padded
+                dispatch(g,copy_prompt_tail!,(s.layer_outputs[il+1],x,Int32(w),count),w;name=p*"debug_copy")
+            else
+                dispatch(g,BR.copy_kernel!,
+                    (s.layer_outputs[il+1],column(x,w,n-1),Int32(w)),w;name=p*"debug_copy")
+            end
+        end
+    end
+    lastnorm=Mantle.Transient.Buffer(g,Float32,(w,))
+    last = if padded
+        tail = Mantle.Transient.Buffer(g, Float32, (w,))
+        dispatch(g,copy_prompt_tail!,(tail,x,Int32(w),count),w;name="prompt.tail")
+        tail
+    else
+        column(x,w,n-1)
+    end
+    dispatch(g,BR.rmsnorm_batch_kernel!,
+        (lastnorm,last,wt("norm.weight"),Int32(w),eps),256;name="final_norm")
+    linear!(g,s.logits,wt("lm_head"),lastnorm;name="lm_head")
+    mg=DK.emitsemantic!(g).mantle
+    s.logit_hook===nothing || s.logit_hook(mg,s.logits)
+    BR.declare_argmax!(mg,s.best,s.logits;name="argmax")
+    dispatch(mg,advance_prompt!,(s.token,s.posref,s.predictions,s.best,count),1;group=1,name="advance_prompt")
+    mg
 end
 
 """Ingest prompt chunks with batched projections and shared decode state.
