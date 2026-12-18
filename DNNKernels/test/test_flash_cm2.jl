@@ -329,7 +329,7 @@ end
             MT.free!(p)
         end
 
-        @testset "emitsdpa! declares it, and declines to cm1 without workgroup scope" begin
+        @testset "emitsdpa! takes workgroup-scope attention, and subgroup matrices without it" begin
             A(p...) = Dict{String,Any}(p...)
             buf(id, kind, L) = DK.Buffer(id, kind, Any[B, H, L, E], Float16, "", (0, 0),
                                          "", "", A())
@@ -347,11 +347,10 @@ end
                 got, kernels
             end
             got, kernels = run()
-            @test DK.attn_flash_cm2! in kernels
+            @test any(k -> k isa DK.MantleBLAS.WorkgroupAttentionKernel, kernels)
             @test maximum(abs, got .- want) < 3e-3
             # The same graph on a device WITHOUT workgroup-scope matrices, which is
-            # every AMD card: the cm2 plan declines and the declared cm1 kernel
-            # runs as it did before the port.
+            # every AMD card: attention runs on subgroup cooperative matrices.
             caps0 = MT.caps(gdev)
             gdev.caches.caps = MT.DeviceCaps(caps0; wggran = NTuple{4,Int}[])
             got1, kernels1 = try
@@ -359,8 +358,8 @@ end
             finally
                 gdev.caches.caps = caps0
             end
-            @test !(DK.attn_flash_cm2! in kernels1)
-            @test DK.attn_flash_cm_spatial4! in kernels1
+            @test !any(k -> k isa DK.MantleBLAS.WorkgroupAttentionKernel, kernels1)
+            @test any(k -> k isa DK.MantleBLAS.AttentionKernel, kernels1)
             @test maximum(abs, got1 .- want) < 3e-3
         end
     end
