@@ -1,3 +1,10 @@
+# `Pkg.test` on Julia 1.12 forces bounds checks (1.13's no longer does): every kernel gets an
+# exception flag and its branches. The kernel shape checks measure the compile `gemm!` gets,
+# so the suite runs again without them.
+if Base.JLOptions().check_bounds == 1
+    run(`$(Base.julia_cmd()) --check-bounds=auto --project=$(Base.active_project()) $(@__FILE__) $ARGS`)
+    exit()
+end
 using Test, LinearAlgebra, MantleBLAS, Mantle
 import Shaders
 import KernelInterface as KI
