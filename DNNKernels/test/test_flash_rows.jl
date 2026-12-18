@@ -113,7 +113,7 @@ end
                   DNNKernels.Decline(:subgroup)
             @test plan(q, k, k; caps = Mantle.DeviceCaps(dev; sharedbudget = 16384)) ==
                   DNNKernels.Decline(:shared)
-            @test DNNKernels.flashrows_shared(128) == 21504
+            @test DNNKernels.flashrows_shared(128) == 21248
             # A key row that does not start on a 16-byte boundary cannot be
             # staged in 16-byte chunks.
             # A contiguous view of a device array is itself a device array with

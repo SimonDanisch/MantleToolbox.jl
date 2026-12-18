@@ -28,14 +28,22 @@ taken in registers: the scores go to a subgroup-private slice of shared memory,
 two lanes read each row, and `P` comes back as an A fragment. The factor that
 rescales `O` is applied as a stride-0 matrix, so no component is ever named.
 
+The scores are stored column-major at a stride of 16 floats. A cooperative-matrix
+load or store needs its stride aligned to 16 bytes here (VUID-RuntimeSpirv-
+OpCooperativeMatrixLoadKHR-08986): NVIDIA stores half of a tile wrong at the
+33-float row stride this kernel used to pad its rows with, which RADV accepted.
+The two lanes of a row take alternate keys, so the 32 lanes read 32 banks, and V
+is staged with its even keys first and its odd keys after, the order in which the
+lanes write `P`'s columns.
+
 ## Shared memory is the occupancy
 
 RADV runs compute workgroups in CU mode, 64 KB of shared memory each, allocated
 in 1 KB steps. Three 128-thread workgroups — six subgroups a SIMD, which is also
 what 240 registers allow — need at most 21504 bytes each, and at `E = 128` this
-kernel uses exactly that: K then V in one 8.5 KB buffer (V takes K's place once
-every subgroup has its scores), the fp32 scores 8.25 KB, `P` 4 KB, the row
-factors 256 bytes. Measured at Qwen-Image 2.1's shape:
+kernel uses 21248: K then V in one 8.5 KB buffer (V takes K's place once every
+subgroup has its scores), the fp32 scores 8 KB, `P` 4 KB, the row factors 256
+bytes. Measured at Qwen-Image 2.1's shape:
 
     layout                                   subgroups/SIMD   ms
     K, V, S, P in separate buffers (31.7 KB)        4         13.3
@@ -94,11 +102,10 @@ function attn_flash_rows!(out, q, k, v, scale::Float32,
     # K rows are padded by 8 halves, which keeps them 16-byte aligned and puts
     # the sixteen columns a K fragment reads in different banks.
     kv = KI.localmemory(FLASHROWS_H4, Val((32 * (E + 8) ÷ 4,)))   # K, then V
-    sw = KI.localmemory(Float32, Val((NW * 16 * 33,)))            # scores, (r, c) at r*33 + c
+    sw = KI.localmemory(Float32, Val((NW * 16 * 32,)))            # scores, (r, c) at c*16 + r
     pw = KI.localmemory(FLASHROWS_H4, Val((NW * 16 * 32 ÷ 4,)))   # P, (r, c) at r*32 + c
     aw = KI.localmemory(Float32, Val((NW * 16,)))                 # a row's factor
     KS4 = Int32((E + 8) ÷ 4)
-    SS = Int32(33)
     PS4 = Int32(8)
     NT = Int32(NW * 32)
     CPK = Int32(E ÷ 8)                  # 16-byte chunks in a key row
@@ -168,20 +175,24 @@ function attn_flash_rows!(out, q, k, v, scale::Float32,
                         1 + Int32((ct - 1) * 16) * KS4 + Int32((et - 1) * 4), KS4, Val(false))
                     s_ct = muladd(qa_et, kbm, s_ct)
                 end
-                copyto!(sw, 1 + w * Int32(16) * SS + Int32((ct - 1) * 16), SS, s_ct, Val(true))
+                copyto!(sw, 1 + w * Int32(512) + Int32((ct - 1) * 256), Int32(16), s_ct, Val(false))
             end
             KI.barrier()
 
             # Every subgroup has its scores, so K's buffer takes V.
+            # V's keys in the order the lanes hold P's columns: even keys, then odd.
             Base.Cartesian.@nexprs 4 rr -> if rr <= CPT
-                kv[sk_rr] = vr_rr_1
-                kv[sk_rr + 1] = vr_rr_2
+                vk_rr = key0 + Int32(rr - 1) * kstep
+                sv_rr = 1 + ((vk_rr % Int32(2)) * Int32(16) + vk_rr ÷ Int32(2)) * KS4 + e8 ÷ Int32(4)
+                kv[sv_rr] = vr_rr_1
+                kv[sv_rr + 1] = vr_rr_2
             end
-            sb = 1 + (w * Int32(16) + r) * SS + part * Int32(16)
-            Base.Cartesian.@nexprs 16 j -> x_j = sw[sb + Int32(j - 1)] * sl2
+            # Lane `part` of row `r` takes keys `part, part + 2, ...`: the 32 lanes read 32 banks.
+            sb = 1 + w * Int32(512) + part * Int32(16) + r
+            Base.Cartesian.@nexprs 16 j -> x_j = sw[sb + Int32(32 * (j - 1))] * sl2
             if ragged
-                kfirst = k0 + part * Int32(16)
-                Base.Cartesian.@nexprs 16 j -> x_j = kfirst + Int32(j - 1) < Lk ? x_j : -Inf32
+                kfirst = k0 + part
+                Base.Cartesian.@nexprs 16 j -> x_j = kfirst + Int32(2 * (j - 1)) < Lk ? x_j : -Inf32
             end
             mloc = Base.Cartesian.@ncall 16 max x
             mnew = max(mrun, max(mloc, KI.shfl(mloc, (lane ⊻ Int32(1)) + Int32(1))))
@@ -270,7 +281,7 @@ end
 
 """Shared memory [`attn_flash_rows!`](@ref) declares at head width `E`."""
 flashrows_shared(E::Int) =
-    2 * 32 * (E + 8) + 4 * FLASHROWS_NW * 16 * 33 + 2 * FLASHROWS_NW * 16 * 32 + 4 * FLASHROWS_NW * 16
+    2 * 32 * (E + 8) + 4 * FLASHROWS_NW * 16 * 32 + 2 * FLASHROWS_NW * 16 * 32 + 4 * FLASHROWS_NW * 16
 
 """
     flashrows_plan(dev, q, k, v, bias) -> FlashRowsPlan | Decline
