@@ -1,132 +1,155 @@
 module WebDemos
 
-using Bonito, ElectronCall, GeometryBasics, Mantle, PNGFiles
+using Mantle, PNGFiles
+using SHA: sha256
+import Bonito, JSON3, Tar, Whisk
 include("page.jl")
-using .WebDemoPage: DEMO_CATALOG, HIKARI_GLTF_SCENES, HIKARI_RESOLUTION, HIKARI_MOTION_RESOLUTION, export_page
-
-include("capture.jl")
+using .WebDemoPage: Demo, export_page
 include("demos.jl")
-include("hikari_gltf.jl")
-include("hikari_blackhole.jl")
-include("hikari_breeze.jl")
-include("hikari_maelstrom.jl")
-include("sam2_demo.jl")
 
-function capture_demo(output, demo; weights_url=nothing, filename=demo.id * ".json",
-                      browser_session=nothing, max_heap_size=128<<20)
-    compile_runner(output, filename; memory=demo.memory, max_heap_size, weights_url, browser_session,
-                   match_subgroup=demo.id == "sam2") do capture, device
-        image = demo.run(capture, device)
-        length(Set(image)) > 16 || error("$(demo.id) produced a flat image")
-        poster = demo.id * ".png"
-        isfile(joinpath(output, poster)) || PNGFiles.save(joinpath(output, poster), image)
-        return nothing
-    end
+gzip(bytes) = Bonito.CodecZlib.transcode(Bonito.CodecZlib.GzipCompressor, bytes)
+
+"""What a card shows before a run: a frame as `input.png`, a question and its reply as `sample.json`."""
+saveposter(dir, frame::AbstractMatrix) = PNGFiles.save(joinpath(dir, "input.png"), permutedims(frame))
+saveposter(dir, text::NamedTuple{(:question, :reply)}) = open(io -> JSON3.write(io, text), joinpath(dir, "sample.json"), "w")
+
+"""Files of the model that the page loads next to the graph: a text model's tokenizer tables."""
+publish(dir, model) = nothing
+publish(dir, m::TextModel) = write(joinpath(dir, "tokenizer.json.gz"), gzip(codeunits(m.tables)))
+
+"""
+Write the sizes of the export's data files in `dir` to `sizes.json`: what the page tells a
+visitor they download, also when the files are served from elsewhere (`files`, see `page.jl`).
+"""
+function savesizes(dir)
+    data = joinpath(dir, "data")
+    sizes = Dict("data/" * f => filesize(joinpath(data, f)) for f in readdir(data))
+    open(io -> JSON3.write(io, sizes), joinpath(dir, "sizes.json"), "w")
 end
 
-function build(output; selected=nothing, sam2_export=nothing, gltf_scenes=nothing,
-               blackhole_film=nothing, blackhole_snapshot=nothing,
-               breeze_volume=nothing, maelstrom_frame=nothing, maelstrom_chop=nothing,
-               qwen_checkpoint=nothing, bonsai=false, weights_url=nothing)
-    root = abspath(output)
-    specs = DEMOS
-    if sam2_export !== nothing
-        sam2_spec = (; last(DEMO_CATALOG)..., run=(c, d) -> sam2(c, d, sam2_export), memory=336<<20)
-        specs = (DEMOS..., sam2_spec)
+"""
+    export_demo(root, spec)
+
+Export the graph of `spec`, one of [`demos`](@ref), to `root/<id>` with its poster
+(see [`saveposter`](@ref)). Each demo gets a device of its own, so its export holds
+only its own memory. `graph.js` and its executor go to `root`, shared by all.
+"""
+function export_demo(root, spec)
+    dir = joinpath(root, spec.demo.id)
+    rm(dir; recursive = true, force = true)
+    device = Mantle.webgpudevice(; show = false)
+    try
+        sample = spec.sample()
+        model = spec.load(device)
+        g = spec.graph(model, sample)
+        # Before the poster: a run leaves its scratch memory in the heap the export downloads.
+        Mantle.export!(dir, g.plan; inputs = g.inputs, outputs = g.outputs)
+        savesizes(dir)
+        publish(dir, model)
+        saveposter(dir, spec.poster(model, g, sample))
+        for script in ("graph.js", "executor.js")
+            mv(joinpath(dir, script), joinpath(root, script); force = true)
+        end
+    finally
+        Mantle.retire!(device)
     end
-    available = map(d -> d.id, specs)
-    qwen_checkpoint === nothing || (available = (available..., "qwen"))
-    bonsai && (available = (available..., "bonsai"))
-    selected === nothing && (selected = available)
-    all(in((available..., "bonsai", "flux-klein")), selected) ||
-        throw(ArgumentError("Unknown demo name. Use --sam2-export for SAM 2 or --qwen-checkpoint for Qwen."))
-    isempty(selected) && error("Select at least one demo")
-    (blackhole_film === nothing) == (blackhole_snapshot === nothing) ||
-        throw(ArgumentError("Supply both --blackhole-film and --blackhole-snapshot"))
-    (maelstrom_frame === nothing) == (maelstrom_chop === nothing) ||
-        throw(ArgumentError("Supply both --maelstrom-frame and --maelstrom-chop"))
-    gltf_specs = if gltf_scenes !== nothing && "hikari" in selected
-        map(preset -> gltf_demo(preset, gltf_scenes), HIKARI_GLTF_SCENES)
-    else
-        ()
-    end
-    (isdir(root) && !isempty(readdir(root))) && throw(ArgumentError("Export directory must be empty: $root"))
-    blackhole_specs = if blackhole_film !== nothing && "hikari" in selected
-        (blackhole_demo(abspath(blackhole_film), abspath(blackhole_snapshot)),)
-    else
-        ()
-    end
-    breeze_specs = breeze_volume !== nothing && "hikari" in selected ?
-        (breeze_demo(abspath(breeze_volume)),) : ()
-    maelstrom_specs = maelstrom_frame !== nothing && "hikari" in selected ?
-        (maelstrom_demo(abspath(maelstrom_frame), abspath(maelstrom_chop)),) : ()
-    for demo in (filter(d -> d.id in selected, specs)..., gltf_specs..., blackhole_specs...,
-                 breeze_specs..., maelstrom_specs...)
-        Base.invokelatest(capture_demo, root, demo; weights_url)
-    end
-    if "qwen" in selected
-        isdefined(@__MODULE__, :capture_qwen) || include(joinpath(@__DIR__, "qwen_demo.jl"))
-        Base.invokelatest(capture_qwen, root, abspath(qwen_checkpoint); weights_url)
-    end
-    if "bonsai" in selected
-        isdefined(@__MODULE__, :export_bonsai) || include(joinpath(@__DIR__, "bonsai_demo.jl"))
-        Base.invokelatest(export_bonsai, root; weights_url)
-    end
-    if "flux-klein" in selected
-        isdefined(@__MODULE__, :export_flux) || include(joinpath(@__DIR__, "flux_demo.jl"))
-        Base.invokelatest(() -> export_flux(root))
-        Base.invokelatest(() -> export_flux(root; resident=true))
-    end
-    return export_page(root; selected)
+    return dir
 end
 
+"""
+    export_tokenizer(root, tables)
+
+Compile `tokenizer.jl` with Whisk to `root/tokenizer`: `tokenizer.wasm.gz` and the
+`whisk.mjs` that loads it. The warm-up runs it on the `tokenizer.json` at `tables`.
+"""
+function export_tokenizer(root, tables)
+    dir = mkpath(joinpath(root, "tokenizer"))
+    work = mktempdir(root)
+    warmup = """
+    json = read($(repr(tables)))
+    GC.@preserve json tokenizer_load(pointer(json), length(json))
+    for question in ("What causes a rainbow?", "Ünïcödé café, 日本語 😀\\n\\tx = [1, 2]")
+        bytes = Vector{UInt8}(question)
+        n = GC.@preserve bytes tokenizer_prompt(pointer(bytes), length(bytes))
+        ids = copy(unsafe_wrap(Array, tokenizer_ids(), n))
+        m = GC.@preserve ids tokenizer_decode(pointer(ids), length(ids))
+        String(copy(unsafe_wrap(Array, tokenizer_text(), m)))
+    end
+    """
+    try
+        wasm = Whisk.build(joinpath(@__DIR__, "tokenizer.jl"), work; warmup,
+                           exports = ["tokenizer_load", "tokenizer_prompt", "tokenizer_ids", "tokenizer_decode",
+                                      "tokenizer_text", "malloc", "free"])
+        write(joinpath(dir, "tokenizer.wasm.gz"), gzip(read(wasm)))
+        cp(joinpath(work, "whisk.mjs"), joinpath(dir, "whisk.mjs"); force = true)
+    finally
+        rm(work; recursive = true)
+    end
+    return dir
+end
+
+"""
+    build(output; selected = nothing, data...)
+
+Export the demos with ids in `selected` (all by default) to the folder `output` and write
+the page for all demos exported there. Serve `output` over HTTP and open it in a browser
+with WebGPU. `data` names what the demos that need data from elsewhere read, as keywords
+of [`demos`](@ref): `sam2_export`, `breeze_volume`, `maelstrom_frame`, `maelstrom_chop`
+and `bonsai_files`.
+"""
+function build(output; selected = nothing, data...)
+    root = mkpath(abspath(output))
+    available = demos(; data...)
+    selected === nothing && (selected = [spec.demo.id for spec in available])
+    specs = filter(spec -> spec.demo.id in selected, available)
+    length(specs) == length(selected) ||
+        throw(ArgumentError("Unknown demo in $selected; the demos are $(join((s.demo.id for s in available), ", "))"))
+    any(spec -> spec.demo.kind == "text", specs) && export_tokenizer(root, joinpath(qwen_checkpoint(), "tokenizer.json"))
+    foreach(spec -> export_demo(root, spec), specs)
+    return export_page(root, [spec.demo for spec in available if isfile(joinpath(root, spec.demo.id, "graph.json"))])
+end
+
+"""
+    pack(root, dest)
+
+Pack the site at `root` for the Pages workflow to `dest`: a tarball per demo folder, and
+`site.tar` with what they share (`graph.js`, its executor, the tokenizer and `demos.json`).
+A demo whose data files are served from elsewhere (its `files` option) is packed without them.
+Their SHA-256 sums go to `site.sha256` next to this file; the workflow checks the release
+assets against it and writes the page around them (see `page.jl`).
+"""
+function pack(root, dest)
+    mkpath(dest)
+    cards = JSON3.read(read(joinpath(root, "demos.json")))
+    shared = filter(in(("graph.js", "executor.js", "demos.json", "tokenizer")), readdir(root))
+    elsewhere = [joinpath(root, String(c.id), "data") for c in cards if haskey(c.options, :files)]
+    sums = String[]
+    for (name, entries) in [[String(c.id) => [String(c.id)] for c in cards]; "site" => shared]
+        tarball = joinpath(dest, name * ".tar")
+        keep = [joinpath(root, e) for e in entries]
+        within(path, dir) = path == dir || startswith(path, dir * "/")
+        Tar.create(path -> any(k -> within(path, k), keep) && !any(d -> within(path, d), elsewhere), root, tarball)
+        push!(sums, bytes2hex(open(sha256, tarball)) * "  " * basename(tarball))
+    end
+    write(joinpath(@__DIR__, "site.sha256"), join(sums, "\n") * "\n")
+    return dest
+end
+
+"""
+    main(args)
+
+The command line: `build.jl [--sam2-export DIR] [--breeze-volume FILE] [--maelstrom-frame DIR
+--maelstrom-chop FILE] [--bonsai-files URL] OUTPUT [DEMO...]` (see [`build`](@ref)).
+"""
 function main(args)
-    sam2_export = nothing
-    gltf_scenes = nothing
-    blackhole_film = nothing
-    blackhole_snapshot = nothing
-    breeze_volume = nothing
-    maelstrom_frame = nothing
-    maelstrom_chop = nothing
-    qwen_checkpoint = nothing
-    bonsai = false
-    weights_url = nothing
+    data = Dict{Symbol, String}()
     while !isempty(args) && startswith(first(args), "--")
-        flag = popfirst!(args)
-        if flag == "--bonsai"
-            bonsai = true
-            continue
-        end
-        isempty(args) && error("Missing directory for $flag")
-        if flag == "--sam2-export"
-            sam2_export = popfirst!(args)
-        elseif flag == "--gltf-scenes"
-            gltf_scenes = popfirst!(args)
-        elseif flag == "--blackhole-film"
-            blackhole_film = popfirst!(args)
-        elseif flag == "--blackhole-snapshot"
-            blackhole_snapshot = popfirst!(args)
-        elseif flag == "--breeze-volume"
-            breeze_volume = popfirst!(args)
-        elseif flag == "--maelstrom-frame"
-            maelstrom_frame = popfirst!(args)
-        elseif flag == "--maelstrom-chop"
-            maelstrom_chop = popfirst!(args)
-        elseif flag == "--qwen-checkpoint"
-            qwen_checkpoint = popfirst!(args)
-        elseif flag == "--weights-url"
-            weights_url = popfirst!(args)
-        else
-            error("Unknown option $flag")
-        end
+        data[Symbol(replace(popfirst!(args)[3:end], "-" => "_"))] = popfirst!(args)
     end
-    isempty(args) && error("Usage: julia --project=. DemoApp/web/build.jl [OPTIONS] OUTPUT [DEMO...]")
+    isempty(args) && error("Usage: julia --project=. DemoApp/web/build.jl [--sam2-export DIR] [--breeze-volume FILE] [--maelstrom-frame DIR --maelstrom-chop FILE] [--bonsai-files URL] OUTPUT [DEMO...]")
     output = popfirst!(args)
-    build(output; selected=isempty(args) ? nothing : args, sam2_export, gltf_scenes,
-          blackhole_film, blackhole_snapshot, breeze_volume, maelstrom_frame, maelstrom_chop,
-          qwen_checkpoint, bonsai, weights_url)
+    return build(output; selected = isempty(args) ? nothing : args, data...)
 end
-
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__

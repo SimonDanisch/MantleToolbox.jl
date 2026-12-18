@@ -39,7 +39,7 @@ function gltf_studio(device, path)
     asset, transform = gltf_preview_asset(path)
     world = Hikari.Scene(; backend=device, hw_accel=false)
     push!(world, StudioLogo.cove(), Hikari.Principled(; base_color=(0.17, 0.16, 0.15), roughness=0.45))
-    StudioLogo.light_panels!(world)
+    StudioLogo.light_panels!((mesh, material) -> push!(world, mesh, material))
     key = StudioLogo.panel((-3.2, -5, 4.6), (4, 0, 0), (0, 0, 4))
     push!(world, key, Hikari.Emission(; color=(1, 0.95, 0.88), strength=18f0, two_sided=true);
           visibility=Hikari.Visibility(; camera=false))
@@ -49,12 +49,4 @@ function gltf_studio(device, path)
                            nothing, transform, nothing)
     Hikari.sync!(world)
     return world
-end
-
-function gltf_demo(preset, source_dir)
-    path = joinpath(source_dir, preset.model * ".glb")
-    isfile(path) || throw(ArgumentError("Missing GLB scene: $path"))
-    run = (c, device) -> hikari(c, device; scene_builder=d -> gltf_studio(d, path),
-                                eye=Point3f(preset.eye), target=Point3f(preset.target))
-    return (; id=preset.id, memory=576<<20, run)
 end

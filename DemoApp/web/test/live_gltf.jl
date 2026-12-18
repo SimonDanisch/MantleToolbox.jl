@@ -61,7 +61,7 @@ function smoke_live_gltf(paths; port=9348)
             png = evaluate("globalThis.uploadScreenshot")
             pixels = PNGFiles.load(IOBuffer(base64decode(png)))
             @assert length(Set(pixels)) > 64 "Expected a visible render of $path"
-            evaluate("document.querySelector('button').click(); true")
+            evaluate("Array.from(document.querySelectorAll('button')).find(button => button.textContent === 'Stop').click(); true")
             @assert timedwait(() -> ready() && status() == "Stopped", 25; pollint=0.2) == :ok status()
             @assert evaluate("document.querySelector('main canvas') === null")
             println("Uploaded, rendered, and stopped ", basename(path))

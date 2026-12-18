@@ -19,7 +19,6 @@ p { color: #b6beb3; margin: .4rem 0 0; }
 .demo { background: #191c1b; border: 1px solid #333734; border-radius: 1rem; padding: 1.15rem; }
 .image { margin: 1rem 0; border-radius: .5rem; background: #0c0e0e; overflow: hidden; display: grid; place-items: center; }
 .image img, .image canvas { display: block; width: 100%; height: auto; max-height: 36rem; object-fit: contain; }
-.hikari-image { aspect-ratio: 1; }
 .camera-active { cursor: grab; touch-action: none; user-select: none; }
 .camera-dragging { cursor: grabbing; }
 .camera-help { font-size: .9rem; }
@@ -28,11 +27,12 @@ p { color: #b6beb3; margin: .4rem 0 0; }
 .text-demo textarea { box-sizing: border-box; width: 100%; font: inherit; }
 .text-demo textarea { display: block; margin-top: .35rem; padding: .5rem; resize: vertical; }
 .text-demo [data-text-output] { margin-top: 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.text-demo [data-sample] { color: #8a9188; }
 .text-demo [data-text-output] pre { padding: .75rem; background: #141716; border-radius: .4rem; overflow: auto; }
 .text-demo [data-docs-sources] details { margin-top: 1rem; }
 .text-demo [data-docs-sources] li p { white-space: pre-wrap; overflow-wrap: anywhere; }
-.segmentation { position: relative; }
-.segmentation canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.segment { position: relative; }
+.segment canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .point-select { cursor: crosshair; }
 .controls select { font: inherit; color: inherit; background: #191c1b; }
 [data-model-source] { font-size: .86rem; color: #b6beb3; }

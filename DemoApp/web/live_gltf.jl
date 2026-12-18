@@ -1,6 +1,6 @@
 module LiveGLTF
 
-using Bonito, GeometryBasics, Hikari, JSON3, Mantle, PNGFiles
+using Bonito, GeometryBasics, Hikari, JSON3, Mantle, OIDNRunner, PNGFiles
 using FileIO: load
 
 include("hikari_studio.jl")
@@ -54,13 +54,28 @@ function upload_scene(bytes, size)
     return world
 end
 
-function app(; size=(512, 512), memory=576 << 20)
-    return Bonito.App(; title="Hikari GLB viewer") do session
+function studio_scene(size)
+    world = Makie.Scene(; size, lights=Makie.AbstractLight[])
+    StudioLogo.populate!() do mesh, material
+        Makie.mesh!(world, mesh; material)
+    end
+    Makie.cam3d!(world)
+    camera = Makie.cameracontrols(world)
+    camera.fov[] = 30
+    Makie.update_cam!(world, camera, Vec3f(0, -12, 5.5), Vec3f(0, 0, 0.9), Vec3f(0, 0, 1))
+    return world
+end
+
+studio_device_options() = (; max_canvas_scale=1, portable_compute=true)
+
+function app(; size=(512, 512))
+    return Bonito.App(; title="Hikari WebGPU viewer") do session
         D = Bonito.DOM
         busy = Bonito.Observable(false)
-        status = Bonito.Observable("Choose a self-contained GLB file up to 32 MiB.")
+        status = Bonito.Observable("")
         upload = Bonito.Observable(UInt8[])
         stop = Bonito.Observable(false)
+        studio = Bonito.Button("Render studio"; disabled=busy)
         mount = D.div(; style="width:100%; overflow:hidden")
         canvas_title = "Hikari GLB " * session.id
         input = D.input(; type="file", accept=".glb,model/gltf-binary", disabled=busy,
@@ -88,7 +103,7 @@ function app(; size=(512, 512), memory=576 << 20)
         Bonito.on(session.on_close) do _
             stop[] = true
         end
-        Bonito.on(session, upload) do bytes
+        function start_render(scene; options=studio_device_options())
             busy[] && return
             busy[] = true
             stop[] = false
@@ -96,15 +111,15 @@ function app(; size=(512, 512), memory=576 << 20)
             errormonitor(@async begin
                 screen = device = nothing
                 try
-                    status[] = "Importing GLB…"
-                    world = upload_scene(bytes, size)
+                    status[] = "Preparing scene…"
+                    world = scene()
                     stop[] && return
                     status[] = "Building WebGPU pipelines…"
-                    device = Mantle.webgpudevice(session; memory, max_heap_size=128 << 20,
-                                                max_canvas_scale=1, portable_compute=true)
+                    device = Mantle.webgpudevice(session; options...)
                     stop[] && return
                     screen = RayMakie.Screen(world; device, visible=true, samples=1, accumulate=true,
-                                             hw_accel=false, rasterize=false, denoise=true, title=canvas_title)
+                                             hw_accel=false, rasterize=false, denoise=true,
+                                             denoise_config=OIDNRunner.hikari_denoiser(), title=canvas_title)
                     display(screen, world)
                     shown = Bonito.wait_for(; timeout=240) do
                         isopen(session) && !stop[] || return :closed
@@ -134,9 +149,9 @@ function app(; size=(512, 512), memory=576 << 20)
                     end
                 catch error
                     if isopen(session) && !stop[]
-                        status[] = error isa ArgumentError ? error.msg : "Hikari could not render this GLB."
+                        status[] = error isa ArgumentError ? error.msg : "Hikari could not render this scene."
                         if !(error isa ArgumentError)
-                            @error "Live GLB render failed" exception=(error, catch_backtrace())
+                            @error "Live Hikari render failed" exception=(error, catch_backtrace())
                         end
                     end
                 finally
@@ -155,9 +170,15 @@ function app(; size=(512, 512), memory=576 << 20)
                 end
             end)
         end
+        Bonito.on(session, studio.value) do _
+            start_render(() -> studio_scene(size))
+        end
+        Bonito.on(session, upload) do bytes
+            start_render(() -> upload_scene(bytes, size))
+        end
         return D.main(
-            D.h1("Hikari GLB viewer"),
-            D.p("Open a model in the live Julia renderer."),
+            D.h1("Hikari WebGPU viewer"),
+            studio,
             D.label("GLB model ", input),
             stop_button,
             D.p(status; role="status"),

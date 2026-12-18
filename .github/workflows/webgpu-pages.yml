@@ -26,29 +26,19 @@ jobs:
       - uses: julia-actions/setup-julia@v3
         with:
           version: '1.12'
-      - name: Download and verify the GPU captures
+      - name: Download and verify the exported graphs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mapfile -t assets < <(awk 'NF {print $2}' DemoApp/web/capture.sha256)
+          mapfile -t assets < <(awk 'NF {print $2}' DemoApp/web/site.sha256)
           for asset in "${assets[@]}"; do
-            gh release download assets-v1 --repo "$GITHUB_REPOSITORY" --pattern "$asset"
+            gh release download assets-v2 --repo "$GITHUB_REPOSITORY" --pattern "$asset"
           done
-          sha256sum --check DemoApp/web/capture.sha256
+          sha256sum --check DemoApp/web/site.sha256
           mkdir "$RUNNER_TEMP/site"
           for asset in "${assets[@]}"; do
-            tar -xzf "$asset" -C "$RUNNER_TEMP/site"
+            tar -xf "$asset" -C "$RUNNER_TEMP/site"
           done
-      - name: Install the Mantle WebGPU executor
-        env:
-          MANTLE_REVISION: 3e76eef961a2cf3bdf7515223d2003880343a2c0
-          EXECUTOR_SHA256: 276c9f66088000afdff390149cb631a8b1bc3260b9c2adc9fea67945597686ba
-        run: |
-          executor="$RUNNER_TEMP/site/mantle-executor.js"
-          curl --fail --silent --show-error --retry 3 \
-            "https://raw.githubusercontent.com/SimonDanisch/Mantle.jl/$MANTLE_REVISION/Mantle/ext/MantleWebGPUExt/executor.js" \
-            --output "$executor"
-          printf '%s  %s\n' "$EXECUTOR_SHA256" "$executor" | sha256sum --check
       - name: Build the static Bonito page
         env:
           JULIA_PKG_PRECOMPILE_AUTO: '0'
@@ -56,9 +46,9 @@ jobs:
           julia --startup-file=no --project=. -e 'using Pkg; Pkg.instantiate(; allow_autoprecomp=false)'
           julia --startup-file=no --project=. DemoApp/web/page.jl "$RUNNER_TEMP/site"
           node --input-type=module --check < DemoApp/web/player.js
-          node --input-type=module --check < DemoApp/web/qwen-tokenizer.js
-          node --input-type=module --check < DemoApp/web/flux-demo.js
-          node --input-type=module --check < "$RUNNER_TEMP/site/mantle-executor.js"
+          node --input-type=module --check < "$RUNNER_TEMP/site/graph.js"
+          node --input-type=module --check < "$RUNNER_TEMP/site/executor.js"
+          node --input-type=module --check < "$RUNNER_TEMP/site/tokenizer/whisk.mjs"
       - uses: actions/upload-pages-artifact@v4
         with:
           path: ${{ runner.temp }}/site
