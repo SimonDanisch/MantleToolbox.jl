@@ -42,7 +42,7 @@ const KA = KernelAbstractions
 # a path that resolves to somewhere nonexistent makes the guarded testset report
 # `Total 0` rather than skip visibly, and both a fixed `../../../../gen` and a
 # walk up looking for one did exactly that, differently on every machine.
-const HAVE_SAM2 = true   # bound in DNNKernels/Artifacts.toml
+const HAVE_SAM2 = true   # bound in test/Artifacts.toml
 
 # The backend the semantic half folds on. See the docstring: it has to be one
 # that can compile a macro-free kernel, which the CPU cannot.

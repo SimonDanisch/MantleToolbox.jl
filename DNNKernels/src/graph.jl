@@ -265,10 +265,13 @@ end
 # reused. Process-wide rather than per-graph because the key IS the text: two
 # graphs spelling a shape the same way want the same tree.
 const SHAPE_EXPRS = Dict{String,Any}()
+const SHAPE_EXPRS_LOCK = ReentrantLock()
 
 function evalexpr(e::AbstractString, dims)
-    ex = get!(SHAPE_EXPRS, String(e)) do
-        Meta.parse(e)
+    ex = @lock SHAPE_EXPRS_LOCK begin
+        get!(SHAPE_EXPRS, String(e)) do
+            Meta.parse(e)
+        end
     end
     evalexpr(ex, dims)
 end

@@ -7,7 +7,7 @@ synthetic one does not exercise a fold or a plan the way a 400-op encoder does.
 Test files were importing runner packages to get one, which
 made the kernel library's suite unrunnable without a model package installed.
 
-`DNNKernels/Artifacts.toml` binds the same two artifacts the runners bind. They
+`DNNKernels/test/Artifacts.toml` binds the same artifacts the runners bind. They
 are content-addressed, so identical `git-tree-sha1`s resolve to one directory in
 `~/.julia/artifacts` — a binding, not a download.
 

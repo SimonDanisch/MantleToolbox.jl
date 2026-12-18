@@ -534,9 +534,12 @@ function finishartifact(name::AbstractString, pkg::AbstractString, hash,
     sha = archive_artifact(hash, tarball)
 
     toml = joinpath(JV, pkg, "Artifacts.toml")
-    bind_artifact!(toml, name, hash;
-                   download_info = [(repo_url(tag, name), sha)],
-                   lazy = true, force = true)
+    download = [(repo_url(tag, name), sha)]
+    bind_artifact!(toml, name, hash; download_info=download, lazy=true, force=true)
+    fixtures = joinpath(JV, "DNNKernels", "test", "Artifacts.toml")
+    if artifact_hash(name, fixtures) !== nothing
+        bind_artifact!(fixtures, name, hash; download_info=download, lazy=true, force=true)
+    end
 
     bytes = filesize(tarball)
     @printf("%-14s %7.1f MiB  tree %s%s\n", name, bytes / 2^20, string(hash)[1:12],

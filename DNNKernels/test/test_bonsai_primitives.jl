@@ -73,6 +73,18 @@ end
         @test f.metadata["test.name"] == "bonsai"
         @test f["x"].dims == (4,)
         @test collect(gguftensor(f, "x")) == Float32[1,2,3,4]
+        bytes = read(path)
+        split = Int(f.data_offset) + 6
+        first_part, second_part = path * ".1", path * ".2"
+        try
+            write(first_part, view(bytes, 1:split))
+            write(second_part, view(bytes, split + 1:length(bytes)))
+            segmented = readgguf(DNNKernels.GGUFSplit((first_part, second_part)))
+            @test collect(gguftensor(segmented, "x")) == collect(gguftensor(f, "x"))
+        finally
+            rm(first_part; force=true)
+            rm(second_part; force=true)
+        end
     end
 end
 

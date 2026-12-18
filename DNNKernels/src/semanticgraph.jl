@@ -23,9 +23,17 @@ mutable struct SemanticGraph
     roots::Dict{String,Any}
     emitted::Bool
 end
-SemanticGraph(dev::M.Device;name="handwritten_neural") = SemanticGraph(dev,M.Graph(dev),name,
+"""
+    SemanticGraph(dev; name)
+    SemanticGraph(graph::Mantle.Graph; name)
+
+A semantic graph that emits into a new Mantle graph on `dev`, or into `graph`
+after the passes declared there so far (inside a `repeat!` body, for instance).
+"""
+SemanticGraph(g::M.Graph;name="handwritten_neural") = SemanticGraph(g.dev,g,name,
     Dict{String,Buffer}(),String[],Op[],Dict{String,Any}(),IdDict{Any,String}(),
     IdDict{Any,String}(),Dict{String,Any}(),Dict{String,Any}(),false)
+SemanticGraph(dev::M.Device;name="handwritten_neural") = SemanticGraph(M.Graph(dev);name)
 
 M.Transient.Buffer(g::SemanticGraph,T::Type,dims)=M.Transient.Buffer(g.mantle,T,dims)
 

@@ -110,7 +110,12 @@ function toback(backend, a::AbstractArray)
     # `GC.@preserve`, because `uploadsource` may hand back a wrapper that
     # points INTO `a` without referencing it, and `a` is dead to the compiler
     # the moment that call returns.
-    GC.@preserve a copyto!(d, uploadsource(a))
+    try
+        GC.@preserve a copyto!(d, uploadsource(a))
+    catch
+        M.free!(b)
+        rethrow()
+    end
     b
 end
 
@@ -529,55 +534,61 @@ function buildmodel(graphs, host, dev, stats, thost; memevery=5, memframes=5, to
     policy = quantpolicy(quantize)
     qk = policy === nothing ? Set{String}() : quantkeys(graphs)
     cache = policy === nothing || quantcache === nothing ? nothing : QuantCache(quantcache, policy.name)
-    let ks = collect(keys(host)), n = 0, nq = 0, nc = 0
-        for k in ks
-            # From the cache, the float weight is never read: its pages stay on
-            # disk, and the host never sees them.
-            if cache !== nothing && k in qk &&
-               iscached(cache, k, size(host[k]), quantkind(policy.pick(k, size(host[k])), size(host[k])))
-                weights[k] = cacheload(backend, cache, k)
-                nq += 1
-                nc += 1
+    try
+        let ks = collect(keys(host)), n = 0, nq = 0, nc = 0
+            for k in ks
+                # From the cache, the float weight is never read: its pages stay on
+                # disk, and the host never sees them.
+                if cache !== nothing && k in qk &&
+                   iscached(cache, k, size(host[k]), quantkind(policy.pick(k, size(host[k])), size(host[k])))
+                    weights[k] = cacheload(backend, cache, k)
+                    nq += 1
+                    nc += 1
+                    delete!(host, k)
+                    n += 1
+                    continue
+                end
+                d = toback(backend, host[k])
+                # Quantise ON THE DEVICE, from the copy that just landed, and drop
+                # the float immediately: the host never sees 33.5 G elements and the
+                # peak is one weight above the int8 total rather than both sets.
+                if k in qk && ndims(d) == 2 && eltype(d) <: AbstractFloat
+                    weights[k] = quantizeweight(backend, d, policy.pick(k, size(d)))
+                    cache === nothing || cachestore!(cache, k, size(d), weights[k])
+                    nq += 1
+                else
+                    weights[k] = d
+                end
+                d = nothing
                 delete!(host, k)
                 n += 1
-                continue
+                # FULL, not `GC.gc(false)`. A checkpoint's tensors are read and
+                # converted before the first one is uploaded, so by the time this
+                # loop runs they have survived several collections and are all in
+                # the OLD generation, which an incremental pass does not visit. The
+                # incremental call was therefore free and did nothing: measured on
+                # Qwen-Image 2.1's denoiser, `gc_live_bytes` came out of this loop
+                # at 7.1 GB and one `GC.gc(true)` afterwards took it to 176 MB.
+                #
+                # Every 32 and not every tensor because a full collection walks the
+                # whole heap: at 298 tensors that is nine of them, and the load goes
+                # from 2.4 s to 2.7 s for 6.9 GB of peak that is no longer paid.
+                if cooperative_upload
+                    yield()
+                else
+                    n % 32 == 0 && GC.gc(true)
+                end
             end
-            d = toback(backend, host[k])
-            # Quantise ON THE DEVICE, from the copy that just landed, and drop
-            # the float immediately: the host never sees 33.5 G elements and the
-            # peak is one weight above the int8 total rather than both sets.
-            if k in qk && ndims(d) == 2 && eltype(d) <: AbstractFloat
-                weights[k] = quantizeweight(backend, d, policy.pick(k, size(d)))
-                cache === nothing || cachestore!(cache, k, size(d), weights[k])
-                nq += 1
-            else
-                weights[k] = d
-            end
-            d = nothing
-            delete!(host, k)
-            n += 1
-            # FULL, not `GC.gc(false)`. A checkpoint's tensors are read and
-            # converted before the first one is uploaded, so by the time this
-            # loop runs they have survived several collections and are all in
-            # the OLD generation, which an incremental pass does not visit. The
-            # incremental call was therefore free and did nothing: measured on
-            # Qwen-Image 2.1's denoiser, `gc_live_bytes` came out of this loop
-            # at 7.1 GB and one `GC.gc(true)` afterwards took it to 176 MB.
-            #
-            # Every 32 and not every tensor because a full collection walks the
-            # whole heap: at 298 tensors that is nine of them, and the load goes
-            # from 2.4 s to 2.7 s for 6.9 GB of peak that is no longer paid.
-            if cooperative_upload
-                yield()
-            else
-                n % 32 == 0 && GC.gc(true)
-            end
+            empty!(host)
+            cooperative_upload || GC.gc(true)
+            cache === nothing || closecache!(cache)
+            policy === nothing || @info "Model: $nq of $(length(ks)) weights quantized ($(policy.name))" *
+                                      (cache === nothing ? "" : ", $nc of them read from $(cache.dir)")
         end
-        empty!(host)
-        cooperative_upload || GC.gc(true)
-        cache === nothing || closecache!(cache)
-        policy === nothing || @info "Model: $nq of $(length(ks)) weights quantized ($(policy.name))" *
-                                  (cache === nothing ? "" : ", $nc of them read from $(cache.dir)")
+    catch
+        releaseweights!(weights)
+        trimpool!(dev)
+        rethrow()
     end
     tupload = (time_ns() - t0) / 1e9
     # The one pass that has to *run* the ops it folds, so it comes after the
@@ -1072,32 +1083,25 @@ function planfor(dev, g::Graph, weights::AbstractDict, dims;
                  noise::NoiseSource = RandomNoise(),
                  profile::Bool = false, before = nothing, after = nothing)
     resident = residentweights(dev, g, weights)
-    mantlegraph, emitctx = emitgraph(dev, g, resident, dims; noise, before, after)
-    plan = Mantle.Plan(mantlegraph; profile)
-    Mantle.record!(plan)
-    ins  = Tuple(Mantle.storage(emitctx.res[id]) for id in g.inputs)
-    outs = Tuple(Mantle.storage(emitctx.res[id]) for id in g.outputs)
-    # Handed over, not copied: the plan owns them from here and the context is
-    # emptied so a later `freeowned!(emitctx)` cannot retire them a second time.
-    owned = copy(emitctx.owned)
-    empty!(emitctx.owned)
-    # …and the WEIGHT uploads, which nothing else was returning. `emitctx.owned`
-    # holds what the emit allocated; `residentweights` allocated separately and
-    # handed the arrays to the graph, so they were reachable from the plan and
-    # owned by nobody. Measured on Qwen-Image's text encoder: `release!` gave
-    # back 440 MiB of 7.5 GB and the ledger did not move, so the denoiser loaded
-    # on top of a conditioner that was supposed to be gone.
-    #
-    # Only what WE uploaded. `toback` returns its argument unchanged when it is
-    # already on this backend, so an entry that is the SAME OBJECT as the host
-    # weight belongs to the caller's dict and freeing it would pull a model's
-    # weights out from under it. Identity is the whole test, and it is `toback`'s
-    # own documented contract.
-    for (k, v) in resident
-        v === get(weights, k, nothing) || push!(owned, v)
+    # Already-resident weights belong to the caller's model.
+    uploads = Any[v for (k, v) in resident if v !== get(weights, k, nothing)]
+    emitctx = plan = nothing
+    try
+        mantlegraph, emitctx = emitgraph(dev, g, resident, dims; noise, before, after)
+        plan = Mantle.Plan(mantlegraph; profile)
+        Mantle.record!(plan)
+        ins = Tuple(Mantle.storage(emitctx.res[id]) for id in g.inputs)
+        outs = Tuple(Mantle.storage(emitctx.res[id]) for id in g.outputs)
+        recorded = RecordedPlan(plan, ins, outs, vcat(emitctx.owned, uploads),
+                                before !== nothing || after !== nothing)
+        empty!(emitctx.owned)
+        return recorded
+    catch
+        plan === nothing || Mantle.free!(plan)
+        emitctx === nothing || freeowned!(emitctx)
+        foreach(releasedevice!, uploads)
+        rethrow()
     end
-    return RecordedPlan(plan, ins, outs, owned,
-                        before !== nothing || after !== nothing)
 end
 
 """

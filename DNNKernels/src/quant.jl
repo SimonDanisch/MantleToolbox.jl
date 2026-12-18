@@ -179,18 +179,24 @@ function convrotqint8(backend, q::AbstractMatrix{Int8}, scale;
     dev = Mantle.todevice(backend)
     g = Mantle.Graph(dev)
     dq = Mantle.Buffer(dev, q)
-    ds = Mantle.Buffer(dev, Float32.(vec(scale)))
-    MG = cld(M, Q8ROWS)
-    packed = Mantle.Buffer(dev, UInt32, (MG, K))
-    Mantle.dispatch!(g, checkpoint_q8pack_kernel!,
-                     (packed, dq, Int32(K), Int32(M), Int32(MG), Val(Q8PACK_WORDS)),
-                     (K, cld(MG, Q8PACK_WORDS)); group = (256, 1),
-                     name = "checkpoint_q8pack")
-    runonce!(g)
-    # The int8 source is consumed by the pack and nothing reads it again.
-    # `free!` retires rather than destroys, so this does not have to wait.
-    Mantle.free!(dq)
-    ConvRotQInt8Matrix(packed, ds, M, Int(group_size))
+    ds = packed = nothing
+    try
+        ds = Mantle.Buffer(dev, Float32.(vec(scale)))
+        MG = cld(M, Q8ROWS)
+        packed = Mantle.Buffer(dev, UInt32, (MG, K))
+        Mantle.dispatch!(g, checkpoint_q8pack_kernel!,
+                         (packed, dq, Int32(K), Int32(M), Int32(MG), Val(Q8PACK_WORDS)),
+                         (K, cld(MG, Q8PACK_WORDS)); group = (256, 1),
+                         name = "checkpoint_q8pack")
+        runonce!(g)
+        return ConvRotQInt8Matrix(packed, ds, M, Int(group_size))
+    catch
+        packed === nothing || Mantle.free!(packed)
+        ds === nothing || Mantle.free!(ds)
+        rethrow()
+    finally
+        Mantle.free!(dq)
+    end
 end
 
 toback(backend, A::ConvRotQInt8HostMatrix) =

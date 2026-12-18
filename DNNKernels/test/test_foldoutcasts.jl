@@ -25,7 +25,7 @@ const DK = DNNKernels
 # Walking up the filesystem for a `gen/` tree is what makes BOTH testsets here
 # report `Total 0` and read as green when the walk misses: 4172 assertions that
 # were not running.
-const HAVE_SAM2 = true   # bound in DNNKernels/Artifacts.toml
+const HAVE_SAM2 = true   # bound in test/Artifacts.toml
 
 @testset "foldoutcasts" begin
     if !HAVE_SAM2
