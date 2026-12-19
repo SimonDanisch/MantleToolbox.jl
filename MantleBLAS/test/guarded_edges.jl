@@ -449,7 +449,8 @@ apart, so a block's last two K values and a residue's last lie past 4 GiB), copi
 run only where the device takes the largest operand in one allocation and has room for all
 three, a capability like any other. Sampled rows of the first, a middle and the last row block
 are checked against exact sums, after the launch with the host's offsets and after `gemm!`'s
-own choice.
+own choice. A device whose address arithmetic is 32-bit (`address_index`, Metal's) refuses
+the plan instead.
 """
 function past_4gib(d)
     caps = Mantle.caps(d)
@@ -465,24 +466,32 @@ function past_4gib(d)
         bytes = 4 .* (M * K, K * N, M * N)
         room = fits(plan, caps) && Mantle.maxalloc(d) >= maximum(bytes) &&
             Mantle.capacity(d) >= sum(bytes) + (1 << 30)
+        addressable = maximum(bytes) <= typemax(caps.address_index)
         @testset "a guarded $(M)x$(N)x$K product past 4 GiB $(typeof(d))" begin
             if room
                 A = KI.allocate(d, Float32, (M, K)); fill_pattern!(d, A)
                 bh = [pattern(k, j) for k in 0:K-1, j in 0:N-1]
                 B = KI.allocate(d, Float32, (K, N)); copyto!(B, bh)
                 C = KI.allocate(d, Float32, (M, N)); fill_pattern!(d, C)
-                rows = (0:BM+2, M÷2:M÷2+2, M-BM-3:M-1)
-                want(r, β) = [Float32(sum(Float64(pattern(i, k)) * bh[k+1, j+1] for k in 0:K-1) + β * pattern(i, j))
-                              for i in r, j in 0:N-1]
-                l = MB.launch(plan, C, A, B; β=0.5f0, static=false)
-                @test typeof(l.kern).parameters[end] === offsets
-                # A register tile's A copies run along M: whole 16-byte vectors where M is a multiple of four.
-                @test l.args[9] === Val(M % 4 == 0)
-                MB.launch!(d, (l,)); KI.synchronize(d)
-                foreach(r -> @test(sampled(C, r) == want(r, 0.5f0)), rows)
-                MB.gemm!(C, A, B); KI.synchronize(d)
-                foreach(r -> @test(sampled(C, r) == want(r, 0f0)), rows)
-                foreach(KI.unsafe_free!, (A, B, C))
+                try
+                    if addressable
+                        rows = (0:BM+2, M÷2:M÷2+2, M-BM-3:M-1)
+                        want(r, β) = [Float32(sum(Float64(pattern(i, k)) * bh[k+1, j+1] for k in 0:K-1) + β * pattern(i, j))
+                                      for i in r, j in 0:N-1]
+                        l = MB.launch(plan, C, A, B; β=0.5f0, static=false)
+                        @test typeof(l.kern).parameters[end] === offsets
+                        # A register tile's A copies run along M: whole 16-byte vectors where M is a multiple of four.
+                        @test l.args[9] === Val(M % 4 == 0)
+                        MB.launch!(d, (l,)); KI.synchronize(d)
+                        foreach(r -> @test(sampled(C, r) == want(r, 0.5f0)), rows)
+                        MB.gemm!(C, A, B); KI.synchronize(d)
+                        foreach(r -> @test(sampled(C, r) == want(r, 0f0)), rows)
+                    else
+                        @test_throws MB.UnsupportedPlan MB.launch(plan, C, A, B; β=0.5f0, static=false)
+                    end
+                finally
+                    foreach(KI.unsafe_free!, (A, B, C))
+                end
             else
                 @test_skip room
             end
