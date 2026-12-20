@@ -431,10 +431,20 @@ differently, and the numbers above are the NVIDIA baseline to compare against.
 # that prediction down before the sweep ran, so this kills it rather than
 # confirming it; what the pad really buys here is unexplained and the numbers are
 # the only reason for these values.
+#
+# The `4`/`1` that table picked are not valid Vulkan: a cooperative-matrix load or
+# store stride must be a multiple of 16 bytes (VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986),
+# so `epad` is a multiple of 8 halves and `rpad` of 4 floats, and Lava refuses the
+# rest. Re-measured with the same sweep on the 8060S, same shape (ms):
+#
+#     epad\rpad     0       4       8
+#     0           9.649   7.238   7.293
+#     8           8.413   6.542   6.546
+#     16         10.687   9.238   8.893
 @inline narrowcoopmat(caps::M.DeviceCaps) = caps.subgroup > caps.coopmatsubgroup
 @inline flashepad(caps::M.DeviceCaps, EP) =
-    narrowcoopmat(caps) ? 4 : EP % 32 == 0 ? 8 : 0
-@inline flashrpad(caps::M.DeviceCaps, BR) = narrowcoopmat(caps) ? 1 : 0
+    narrowcoopmat(caps) ? 8 : EP % 32 == 0 ? 8 : 0
+@inline flashrpad(caps::M.DeviceCaps, BR) = narrowcoopmat(caps) ? 4 : 0
 
 """
 Whether a `(BR, BC)` tiling is one the cooperative-matrix kernel can run **on this
