@@ -590,6 +590,19 @@ const FIXTURES = Dict(
     # artifact and `sam2-large` have to be rebound together or the node-by-node
     # pass reports a dtype difference as a bug.
     "sam2-large-refs" => ("SAM2Runner", "sam2-large", ["refs.safetensors"]),
+    # PyTorch on the shipped weights, copied out of the export runs that made the
+    # model artifacts (their weights are byte-identical to the shipped ones).
+    "uvdoc-refs" => ("UVDocRunner", "uvdoc-refs", ["reference.safetensors", "provenance.json"]),
+    "ppocr-refs" => ("PPOCRRunner", "ppocr-refs",
+        ["ppocrv6_det.safetensors", "ppocrv6_rec.safetensors", "ppocr_docori.safetensors"]),
+    "ppdoclayoutv3-refs" => ("PPDocLayoutRunner", "ppdoclayoutv3-refs",
+        ["reference.safetensors", "provenance.json"]),
+    # `reference_apply` is upstream's CUDA trilinear kernel grading an image with the LUT.
+    "neurallut-refs" => ("NeuralLUTRunner", "neurallut-refs",
+        ["reference.safetensors", "reference_apply.safetensors"]),
+    # fp32 PyTorch on fixed frames; the export's precision does not enter.
+    "depthanything-refs" => ("DepthAnythingRunner", "depthanything-refs", ["reference.safetensors"]),
+    "rife-refs" => ("RIFERunner", "rife-refs", ["reference.safetensors"]),
     # Latents from a "transparent background" prompt and diffusers' fp32 alpha for
     # them: what pins that the decoder's matte survives. Written by hand from one
     # generation (prompt, seed and steps are in the file's metadata).

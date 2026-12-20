@@ -30,6 +30,8 @@ export UVDoc, uvdoc, unwarp
 public pageinput!, upload!, unwarp!
 
 modeldir() = artifact"uvdoc"
+# PyTorch's answers on the shipped weights, for the tests only.
+refsdir() = artifact"uvdoc-refs"
 function ready()
     toml = joinpath(@__DIR__, "..", "Artifacts.toml")
     isfile(toml) || return false

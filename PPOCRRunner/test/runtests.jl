@@ -2,58 +2,42 @@ using Test, PPOCRRunner, DNNKernels, ColorTypes
 import PNGFiles
 using PPOCRRunner: detplan, oriplan, recplan, linewidth, REC_WIDTHS
 
-# What the exporter leaves beside the graphs: PyTorch's answers on the inputs it
-# exported with. Not in the artifacts (the people using the runner do not need
-# them), so these checks run where the exports were made and are skipped
-# elsewhere.
-const GEN = let dir = normpath(joinpath(@__DIR__, "..", "..", "gen", "graphs"))
-    isdir(dir) ? dir : normpath(joinpath(@__DIR__, "..", "..", "..", "..", "gen", "graphs"))
-end
-reference(name) = (p = joinpath(GEN, name, "reference.safetensors"); isfile(p) ? readsafetensors(p) : nothing)
+# PyTorch's answers on the inputs the exporter ran, from the `ppocr-refs` artifact.
+reference(name) = readsafetensors(joinpath(PPOCRRunner.refsdir(), name * ".safetensors"))
 
 @testset "PPOCRRunner" begin
-    if !PPOCRRunner.ready()
-        @info "PP-OCRv6 exports not installed; nothing to test"
-        return
-    end
     m = ppocr()
     try
         @testset "against PyTorch" begin
             ref = reference("ppocrv6_det")
-            if ref !== nothing
-                input = only(detplan(m).inputs)
-                copyto!(input, ref["input"])
-                out = Array(first(DNNKernels.call(m.det, "ppocrv6_det", input; dims = (;))))
-                @test maximum(abs.(out .- ref["probability"])) < 5e-3
-            end
+            input = only(detplan(m).inputs)
+            copyto!(input, ref["input"])
+            out = Array(first(DNNKernels.call(m.det, "ppocrv6_det", input; dims = (;))))
+            @test maximum(abs.(out .- ref["probability"])) < 5e-3
             ref = reference("ppocr_docori")
-            if ref !== nothing
-                input = only(oriplan(m).inputs)
-                copyto!(input, ref["input"])
-                out = vec(Array(first(DNNKernels.call(m.ori, "ppocr_docori", input; dims = (;)))))
-                @test maximum(abs.(out .- vec(ref["logits"]))) < 1e-3
-            end
+            input = only(oriplan(m).inputs)
+            copyto!(input, ref["input"])
+            out = vec(Array(first(DNNKernels.call(m.ori, "ppocr_docori", input; dims = (;)))))
+            @test maximum(abs.(out .- vec(ref["logits"]))) < 1e-3
             ref = reference("ppocrv6_rec")
-            if ref !== nothing
-                # A batch of two different lines, so slots that mixed would show.
-                x = ref["input"]
-                W, B = size(x, 1), size(x, 4)
-                input = only(recplan(m, W, B).inputs)
-                copyto!(input, x)
-                best, index = DNNKernels.call(m.rec, "ppocrv6_rec", input; dims = (w = W ÷ 16, b = B))
-                # The index per time step, not just the best value: `max.dim` once
-                # returned the right maxima at the wrong positions.
-                @test Array(index) == ref["index"]
-                @test maximum(abs.(Array(best) .- ref["best"])) < 5e-4
-                # Each slot of the batch as the same line read alone.
-                batched = Array(best)
-                for s in 1:B
-                    one = only(recplan(m, W, 1).inputs)
-                    copyto!(one, x[:, :, :, s:s])
-                    b1, i1 = DNNKernels.call(m.rec, "ppocrv6_rec", one; dims = (w = W ÷ 16, b = 1))
-                    @test Array(i1) == ref["index"][:, s:s]
-                    @test Array(b1) ≈ batched[:, s:s] atol = 1e-4
-                end
+            # A batch of two different lines, so slots that mixed would show.
+            x = ref["input"]
+            W, B = size(x, 1), size(x, 4)
+            input = only(recplan(m, W, B).inputs)
+            copyto!(input, x)
+            best, index = DNNKernels.call(m.rec, "ppocrv6_rec", input; dims = (w = W ÷ 16, b = B))
+            # The index per time step, not just the best value: `max.dim` once
+            # returned the right maxima at the wrong positions.
+            @test Array(index) == ref["index"]
+            @test maximum(abs.(Array(best) .- ref["best"])) < 5e-4
+            # Each slot of the batch as the same line read alone.
+            batched = Array(best)
+            for s in 1:B
+                one = only(recplan(m, W, 1).inputs)
+                copyto!(one, x[:, :, :, s:s])
+                b1, i1 = DNNKernels.call(m.rec, "ppocrv6_rec", one; dims = (w = W ÷ 16, b = 1))
+                @test Array(i1) == ref["index"][:, s:s]
+                @test Array(b1) ≈ batched[:, s:s] atol = 1e-4
             end
         end
 

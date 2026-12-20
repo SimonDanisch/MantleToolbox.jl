@@ -73,6 +73,8 @@ the new content and rewrites `../Artifacts.toml`, so this call resolves to it
 immediately. Uploading is only needed to publish it to anyone else.
 """
 assetdir() = @artifact_str("depthanything")
+# PyTorch's answer on the shipped weights, for the tests only.
+refsdir() = @artifact_str("depthanything-refs")
 
 """
     depthanythinggraph() -> Graph

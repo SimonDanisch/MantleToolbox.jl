@@ -2,41 +2,30 @@ using Test, PPDocLayoutRunner, DNNKernels, ColorTypes
 import PNGFiles
 using PPDocLayoutRunner: plan, orderranks
 
-# What the exporter leaves beside the graph: PyTorch's answers on the page it
-# exported with. Not in the artifact, so this check runs where the export was
-# made and is skipped elsewhere.
-const GEN = let dir = normpath(joinpath(@__DIR__, "..", "..", "gen", "graphs"))
-    isdir(dir) ? dir : normpath(joinpath(@__DIR__, "..", "..", "..", "..", "gen", "graphs"))
-end
-reference() = (p = joinpath(GEN, "ppdoclayoutv3", "reference.safetensors"); isfile(p) ? readsafetensors(p) : nothing)
+# PyTorch's answers on the page the exporter ran, from the `ppdoclayoutv3-refs` artifact.
+reference() = readsafetensors(joinpath(PPDocLayoutRunner.refsdir(), "reference.safetensors"))
 
 sigmoid(x) = 1 / (1 + exp(-x))
 kept(logits) = findall(q -> maximum(sigmoid.(view(logits, :, q))) >= 0.5f0, axes(logits, 2))
 
 @testset "PPDocLayoutRunner" begin
-    if !PPDocLayoutRunner.ready()
-        @info "PP-DocLayoutV3 export not installed; nothing to test"
-        return
-    end
     m = doclayout()
     try
         @testset "against PyTorch" begin
             ref = reference()
-            if ref !== nothing
-                input = only(plan(m).inputs)
-                copyto!(input, ref["input"])
-                logits, boxes, order = Array.(DNNKernels.call(m.model, "ppdoclayoutv3", input; dims = (;)))
-                # The regions kept, their kinds' logits and boxes, and their order.
-                # The low-scoring queries are not compared: among anchors of
-                # near-equal score the encoder's top-k may pick others.
-                keep = kept(logits)
-                @test keep == kept(ref["logits"])
-                @test maximum(abs.(logits[:, keep] .- ref["logits"][:, keep])) < 0.02
-                @test maximum(abs.(boxes[:, keep] .- ref["boxes"][:, keep])) * 800 < 0.5
-                order = dropdims(order; dims = 3)
-                expected = dropdims(ref["order"]; dims = 3)
-                @test sortperm(orderranks(order)[keep]) == sortperm(orderranks(expected)[keep])
-            end
+            input = only(plan(m).inputs)
+            copyto!(input, ref["input"])
+            logits, boxes, order = Array.(DNNKernels.call(m.model, "ppdoclayoutv3", input; dims = (;)))
+            # The regions kept, their kinds' logits and boxes, and their order.
+            # The low-scoring queries are not compared: among anchors of
+            # near-equal score the encoder's top-k may pick others.
+            keep = kept(logits)
+            @test keep == kept(ref["logits"])
+            @test maximum(abs.(logits[:, keep] .- ref["logits"][:, keep])) < 0.02
+            @test maximum(abs.(boxes[:, keep] .- ref["boxes"][:, keep])) * 800 < 0.5
+            order = dropdims(order; dims = 3)
+            expected = dropdims(ref["order"]; dims = 3)
+            @test sortperm(orderranks(order)[keep]) == sortperm(orderranks(expected)[keep])
         end
 
         invoice = permutedims(PNGFiles.load(joinpath(@__DIR__, "invoice.png")))

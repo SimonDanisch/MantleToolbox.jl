@@ -61,6 +61,8 @@ the new content and rewrites `../Artifacts.toml`, so this call resolves to it
 immediately. Uploading is only needed to publish it to anyone else.
 """
 assetdir() = DNNKernels.artifactdir(@__MODULE__, "neurallut")
+# PyTorch's LUT and upstream's CUDA grading on the shipped weights, for the tests only.
+refsdir() = DNNKernels.artifactdir(@__MODULE__, "neurallut-refs")
 
 """
     neurallutgraph() -> Graph

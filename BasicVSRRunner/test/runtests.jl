@@ -33,18 +33,8 @@ end
     @test g !== nothing
     @test length(g.ops) == 2290
 
-    backend = try
-        b = Mantle.Device(); KA.synchronize(b); b
-    catch err
-        # `LavaError` only. A bare `catch` here would eat a typo in this file and
-        # report the skip as a pass, which is how a suite goes green while
-        # testing nothing.
-        err isa Lava.LavaError || rethrow()
-        @info "no working device; skipping the upscale" exception = err
-        nothing
-    end
-
-    if backend !== nothing
+    backend = Mantle.Device()
+    let
         m = BasicVSRRunner.basicvsrppmodel(; backend)
         # The export baked (T = 5, 64 x 64); a different shape is a re-export.
         lqs = KA.allocate(backend, Float32, 64, 64, 3, 5, 1)

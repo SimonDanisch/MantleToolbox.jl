@@ -24,7 +24,7 @@ is one interpolated string per dispatch on a 0.6 s run.
 """
 
 using Test, SAM2Runner, Random
-using DNNKernels: verifygraph
+using DNNKernels: verifygraph, toback
 import Lava
 # This file's OWN scope, which is not the subprocess's: the `import Mantle` below
 # is inside `SUBPROCESS`, and the `Lava.` -> `Mantle.` rename left the
@@ -70,9 +70,8 @@ println("RESULT ", (; wall = t, compile = (c1[1] - c0[1]) / 1e9,
 @testset "SAM2Runner: first call does not compile" begin
     if "--software-gpu" in ARGS
         @test_skip "Full-resolution first-inference timing requires hardware"
-    elseif !SAM2Runner.ready()
-        @info "no SAM 2 assets; skipping the latency test"
     else
+        @test SAM2Runner.ready()
         script = tempname() * ".jl"
         write(script, SUBPROCESS)
         out = read(`$(Base.julia_cmd()) --project=$(Base.active_project()) $script`, String)
@@ -187,10 +186,8 @@ end
 # The decoder is fully green. The encoder carries one known output-level
 # mismatch, pinned so its moving in EITHER direction is loud.
 @testset "graphs vs PyTorch, layer by layer" begin
-    if !SAM2Runner.ready()
-        @info "no SAM 2 assets; the layer-by-layer gate is SKIPPED, not passing"
-        @test_skip SAM2Runner.ready()
-    else
+    @test SAM2Runner.ready()
+    let
         back = Mantle.Device()
         sam = SAM2Runner.sam2model(; backend = back)
         refs = SAM2Runner.sam2refs()
@@ -201,6 +198,19 @@ end
                                    verbose = false)
         ok || @info "decoder first mismatch" first(diffs)
         @test ok
+
+        # The whole call a user makes: `runsam2(model, image)` is one foreground
+        # click at the centre, the prompt `dump_sam2_refs.py` decoded, and `:best`
+        # is SAM's own pick, so it must return the reference's top-scoring mask.
+        @testset "a centre click, end to end" begin
+            scores = vec(Float32.(refs["sam2_decoder/node/slice_3"]))
+            i = argmax(scores)
+            want = Float32.(refs["sam2_decoder/node/slice_2"])[:, :, i, 1]
+            mask, score = SAM2Runner.runsam2(sam, toback(back, refs["sam2_encoder/in0"]))
+            got = Array(mask)
+            @test abs(score - scores[i]) < 0.02
+            @test count((got .> 0) .& (want .> 0)) / count((got .> 0) .| (want .> 0)) > 0.95
+        end
 
         if !("--software-gpu" in ARGS)
             oke, diffse, _ = verifygraph(sam.model.graphs["sam2_encoder"], refs,

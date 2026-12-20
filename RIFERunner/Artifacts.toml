@@ -5,3 +5,11 @@ lazy = true
     [[rife.download]]
     sha256 = "5f9c2bd47f5056aca743fa33086bbe8360558d5cfb70eebd8cc4953a89da2b91"
     url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/rife.tar.gz"
+
+[rife-refs]
+git-tree-sha1 = "bd78544f2252761863d4c5132d841d461a41dd86"
+lazy = true
+
+    [[rife-refs.download]]
+    sha256 = "1d55757ec70a1b7dc48e32f716718b71a3814a2ee420443f311ddf46404d0b22"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/rife-refs.tar.gz"

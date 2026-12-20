@@ -1,3 +1,11 @@
+[ppocr-refs]
+git-tree-sha1 = "678ee50f1ffedc99e4d1ccf83afa9e16a3a0a3ee"
+lazy = true
+
+    [[ppocr-refs.download]]
+    sha256 = "3af8f102baf9c59396fd529c21a0491b05d98f852c00a74538769482add0b58d"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/ppocr-refs.tar.gz"
+
 [ppocr_docori]
 git-tree-sha1 = "deab56798467bd973cb240fb00ae480cae007afc"
 lazy = true

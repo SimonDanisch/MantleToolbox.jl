@@ -37,6 +37,8 @@ export DocLayout, doclayout, Region, regions
 public pageinput!, upload!
 
 modeldir() = artifact"ppdoclayoutv3"
+# PyTorch's answers on the shipped weights, for the tests only.
+refsdir() = artifact"ppdoclayoutv3-refs"
 function ready()
     toml = joinpath(@__DIR__, "..", "Artifacts.toml")
     isfile(toml) || return false

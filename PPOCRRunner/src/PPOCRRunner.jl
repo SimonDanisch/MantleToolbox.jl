@@ -61,6 +61,8 @@ module docstring.
 detdir() = @artifact_str("ppocrv6_det")
 recdir() = @artifact_str("ppocrv6_rec")
 oridir() = @artifact_str("ppocr_docori")
+# PyTorch's answers on the shipped weights, one file per graph, for the tests only.
+refsdir() = @artifact_str("ppocr-refs")
 
 """
     ready() -> Bool

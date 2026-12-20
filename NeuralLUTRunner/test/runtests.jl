@@ -9,31 +9,49 @@ the shape it should take; it has to run in a subprocess because Julia's
 compile-time counter is per-process.
 """
 
-using Test, NeuralLUTRunner
+using Test, NeuralLUTRunner, ColorTypes
+using NeuralLUTRunner.DNNKernels: readsafetensors
+import KernelAbstractions as KA
 
 @testset "NeuralLUTRunner" begin
     # No `assetdir()`. It is internal — it names where the artifact happens
     # to put things, so a test that calls it has to know the layout and a
     # re-export that moves a file breaks a test that never knew it depended
     # on that. Ask for the graph and the weights instead.
-    if NeuralLUTRunner.ready()
-        @info "Image-Adaptive 3D LUT: export present"
-        g = NeuralLUTRunner.neurallutgraph()
-        @test g !== nothing
-        w = NeuralLUTRunner.neurallutweights()
-        @test !isempty(w)
-    else
-        @info "Image-Adaptive 3D LUT: no export; run tools/export_neurallut.py"
-        # The error has to name the path — a caller who has not run the exporter
-        # should be told where to put it, not handed a MethodError later.
-        @test_throws ArgumentError NeuralLUTRunner.neurallutgraph()
-    end
+    @test NeuralLUTRunner.ready()
+    @test NeuralLUTRunner.neurallutgraph() !== nothing
+    @test !isempty(NeuralLUTRunner.neurallutweights())
 end
 
-# The declared graph, end to end, against a host reference. Guarded on the
-# export the same way the testset above is: with no assets there is no graph to
-# declare.
-NeuralLUTRunner.ready() && include(joinpath(@__DIR__, "test_declared.jl"))
+# The declared graph, end to end, against a host reference.
+include(joinpath(@__DIR__, "test_declared.jl"))
+
+# torch (1, 3, H, W) is Julia (W, H, 3, 1); the runner's images are (W, H) of RGB.
+rgbimage(a) = [RGB{Float32}(a[x, y, 1, 1], a[x, y, 2, 1], a[x, y, 3, 1]) for x in axes(a, 1), y in axes(a, 2)]
+maxerror(a, b) = maximum(max(abs(red(x) - red(y)), abs(green(x) - green(y)), abs(blue(x) - blue(y))) for (x, y) in zip(a, b))
+
+# PyTorch's LUT for the exporter's input (`tools/export_neurallut.py`), and
+# upstream's CUDA trilinear kernel grading an image with it
+# (`tools/ref_neurallut_apply.py`), both on the shipped weights.
+@testset "NeuralLUT against PyTorch and upstream's grading" begin
+    ref = readsafetensors(joinpath(NeuralLUTRunner.refsdir(), "reference.safetensors"))
+    apply = readsafetensors(joinpath(NeuralLUTRunner.refsdir(), "reference_apply.safetensors"))
+    model = neurallut()
+    try
+        # 256x256, the classifier's own size, so the resize in front is the identity.
+        lut = Array(predictlut(model, rgbimage(ref["input"])))
+        @test maximum(abs.(lut .- ref["lut"])) < 1e-4
+        img = copyto!(KA.allocate(model.backend, RGB{Float32}, size(apply["img"])[1:2]), rgbimage(apply["img"]))
+        table = copyto!(KA.allocate(model.backend, Float32, size(apply["lut"])), apply["lut"])
+        out = similar(img)
+        grade!(out, img, table)
+        # Upstream does not clamp; the runner writes pixels, so it does.
+        want = rgbimage(clamp.(apply["graded"], 0.0f0, 1.0f0))
+        @test maxerror(Array(out), want) < 1e-5
+    finally
+        close(model)
+    end
+end
 
 # ---------------------------------------------------------------- latency
 #
@@ -101,9 +119,8 @@ println("RESULT ", (; refused, control, compile = (c1[1] - c0[1]) / 1e9, wall,
 """
 
 @testset "NeuralLUTRunner: a fresh process compiles no pipelines" begin
-    if !NeuralLUTRunner.ready()
-        @info "no neural LUT export; skipping the latency test"
-    else
+    @test NeuralLUTRunner.ready()
+    let
         script = tempname() * ".jl"
         write(script, LATENCY_SUBPROCESS)
         # `ignorestatus` so a crashed subprocess still hands back its output:
@@ -120,13 +137,7 @@ println("RESULT ", (; refused, control, compile = (c1[1] - c0[1]) / 1e9, wall,
         out = stdout_ * (isfile(errfile) ? read(errfile, String) : "")
         lines = split(out, '\n')
         i = findfirst(l -> startswith(l, "RESULT "), lines)
-        # Only a machine with no driver. A needle that matches any stack trace naming the
-        # device type turned every crash of this subprocess into a skipped test.
-        nodevice = occursin("no GPU backend", out) || occursin("no Vulkan", out) ||
-                   occursin("VK_ERROR_INCOMPATIBLE_DRIVER", out)
-        if i === nothing && nodevice
-            @info "no working device; skipping the latency test"
-        elseif i === nothing
+        if i === nothing
             @error "latency subprocess produced no RESULT" out
             @test false
         else

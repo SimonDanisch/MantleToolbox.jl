@@ -59,17 +59,13 @@ end
     @test applystress("pst", 2) == "pst"
 end
 
-if !ready()
-    @info "KokoroRunner: assets not installed — device tests skipped" dir = assetdir()
-else
+@test ready()
 
 lex = Lexicon(joinpath(assetdir(), "lexicon.json"))
 
 @testset "G2P against misaki" begin
     p = joinpath(refsdir(), "g2p_reference.json")
-    if !isfile(p)
-        @info "no g2p_reference.json in kokoro-refs — parity test skipped"
-    else
+    let
         ref = JSON3.read(read(p, String))
         nok = ntot = 0
         for row in ref.sentences
@@ -89,7 +85,7 @@ lex = Lexicon(joinpath(assetdir(), "lexicon.json"))
     # Every four-digit year, against `num2words` — the rule has three branches
     # and a hand-picked sample is how a wrong one survives.
     p2 = joinpath(refsdir(), "g2p_reference.json")
-    if isfile(p2)
+    let
         nums = JSON3.read(read(p2, String)).numbers
         for (kind, fn) in (("cardinal", numwords), ("ordinal", ordinalwords),
                            ("year", yearwords))
@@ -130,9 +126,7 @@ end
 @testset "parity with PyTorch" begin
     p = joinpath(refsdir(), "refs_speak.safetensors")
     mp = joinpath(refsdir(), "refs_speak.json")
-    if !(isfile(p) && isfile(mp))
-        @info "no refs_speak in kokoro-refs — parity test skipped"
-    else
+    let
         refs = readsafetensors(p)
         meta = JSON3.read(read(mp, String))
         cases = sort(collect(String.(keys(meta))))
@@ -218,5 +212,4 @@ end
 # assertions are `@test_broken` until it is republished.
 include(joinpath(@__DIR__, "test_assets_are_fp16.jl"))
 
-end  # ready()
 end  # KokoroRunner

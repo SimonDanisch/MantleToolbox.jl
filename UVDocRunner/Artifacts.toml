@@ -5,3 +5,11 @@ lazy = true
     [[uvdoc.download]]
     sha256 = "f99a90f0fcbc1241f8e222e3ef4cc952ddcece7286719a55b964636bb82c5103"
     url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/uvdoc.tar.gz"
+
+[uvdoc-refs]
+git-tree-sha1 = "df25e46fefe38eedeba027bd764f84507a3794ba"
+lazy = true
+
+    [[uvdoc-refs.download]]
+    sha256 = "f31fe584e494768893059d9dd2a2cc9f2042817b99fa5a93e93c07f40e568169"
+    url = "https://github.com/SimonDanisch/MantleToolbox.jl/releases/download/assets-v1/uvdoc-refs.tar.gz"

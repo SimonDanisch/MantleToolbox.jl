@@ -9,25 +9,31 @@ the shape it should take; it has to run in a subprocess because Julia's
 compile-time counter is per-process.
 """
 
-using Test, DepthAnythingRunner
+using Test, DepthAnythingRunner, ColorTypes
+using DepthAnythingRunner.DNNKernels: readsafetensors
 
 @testset "DepthAnythingRunner" begin
     # No `assetdir()`. It is internal — it names where the artifact happens
     # to put things, so a test that calls it has to know the layout and a
     # re-export that moves a file breaks a test that never knew it depended
     # on that. Ask for the graph and the weights instead.
-    if DepthAnythingRunner.ready()
-        @info "Depth Anything V2 Small: export present"
-        g = DepthAnythingRunner.depthanythinggraph()
-        @test g !== nothing
-        w = DepthAnythingRunner.depthanythingweights()
-        @test !isempty(w)
-    else
-        @info "Depth Anything V2 Small: no export; run tools/export_depthanything.py"
-        # The error has to name the path — a caller who has not run the exporter
-        # should be told where to put it, not handed a MethodError later.
-        @test_throws ArgumentError DepthAnythingRunner.depthanythinggraph()
-    end
+    @test DepthAnythingRunner.ready()
+    @test DepthAnythingRunner.depthanythinggraph() !== nothing
+    @test !isempty(DepthAnythingRunner.depthanythingweights())
+end
+
+# `export_depthanything.py`'s reference: fp32 PyTorch on the shipped weights, for a
+# frame with a ramp, a disc and a corner in it. Its input is stored normalised, so
+# the frame `depthmap!` takes is that undone; at 518x518 the resize is the identity.
+@testset "Depth Anything against PyTorch" begin
+    ref = readsafetensors(joinpath(DepthAnythingRunner.refsdir(), "reference.safetensors"))
+    x = ref["input"]
+    mean, std = DepthAnythingRunner.IMAGENET_MEAN, DepthAnythingRunner.IMAGENET_STD
+    frame = [RGB{Float32}((x[i, j, c, 1] * std[c] + mean[c] for c in 1:3)...) for i in axes(x, 1), j in axes(x, 2)]
+    got = vec(Array(depthmap!(depthanything(), frame)))
+    want = vec(ref["depth"])
+    # The shipped graph runs in fp16; the reference is fp32.
+    @test maximum(abs.(got .- want)) / (maximum(want) - minimum(want)) < 1e-2
 end
 
 # ---------------------------------------------------------------- latency
@@ -95,9 +101,8 @@ println("RESULT ", (; refused, control, compile = (c1[1] - c0[1]) / 1e9, wall,
 """
 
 @testset "DepthAnythingRunner: a fresh process compiles no pipelines" begin
-    if !DepthAnythingRunner.ready()
-        @info "no DepthAnythingRunner export; skipping the latency test"
-    else
+    @test DepthAnythingRunner.ready()
+    let
         script = tempname() * ".jl"
         write(script, LATENCY_SUBPROCESS)
         # `ignorestatus` so a crashed subprocess still hands back its output:
@@ -114,13 +119,7 @@ println("RESULT ", (; refused, control, compile = (c1[1] - c0[1]) / 1e9, wall,
         out = stdout_ * (isfile(errfile) ? read(errfile, String) : "")
         lines = split(out, '\n')
         i = findfirst(l -> startswith(l, "RESULT "), lines)
-        # Only a machine with no driver. A needle that matches any stack trace naming the
-        # device type turned every crash of this subprocess into a skipped test.
-        nodevice = occursin("no GPU backend", out) || occursin("no Vulkan", out) ||
-                   occursin("VK_ERROR_INCOMPATIBLE_DRIVER", out)
-        if i === nothing && nodevice
-            @info "no working device; skipping the latency test"
-        elseif i === nothing
+        if i === nothing
             @error "latency subprocess produced no RESULT" out
             @test false
         else

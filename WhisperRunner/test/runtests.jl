@@ -29,8 +29,8 @@ const KA = KernelAbstractions
     # artifact happens to put things, so a test that calls it has to know the
     # layout and a re-export that moves a file breaks a test that never knew it
     # depended on that. Ask for the graph and the weights instead.
-    if WhisperRunner.ready()
-        @info "Whisper large-v3-turbo: artifact present"
+    @test WhisperRunner.ready()
+    let
         g = WhisperRunner.whispergraph()
         @test g !== nothing
         # 681, not 617: the shipped artifact is the **fp16** export, and the two
@@ -43,23 +43,8 @@ const KA = KernelAbstractions
         # first.
         @test length(g.ops) == 681
 
-        # A device is not guaranteed on every machine that runs this suite, and
-        # loading 2.37 GiB of weights onto one that has none should skip rather
-        # than fail.
-        #
-        # Catching only `LavaError` on purpose. A bare `catch` here already ate an
-        # `UndefVarError` — `LavaBackend` was not in scope, the whole encode was
-        # skipped, and the file reported 2 green assertions instead of 5. A guard
-        # that swallows bugs in the test itself is worse than no guard.
-        backend = try
-            b = Mantle.Device(); KA.synchronize(b); b
-        catch err
-            err isa Lava.LavaError || rethrow()
-            @info "no working device; skipping the encode" exception = err
-            nothing
-        end
-
-        if backend !== nothing
+        backend = Mantle.Device()
+        let
             if !("--software-gpu" in ARGS)
                 m = WhisperRunner.whispermodel(; backend)
                 mel = KA.allocate(backend, Float32, 3000, 128, 1)
@@ -190,10 +175,5 @@ const KA = KernelAbstractions
                 end
             end
         end
-    else
-        @info "Whisper large-v3-turbo: no export; run tools/export_whisper.py"
-        # The error has to name the path — a caller who has not run the exporter
-        # should be told where to put it, not handed a MethodError later.
-        @test_throws ArgumentError WhisperRunner.whispergraph()
     end
 end

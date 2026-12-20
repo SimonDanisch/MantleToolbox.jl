@@ -29,10 +29,6 @@ function grid(m, f)
 end
 
 @testset "UVDocRunner" begin
-    if !UVDocRunner.ready()
-        @test_skip "UVDoc artifact not installed"
-        return
-    end
     m = uvdoc()
     try
         @testset "grid coordinates and padding" begin
@@ -56,20 +52,17 @@ end
             @test upload!(m, gray) === pageinput!(m, size(gray))
         end
 
-        refpath = joinpath(@__DIR__, "..", "..", "gen", "graphs", "uvdoc", "reference.safetensors")
-        if isfile(refpath)
-            ref = readsafetensors(refpath)
-            img = rgbarray(ref["original"])
-            @testset "against PyTorch" begin
-                page = upload!(m, img)
-                Mantle.run!(page.plans[:input])
-                @test maximum(abs.(Array(only(plan(m).inputs)) .- ref["input"])) < 2e-5
-                unwarp!(m, page)
-                @test maximum(abs.(Array(only(plan(m).outputs)) .- ref["grid"])) < 2e-4
-                @test maxerror(unwarp(m, img), rgbarray(ref["unwarped"])) < 5e-3
-            end
-        else
-            @test_skip "Export references with tools/export_uvdoc.py to test against PyTorch"
+        ref = readsafetensors(joinpath(UVDocRunner.refsdir(), "reference.safetensors"))
+        img = rgbarray(ref["original"])
+        @testset "against PyTorch" begin
+            page = upload!(m, img)
+            Mantle.run!(page.plans[:input])
+            # PyTorch's fp32 align-corners resample is 2.8e-5 off the exact one and
+            # this one 1.3e-5 (measured), so the two differ by up to their sum.
+            @test maximum(abs.(Array(only(plan(m).inputs)) .- ref["input"])) < 5e-5
+            unwarp!(m, page)
+            @test maximum(abs.(Array(only(plan(m).outputs)) .- ref["grid"])) < 2e-4
+            @test maxerror(unwarp(m, img), rgbarray(ref["unwarped"])) < 5e-3
         end
     finally
         close(m)

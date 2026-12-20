@@ -22,9 +22,8 @@ import Mantle
 # A stale publish is invisible because the runner resolves an artifact hash and
 # loads whatever is behind it — so assert the PROPERTY the export promises.
 @testset "shipped assets are the mixed-precision export" begin
-    if !KokoroRunner.ready()
-        @info "KokoroRunner: assets not installed — skipping" dir = KokoroRunner.assetdir()
-    else
+    @test KokoroRunner.ready()
+    let
         k = KokoroRunner.Kokoro(; backend = Mantle.Device())
         g = k.model.graphs["kokorovoc"]
 
