@@ -117,11 +117,9 @@ end
 """
     doclayout(; backend = Mantle.defaultbackend()) -> DocLayout
 
-Load PP-DocLayoutV3 and plan it. Reuse it across pages.
+Load PP-DocLayoutV3 and plan it, downloading the weights on first use. Reuse it across pages.
 """
 function doclayout(; backend = Mantle.defaultbackend())
-    ready() || throw(ArgumentError(
-        "PP-DocLayoutV3: the `ppdoclayoutv3` artifact is incomplete, a packaging error (see MantleToolbox's tools/README.md)."))
     dir = modeldir()
     model = DNNKernels.Model(Dict("ppdoclayoutv3" => DNNKernels.loadgraph(joinpath(dir, "ppdoclayoutv3.json"))),
         DNNKernels.readsafetensors(joinpath(dir, "weights.safetensors")); backend)

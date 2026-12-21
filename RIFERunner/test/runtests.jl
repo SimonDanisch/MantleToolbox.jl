@@ -102,15 +102,17 @@ refused = refusals(backend)
 end
 probe = KA.allocate(backend, Float32, 1024)
 fill!(probe, 1.0f0); KA.synchronize(backend)
+# Never compiled by any run before: Mantle keeps every pipeline in a cache on disk, and
+# `time_ns() % 1_000_000` named only 10,000 kernels on Windows, where `time_ns()` steps
+# by 100 ns. (`time_ns()` rather than `Random`: the test environment has no Random.)
+novel = time_ns()
 forbidden(backend) do
-    # `time_ns()` rather than `Random`: novel per RUN either way, and the
-    # test environment has no Random.
-    _novel!(backend)(probe, Val(Int(time_ns() % 1_000_000)); ndrange = 1024)
+    _novel!(backend)(probe, Val(novel); ndrange = 1024)
     KA.synchronize(backend)
 end
 control = refusals(backend)
 
-println("RESULT ", (; refused, control, compile = (c1[1] - c0[1]) / 1e9, wall,
+println("RESULT ", (; refused, control, novel, compile = (c1[1] - c0[1]) / 1e9, wall,
                       finite = all(c -> isfinite(red(c)) && isfinite(green(c)), Array(out))))
 """
 
