@@ -75,11 +75,6 @@ using LazyArtifacts, JSON3, Random, FFMPEG_jll
 using DNNKernels: loadgraph, readsafetensors, toback, Model, call,
                   logmelspectrogram, melfilters
 
-export whispergraph, whisperweights
-export whispermodel, encode, WhisperEncoder
-export Whisper, whisper, transcribe, greedy, decodestep!, KVCache
-export Tokenizer, tokenizer, encode_text, decode_tokens
-export DecodeOptions, Segment, detectlanguage, readaudio, transcribechunk
 
 const KA = KernelAbstractions
 

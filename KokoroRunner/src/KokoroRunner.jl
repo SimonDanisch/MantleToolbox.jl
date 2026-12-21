@@ -41,7 +41,6 @@ using LazyArtifacts
 using JSON3
 using DNNKernels: loadgraph, readsafetensors, toback, Model, call
 
-export Kokoro, speak, phonemize, pronounce!, voices, SAMPLERATE
 
 const KA = KernelAbstractions
 # Through DNNKernels rather than a direct dependency: this package already has

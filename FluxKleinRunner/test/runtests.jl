@@ -114,3 +114,21 @@ const FK = FluxKleinRunner
         @test all(≈(0.25f0), FK.arearesize(fill(0.25f0, 100, 60, 3), 37, 23))
     end
 end
+
+# The uniform API, called as DemoApp calls it, against the answers that
+# tools/make_goldens.jl stored on an RTX 4000 Ada.
+using DNNKernels: RunnerAPI, readsafetensors
+include("goldencases.jl")
+@testset "golden answers" begin
+    stored = readsafetensors(joinpath(@__DIR__, "golden.safetensors"))
+    got = RunnerAPI.answers(FluxKleinRunner, goldencases, stored)
+    score(case, kind = "answer") = RunnerAPI.similarity(FluxKleinRunner.outputs(), got[case], stored["$(kind)_$case"])
+    @info "FluxKleinRunner golden scores" Dict(case => score(case) for case in keys(got))
+    # Scores: PSNR in dB.
+    @test score("fox") > 30
+    @test score("beach") > 30
+    # Diffusers bf16 from the same noise: 19.2 (fox) and 23.1 dB (beach). The int8
+    # port keeps the picture and drifts in detail; an unrelated picture is ~10 dB.
+    @test score("fox", "reference") > 16
+    @test score("beach", "reference") > 16
+end

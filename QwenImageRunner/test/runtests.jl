@@ -1,4 +1,10 @@
 using Test, QwenImageRunner
+using QwenImageRunner: QWEN_IMAGE_21, QwenTokenizer, assetdir, condition_size,
+    condition_tokens, decode, decode!, encode_prompt, generate, image_sequence_length,
+    joint_layout, mrope_positions, over_white, packlatents, pil_resize, processordir,
+    qwen_prompt_template, qwen_resolution, qwen_schedule, qwenimageconditionencoder,
+    qwenimagegraph, qwenimagetextencoder, qwenimagevae, qwenimagevaeencoder, ready,
+    token_embeddings, unpacklatents, vaedir, vision_grid_inputs, vision_patches
 using DNNKernels: eulerstep!
 using Artifacts: artifact_hash, artifact_exists, artifact_path
 
@@ -168,3 +174,17 @@ include(joinpath(@__DIR__, "test_vae_plans.jl"))
 include(joinpath(@__DIR__, "test_transparency.jl"))
 include(joinpath(@__DIR__, "test_prompt_and_size.jl"))
 include(joinpath(@__DIR__, "test_condition.jl"))
+
+# The uniform API, called as DemoApp calls it, against the answers that
+# tools/make_goldens.jl stored on an RTX 4000 Ada.
+using DNNKernels: RunnerAPI, readsafetensors
+include("goldencases.jl")
+@testset "golden answers" begin
+    stored = readsafetensors(joinpath(@__DIR__, "golden.safetensors"))
+    got = RunnerAPI.answers(QwenImageRunner, goldencases, stored)
+    score(case, kind = "answer") = RunnerAPI.similarity(QwenImageRunner.outputs(), got[case], stored["$(kind)_$case"])
+    @info "QwenImageRunner golden scores" Dict(case => score(case) for case in keys(got))
+    # Scores: PSNR in dB.
+    @test score("fox") > 30
+    @test score("beach") > 30
+end

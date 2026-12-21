@@ -33,7 +33,6 @@ using LinearAlgebra: normalize!
 import JSON3
 using LazyArtifacts
 
-export qwen3embedding, embed, embed_query, embed_long, Qwen3Embedding
 
 const GRAPH = "qwen3embedding"
 

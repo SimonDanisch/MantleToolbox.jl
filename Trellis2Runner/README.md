@@ -1,18 +1,34 @@
 # Trellis2Runner
 
 [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) image to textured 3D on
-Mantle. The pipeline uses DINOv3 conditioning, a dense flow over a 16³ latent decoded to 64³
-occupancy, sparse shape and texture flows, two sparse decoders, then cumesh's
-mesh post-processing (dual grid, hole filling, narrow-band remesh, simplify),
-UV charting and a PBR texture bake. The `512` and `1024_cascade` variants.
+Mantle, the 512 pipeline: DINOv3 conditioning, a dense flow over a 16³ latent
+decoded to 64³ occupancy, sparse shape and texture flows, two sparse decoders,
+then cumesh's mesh post-processing (dual grid, hole filling, narrow-band remesh,
+simplify), UV charting and a PBR texture bake.
 
-`generate(p, rgba; noise, texture, decimation)` takes a `(4, W, H)` `UInt8`
-picture and returns a mesh with one PBR material (base colour and
-metallic-roughness). The stages are public too: `sparsestructure`, `shapeslat`,
-`texslat`, `decode`, `remesh`, `fillholes`, `simplify`, `texturedmesh`.
+## Use
 
-## Model artifacts
+```julia
+using Trellis2Runner, FileIO
 
-`Trellis2()` downloads the graphs and weights it needs on first use. Use
-`Trellis2(cascade = false)` for the 512 variant, which downloads only the
-components it uses. The package tests exercise the sparse decoder on a small GPU fixture.
+m = Trellis2Runner.model()           # or model(; device = Mantle.Device("radeon"))
+result = m(load("apple.png"), 1024)
+save("apple.glb", result.mesh)       # with MeshIO loaded
+close(m)
+```
+
+| argument | |
+|---|---|
+| `image` | an RGBA cut-out with a real alpha channel |
+| `texture` | the side of the texture: 512, 1024 (default) or 2048 |
+
+Returns `result.mesh`, a GeometryBasics mesh with one PBR material (base colour
+and metallic-roughness), simplified to at most 500,000 faces, and
+`result.filename`, `trellis2.glb`. The noise is seeded, so the same picture
+gives the same mesh. Each call loads the pipeline and frees it again when it
+is done.
+
+## Assets
+
+The graphs and weights download on first use, only the components the 512
+pipeline uses.

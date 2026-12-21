@@ -1,4 +1,5 @@
 using Test, BonsaiRunner, DNNKernels, Artifacts
+using BonsaiRunner: Bonsai2, BonsaiTokenizer, chatprompt, decode, encode, prefill!, session
 import Mantle
 include("test_state_boundaries.jl")
 include("test_attention.jl")
@@ -114,4 +115,17 @@ end
         @test sum(a .* b) / sqrt(sum(abs2, a) * sum(abs2, b)) > 0.9999
         close(model)
     end
+end
+
+# The uniform API, called as DemoApp calls it, against the answers that
+# tools/make_goldens.jl stored on an RTX 4000 Ada.
+using DNNKernels: RunnerAPI, readsafetensors
+include("goldencases.jl")
+@testset "golden answers" begin
+    stored = readsafetensors(joinpath(@__DIR__, "golden.safetensors"))
+    got = RunnerAPI.answers(BonsaiRunner, goldencases, stored)
+    score(case, kind = "answer") = RunnerAPI.similarity(BonsaiRunner.outputs(), got[case], stored["$(kind)_$case"])
+    @info "BonsaiRunner golden scores" Dict(case => score(case) for case in keys(got))
+    # Scores: share of the stored reply matched before the first differing byte.
+    @test score("capital") == 1
 end

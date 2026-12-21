@@ -26,7 +26,6 @@ import Mantle, GPUFiltering
 using GPUFiltering: PlanarMap, Bilinear
 using GeometryBasics: Vec, Vec2f
 
-export UVDoc, uvdoc, unwarp
 public pageinput!, upload!, unwarp!
 
 modeldir() = artifact"uvdoc"

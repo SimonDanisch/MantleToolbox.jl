@@ -5,6 +5,7 @@ whatever there was to pay.
 """
 
 using Test, MatAnyoneRunner
+using MatAnyoneRunner: matanyoneprecisions
 
 const SUBPROCESS = """
 using MatAnyoneRunner, Lava, DNNKernels, KernelAbstractions
@@ -61,3 +62,16 @@ end
 include("test_parity.jl")
 
 include("test_memory_release.jl")
+
+# The uniform API, called as DemoApp calls it, against the answers that
+# tools/make_goldens.jl stored on an RTX 4000 Ada.
+using DNNKernels: RunnerAPI, readsafetensors
+include("goldencases.jl")
+@testset "golden answers" begin
+    stored = readsafetensors(joinpath(@__DIR__, "golden.safetensors"))
+    got = RunnerAPI.answers(MatAnyoneRunner, goldencases, stored)
+    score(case, kind = "answer") = RunnerAPI.similarity(MatAnyoneRunner.outputs(), got[case], stored["$(kind)_$case"])
+    @info "MatAnyoneRunner golden scores" Dict(case => score(case) for case in keys(got))
+    # Scores: PSNR in dB over all frames.
+    @test score("matte") > 35
+end

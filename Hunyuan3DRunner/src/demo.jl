@@ -6,7 +6,8 @@ outputs() = RunnerAPI.Mesh()
 model(; device=RunnerAPI.defaultdevice()) = hunyuan3d(; backend=device)
 
 function (m::Hunyuan3D)(image, steps=30, resolution=192; progress=identity)
-    vertices, faces = imagetomesh(m, RunnerAPI.rgba8(image); steps, octree=resolution)
+    # `rgba8` is `(4, W, H)`; `imagetomesh` takes `(W, H, 4)`.
+    vertices, faces = imagetomesh(m, permutedims(RunnerAPI.rgba8(image), (2, 3, 1)); steps, octree=resolution)
     return RunnerAPI.MeshResult((; vertices, faces), "hunyuan3d.obj")
 end
 

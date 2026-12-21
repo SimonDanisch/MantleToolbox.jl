@@ -1,4 +1,5 @@
 using Test, PPDocLayoutRunner, DNNKernels, ColorTypes
+using PPDocLayoutRunner: doclayout, regions
 import PNGFiles
 using PPDocLayoutRunner: plan, orderranks
 

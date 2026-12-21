@@ -1,4 +1,5 @@
 using Test, PPOCRRunner, DNNKernels, ColorTypes
+using PPOCRRunner: detect, orientation, pageinput!, ppocr, read_lines, recognize, upload!
 import PNGFiles
 using PPOCRRunner: detplan, oriplan, recplan, linewidth, REC_WIDTHS
 

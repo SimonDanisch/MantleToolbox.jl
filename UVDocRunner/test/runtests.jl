@@ -1,4 +1,5 @@
 using Test, UVDocRunner, ColorTypes, DNNKernels
+using UVDocRunner: unwarp, uvdoc
 using UVDocRunner: plan, pageinput!, upload!, unwarp!
 import Mantle
 

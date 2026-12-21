@@ -166,11 +166,6 @@ using Artifacts: artifact_hash, artifact_exists
 # asks whether an artifact is present WITHOUT resolving it.
 const ARTIFACTS_TOML = normpath(joinpath(@__DIR__, "..", "Artifacts.toml"))
 
-export hunyuan3dgraph, hunyuan3dweights, conddir, ditdir, vaedir, geodir
-export hunyuan3d, Hunyuan3D, imagetomesh
-export prepareimage, normalizeimage, encodeimage, denoise, shapelatents, occupancy
-export latents2mesh
-export removefloaters, removedegenerate, decimate, weld, writeobj
 
 const KA = KernelAbstractions
 # Through DNNKernels rather than a direct dependency: this package already has

@@ -10,6 +10,7 @@ compile-time counter is per-process.
 """
 
 using Test, NeuralLUTRunner, ColorTypes
+using NeuralLUTRunner: NeuralLUT
 using NeuralLUTRunner.DNNKernels: readsafetensors
 import KernelAbstractions as KA
 
@@ -71,6 +72,7 @@ end
 # the zero above means nothing and the test fails on that instead.
 const LATENCY_SUBPROCESS = raw"""
 using NeuralLUTRunner, KernelAbstractions, Lava, ColorTypes
+using NeuralLUTRunner: grade!, neurallut, predictlut
 import Mantle
 const KA = KernelAbstractions
 

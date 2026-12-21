@@ -1,34 +1,39 @@
 # MatAnyoneRunner
 
 [MatAnyone2](https://github.com/pq-yang/MatAnyone) video matting on Lava: given a
-mask of the subject on one frame, a soft alpha matte for every frame. It carries
-a mask through a clip; finding the subject is SAM 2's job. **Non-commercial**
-(S-Lab License 1.0).
+mask of the subject on the first frame, a soft alpha matte for every frame. It
+carries a mask through a clip; finding the subject is SAM 2's job.
+**Non-commercial** (S-Lab License 1.0).
 
-## Matting a clip
+## Use
 
 ```julia
-using MatAnyoneRunner, SAM2Runner
+using MatAnyoneRunner, SAM2Runner, ColorTypes
+using MatAnyoneRunner: RunnerAPI
 
-seed  = segment(frames[1], [(0.68, 0.7), (0.675, 0.52)])   # SAM 2 marks the subject
-prop  = matanyonepropagator()
-alpha = prop(frames, Dict(1 => seed))    # (W, H, n) UInt8, 0..255
+# frames: a Vector of (height, width) colour matrices
+sam = SAM2Runner.model()
+mask = sam(frames[1], [(row = 0.7, column = 0.68, include = true)])
+close(sam)
+
+m = MatAnyoneRunner.model()          # or model(; device = Mantle.Device("radeon"))
+matted = m(RunnerAPI.Clip(frames, 24.0), Gray.(mask ./ 255))
+close(m)
 ```
 
-`frames` is a vector of `(W, H)` colour matrices; sizes are padded to multiples of
-16 internally. `seeds` maps frame indices to `UInt8` masks, anything above 127
-counting as the subject; frames before the first seed stay zero.
-`progress = (k, n) -> …` reports as it goes.
+| argument | |
+|---|---|
+| `clip` | the frames, `(height, width)` colour matrices, and their frame rate |
+| `seed` | the subject on the first frame: an image, white where the subject is |
 
-`matanyonemodel()` and `runmatanyone(model, image, mask)` are the single-frame
-level underneath. There the mask is Float32 in **0..255**; a 0/1 mask silently
-gives an all-zero matte.
+Returns a `Clip` of RGBA frames: each frame's colour with the matte as its alpha.
+The mask is resized to the frames, and anything brighter than half counts as the
+subject. Sizes are padded to multiples of 16 internally.
 
 ## Examples
 
 SAM 2 marks the mechanic in the first frame of a push-in, 30% closer and 4
 degrees turned by the end, and MatAnyone carries him through the other 23:
-[`docs/examples/matanyone.jl`](../docs/examples/matanyone.jl).
 
 <img src="../media/matanyone/pushin.jpg" width="960">
 

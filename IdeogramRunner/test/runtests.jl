@@ -126,14 +126,17 @@ end
     end
 end
 
-if "--model-smoke" in ARGS
-    @testset "Full resident model from release artifacts" begin
-        runner = Resident512(Mantle.Device())
-        refs = (fill(RGB{Float32}(0.8, 0.2, 0.1), 256, 288),
-                fill(RGB{Float32}(0.1, 0.2, 0.8), 288, 256))
-        image = generate(runner, "Combine the red and blue references into one ceramic vase.",
-                         refs; seed=46)
-        @test size(image) == (512, 512)
-        @test any(!=(first(image)), image)
-    end
+# The uniform API, called as DemoApp calls it, against the answers that
+# tools/make_goldens.jl stored on an RTX 4000 Ada.
+using DNNKernels: RunnerAPI, readsafetensors
+using Random
+include("goldencases.jl")
+@testset "golden answers" begin
+    stored = readsafetensors(joinpath(@__DIR__, "golden.safetensors"))
+    got = RunnerAPI.answers(IdeogramRunner, goldencases, stored)
+    score(case, kind = "answer") = RunnerAPI.similarity(IdeogramRunner.outputs(), got[case], stored["$(kind)_$case"])
+    @info "IdeogramRunner golden scores" Dict(case => score(case) for case in keys(got))
+    # Scores: PSNR in dB.
+    @test score("fox") > 30
+    @test score("beach") > 30
 end

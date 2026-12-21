@@ -41,10 +41,6 @@ using DNNKernels: Model, call, toback, loadgraph, readsafetensors
 # SAM 2.1's driver: the type, the two graphs, and the verbs over them.
 include("sam2.jl")
 
-export SAM2, encode, decode, prompt
-export segment, defaultmodel, unloadmodel!
-export sam2model, runsam2, sam2segmenter
-export sam2graph, sam2weights, sam2refs, ready
 
 const KA = KernelAbstractions
 

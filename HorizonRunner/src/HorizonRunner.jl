@@ -25,7 +25,6 @@ using Artifacts, LazyArtifacts, JSON3
 import Mantle
 using DNNKernels: loadgraph, readsafetensors, Model, call, toback
 
-export horizon32bgraphs, horizon32bweights, horizon32b, generate, Horizon32B, newcache, causalmask
 
 const KA = KernelAbstractions
 const ARTIFACTS_TOML = joinpath(@__DIR__, "..", "Artifacts.toml")

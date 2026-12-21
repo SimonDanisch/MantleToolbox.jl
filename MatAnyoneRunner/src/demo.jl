@@ -1,5 +1,5 @@
 import DNNKernels: RunnerAPI
-using ColorTypes: Gray, RGBA, N0f8
+using ColorTypes: RGBA, N0f8
 
 inputs() = (clip=RunnerAPI.Video(), seed=RunnerAPI.Image("First-frame foreground mask"))
 outputs() = RunnerAPI.Video("Matted clip")
@@ -15,7 +15,10 @@ function (m::VideoMatte)(clip::RunnerAPI.Clip, seed; progress=identity)
     frames = permutedims.(clip.frames)
     h, w = size(first(clip.frames))
     seed = RunnerAPI.resize_image(seed, h, w)
-    mask = UInt8.(255 .* (Float32.(Gray.(permutedims(seed))) .> 0.5))
+    rgb = RunnerAPI.planar_rgb(seed)
+    # Rec. 601 luma, as Colors converts to Gray; ColorTypes alone has no such conversion.
+    luma = 0.299f0 .* rgb[:, :, 1] .+ 0.587f0 .* rgb[:, :, 2] .+ 0.114f0 .* rgb[:, :, 3]
+    mask = UInt8.(255 .* (luma .> 0.5f0))
     any(!iszero, mask) || throw(ArgumentError("The mask needs a white foreground region"))
     alpha = propagatematte(m.network, m.device, frames, Dict(1 => mask), 10;
                            progress=(i, n) -> progress("Matting frame $i of $n…"))

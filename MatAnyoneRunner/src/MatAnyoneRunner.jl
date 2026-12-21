@@ -28,9 +28,6 @@ const KI = DNNKernels.KI
 include("memory.jl")
 include("driver.jl")
 
-export matanyonemodel, runmatanyone, matanyonepropagator
-export matanyonegraph, matanyoneweights, matanyonerefs, matanyonemanifest
-export matanyoneprecisions, ready
 
 const KA = KernelAbstractions
 # Through DNNKernels rather than as a direct dependency, the same way the

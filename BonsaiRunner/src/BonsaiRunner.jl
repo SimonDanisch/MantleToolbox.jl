@@ -16,8 +16,6 @@ import Mantle
 using QwenTokenizers: QwenTokenizer, QWEN35_SPLIT, bytemap
 import QwenTokenizers: encode, decode
 
-export Bonsai2, BonsaiSession, BonsaiTokenizer, session, step!, prefill!, generate
-export encode, decode, chatprompt, loadweights!, checkpointpath
 
 include("tokenizer.jl")
 include("kernels.jl")

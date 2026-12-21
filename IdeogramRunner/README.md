@@ -1,36 +1,34 @@
 # IdeogramRunner
 
-Run Ideogram 4.6 Dev NF4 through Mantle using the original packed checkpoint.
-Each `Resident512` instance keeps its weights and inference plans on the
-selected device for repeated 512×512 requests. Prompts can use up to 256
-tokens including chat formatting. Each request accepts up to two reference
-images.
+Ideogram 4.6 Dev NF4 on Mantle, from the original packed checkpoint: 512x512
+text to image and editing with up to two reference images. **Non-commercial**
+([Ideogram model agreement](https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL)).
 
-## Checkpoint
-
-`Resident512(device)` downloads the checkpoint on first use through Julia's
-artifact system. The artifacts contain the tokenizer and the original NF4
-checkpoint tensors from Ideogram's [December 2026 release](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-nf4/tree/9de727a4a8b9a99fc1af7cabea5eeef5e132f1bf).
-Pass `Resident512(device, snapshot)` to use an existing Ideogram snapshot.
+## Use
 
 ```julia
-using IdeogramRunner, Mantle, PNGFiles
+using IdeogramRunner, FileIO, Random
 
-runner = Resident512(Mantle.Device("RTX 4000 Ada"))
-pixels = generate(runner, "A ceramic fox on a blue pedestal"; seed=46)
-PNGFiles.save("fox.png", pixels)
+m = IdeogramRunner.model()           # or model(; device = Mantle.Device("RTX 4000 Ada"))
+Random.seed!(46)                     # the seed comes from the global RNG
+fox = m("A ceramic fox on a blue pedestal")
+edit = m("Make the pedestal red", [fox])
+save("fox.png", fox)
+close(m)
 ```
 
-For editing, pass an array or tuple of reference images as the third
-argument to `generate`. Reference dimensions must be multiples of 32
-between 256 and 512 pixels.
+| argument | |
+|---|---|
+| `prompt` | up to 256 tokens, chat formatting included |
+| `references` | 0 to 2 images to edit or combine |
 
-The weights are governed by the [Ideogram model agreement](https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL).
-Each archive includes the agreement and attribution notice.
+Returns a 512x512 RGB image. A reference is scaled to fit 512x512 and centred on
+a white canvas whose sides are multiples of 32, at least 256. The model keeps
+its weights and plans on the device between calls.
 
-## Tests
+## Assets
 
-Toolbox CI loads the published tokenizer artifact and checks packed NF4
-decoding and two-reference token packing on lavapipe. To test the full
-checkpoint, run `test/runtests.jl` with `--model-smoke` on a device with
-cooperative matrix support and enough memory to run the model.
+The tokenizer and the original NF4 checkpoint tensors from Ideogram's
+[December 2026 release](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-nf4/tree/9de727a4a8b9a99fc1af7cabea5eeef5e132f1bf),
+about 10 GB, download on first use. Each archive includes the model agreement
+and the attribution notice.

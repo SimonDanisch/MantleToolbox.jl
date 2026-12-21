@@ -8,7 +8,6 @@ using Mantle: Shaders
 using ColorTypes: RGB
 const KI = Mantle.KI
 const KA = Mantle.KA
-export OIDNDenoiser, denoise, prefilter, release!, install!
 install!(d) = error("load VideoEditor to activate OIDNRunner's editor extension")
 
 """Configure GPU OIDN for a Hikari film. Available when Hikari is loaded."""

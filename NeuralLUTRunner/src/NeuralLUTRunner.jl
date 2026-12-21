@@ -44,8 +44,6 @@ using DNNKernels: loadgraph, readsafetensors, toback, Model, recordedplan
 using GPUFiltering: lut3d!, resizeplanar!
 using ColorTypes: AbstractRGB, RGB, RGBA, N0f8
 
-export neurallutgraph, neurallutweights
-export neurallut, predictlut, grade!, NeuralLUT
 
 const KA = KernelAbstractions
 

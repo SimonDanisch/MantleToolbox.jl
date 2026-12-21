@@ -10,7 +10,6 @@ import Mantle as M
 import MantleBLAS as BLAS
 using QwenTokenizers: QwenTokenizer, encode, bytemap
 
-export Resident512, generate
 
 # Keep the checkpoint decoder shared with the verified projection benchmark.
 module Packed

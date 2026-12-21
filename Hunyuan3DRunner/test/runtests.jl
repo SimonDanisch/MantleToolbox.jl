@@ -28,6 +28,7 @@ suite for the shape.
 """
 
 using Test, Hunyuan3DRunner, DNNKernels
+using Hunyuan3DRunner: Hunyuan3D, normalizeimage, prepareimage
 using GPUMeshing: marchingcubes
 using GeometryBasics: coordinates, faces
 import Mantle
@@ -392,4 +393,18 @@ const H = Hunyuan3DRunner
         @test w[1, 2] ≈ -1.01f0 + 384 / 385 * 2.02f0
         @test w[1, 2] < 1.01f0
     end
+end
+
+# The uniform API, called as DemoApp calls it, against the answers that
+# tools/make_goldens.jl stored on an RTX 4000 Ada.
+using DNNKernels: RunnerAPI, readsafetensors
+using Random
+include("goldencases.jl")
+@testset "golden answers" begin
+    stored = readsafetensors(joinpath(@__DIR__, "golden.safetensors"))
+    got = RunnerAPI.answers(Hunyuan3DRunner, goldencases, stored)
+    score(case, kind = "answer") = RunnerAPI.similarity(Hunyuan3DRunner.outputs(), got[case], stored["$(kind)_$case"])
+    @info "Hunyuan3DRunner golden scores" Dict(case => score(case) for case in keys(got))
+    # Scores: shared surface cells of a 64^3 grid (intersection over union).
+    @test score("apple") > 0.9
 end

@@ -33,8 +33,6 @@ import Mantle, GPUFiltering, JSON3
 using GPUFiltering: PlanarMap, Bicubic
 using GeometryBasics: Vec, Vec2f
 
-export DocLayout, doclayout, Region, regions
-public pageinput!, upload!
 
 modeldir() = artifact"ppdoclayoutv3"
 # PyTorch's answers on the shipped weights, for the tests only.

@@ -19,6 +19,9 @@ const PREFILL_H4=NTuple{4,VecElement{Float16}}
 const PREFILL_BC=32          # keys per block: two score tiles
 const PREFILL_KS4=66         # H4 per staged key row: 256 halves and 8 of padding
 const PREFILL_VT4=10         # H4 per row of transposed V: 32 keys and 8 of padding
+# Floats per row of partial scores: 32 keys and 4 of padding. A cooperative-matrix
+# stride has to be a multiple of 16 bytes (VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986).
+const PREFILL_SW=36
 
 # Q for the prefill attention: Float16, rows ordered (KV head, token, query head
 # of its group), so the sixteen rows of a tile are one matrix of stride 256.
@@ -117,7 +120,7 @@ function attention_prefill!(out,qh,gate,kc,vc,ksc,vsc,start,n::Int32,nk::Int32,s
         ::Val{R},::Val{NP},::Val{QS},kf,vf,::Val{PARTIAL},::Val{VT}) where {R,NP,QS,PARTIAL,VT}
     # Sizes from the type parameters, never from a local (see `attn_flash_rows!`).
     kv=KI.localmemory(PREFILL_H4,Val((max(PREFILL_BC*PREFILL_KS4,VT ? 256*PREFILL_VT4 : 0),)))   # K, then V
-    sw=KI.localmemory(Float32,Val((NP*QS*16*33,)))                 # partial scores, (r, c) at r*33 + c
+    sw=KI.localmemory(Float32,Val((NP*QS*16*PREFILL_SW,)))         # partial scores, (r, c) at r*PREFILL_SW + c
     pw=KI.localmemory(PREFILL_H4,Val((NP*16*8,)))                  # P, (r, c) at r*32 + c
     aw=KI.localmemory(Float32,Val((NP*16,)))                       # a row's factor
     NT=Int32(32QS*NP)
@@ -184,7 +187,7 @@ function attention_prefill!(out,qh,gate,kc,vc,ksc,vsc,start,n::Int32,nk::Int32,s
                         Int32(1)+Int32((ct-1)*16)*ks+part*EQ+Int32((et-1)*4),ks,Val(false))
                     s_ct=muladd(qa_et,kbm,s_ct)
                 end
-                copyto!(sw,Int32(1)+(pr*Int32(QS)+part)*Int32(16*33)+Int32((ct-1)*16),Int32(33),s_ct,Val(true))
+                copyto!(sw,Int32(1)+(pr*Int32(QS)+part)*Int32(16*PREFILL_SW)+Int32((ct-1)*16),Int32(PREFILL_SW),s_ct,Val(true))
             end
             KI.barrier()
 
@@ -200,11 +203,11 @@ function attention_prefill!(out,qh,gate,kc,vc,ksc,vsc,start,n::Int32,nk::Int32,s
                     storeunit!(kv,sk_i,vu_i)
                 end
             end
-            sb=Int32(1)+pr*Int32(QS*16*33)+srow*Int32(33)+kpart*Int32(KL)
+            sb=Int32(1)+pr*Int32(QS*16*PREFILL_SW)+srow*Int32(PREFILL_SW)+kpart*Int32(KL)
             Base.Cartesian.@nexprs 8 j->if j<=KL
                 x_j=sw[sb+Int32(j-1)]
                 Base.Cartesian.@nexprs 3 q->if q<QS
-                    x_j+=sw[sb+Int32(q*16*33+j-1)]
+                    x_j+=sw[sb+Int32(q*16*PREFILL_SW+j-1)]
                 end
                 x_j*=sl2
             end
@@ -341,10 +344,22 @@ prefill_tiles(R,n,np)=cld(R*n,16np)
 a shallow one the later splits find no keys and leave at once."""
 prefill_splits(caps,workgroups)=clamp(cld(2*max(caps.cores,1),workgroups),1,64)
 
+"""Bytes of workgroup memory `attention_prefill!` declares at `NP`, `QS` and `VT`."""
+prefill_shared(np,qs,vt)=sizeof(PREFILL_H4)*(max(PREFILL_BC*PREFILL_KS4,vt ? 256*PREFILL_VT4 : 0)+np*16*8)+
+    sizeof(Float32)*(np*qs*16*PREFILL_SW+np*16)
+
+"""Tiles a workgroup: the most of 4, 2 and 1 whose workgroup memory the device has
+(4 at `QS = 4` needs 58 KB, more than the 48 KB of NVIDIA's)."""
+function prefill_tilecount(caps,qs,vt)
+    np=findfirst(np->prefill_shared(np,qs,vt)<=caps.sharedbudget,(4,2,1))
+    np===nothing && throw(ArgumentError("prefill attention needs $(prefill_shared(1,qs,vt)) bytes of workgroup memory, the device has $(caps.sharedbudget)"))
+    (4,2,1)[np]
+end
+
 """DECLARE the chunk's attention: pack Q, then one causal pass over the cache,
 split over the keys (and merged) where the chunk alone cannot fill the device.
 `q` and `gate` are the chunk's prepared queries and gates, `(256nqh, n)`."""
-function declare_prefill_attention!(g,out,q,gate,kc,vc,start,nkv,nqh,n;np=4,qs=4,vt=false,name,splits=nothing)
+function declare_prefill_attention!(g,out,q,gate,kc,vc,start,nkv,nqh,n;qs=4,vt=false,np=prefill_tilecount(Mantle.caps(g.dev),qs,vt),name,splits=nothing)
     vt && np*qs!=4 && throw(ArgumentError("transposed V is staged by 128 threads: np * qs == 4"))
     R=nqh÷nkv
     16%R==0 && R*n>=16 || throw(ArgumentError("prefill attention needs 16 % (heads per KV head) == 0 and at least 16 rows"))

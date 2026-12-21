@@ -47,7 +47,6 @@ using DNNKernels: loadgraph, readsafetensors, Model, recordedplan
 using ColorTypes: Colorant, RGB
 import JSON3
 
-export PPOCR, ppocr, PageInput, pageinput!, upload!, TextLine, detect, recognize, read_lines, orientation
 
 const KA = KernelAbstractions
 

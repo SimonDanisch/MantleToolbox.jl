@@ -46,23 +46,6 @@ using Artifacts: artifact_hash, artifact_exists
 # it has to answer without downloading anything.
 const ARTIFACTS_TOML = normpath(joinpath(@__DIR__, "..", "Artifacts.toml"))
 
-export QWEN_IMAGE_21, assetdir, vaedir, processordir, ready, rotarytables, prompttokens
-export qwenimagegraph, qwenimageweights, compact_denoiser, compact_encoder
-export compact_transformer_weights, compact_text_encoder_weights
-export QwenTokenizer, encode, decode
-export QwenTextEncoder, qwenimagetextencoder, encode_prompt, token_embeddings
-export qwen_prompt_template
-export QwenTransformer, qwenimagetransformer, denoise!
-export QwenVAEDecoder, qwenimagevae, decode!
-export generate, generate!, sample!, qwen_resolution
-export packlatents, unpacklatents, image_sequence_length
-export latentshape, imagetokenbounds
-export qwen_schedule
-export QwenConditionEncoder, qwenimageconditionencoder, encode_condition, encode_image
-export QwenVAEEncoder, qwenimagevaeencoder, encode_latents
-export QwenConditionedTransformer, qwenimageconditionedtransformer, prefill, sample_conditioned!
-export JointLayout, joint_layout, condition_size, pil_resize, over_white, vision_patches
-export vision_grid_inputs, mrope_positions, condition_tokens, qwen_condition_template
 
 const QWEN_IMAGE_21 = (
     transformer_layers = 32,

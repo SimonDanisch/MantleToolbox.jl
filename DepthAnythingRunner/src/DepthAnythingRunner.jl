@@ -56,8 +56,6 @@ using DNNKernels: loadgraph, readsafetensors, toback, Model
 using GPUFiltering: resizeplanar!, valuerange!, valuemap!
 using ColorTypes: AbstractRGB, RGB, RGBA, N0f8
 
-export depthanythinggraph, depthanythingweights
-export depthanything, depthmap!, DepthAnything
 
 const KA = KernelAbstractions
 

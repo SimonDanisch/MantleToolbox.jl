@@ -42,8 +42,6 @@ using DNNKernels: loadgraph, readsafetensors, Model, call, toback,
                   linspace, flowschedule, ExponentialShift, eulerstep!
 using QwenTokenizers: QwenTokenizer, encode
 
-export generate, FluxJob, assets, FluxEncoder, FluxTransformer, FluxVAE, References,
-       encodeprompt, encodereferences, sample!, decode!
 
 const REPOS = Dict("4B" => "black-forest-labs/FLUX.2-klein-4B",
                    "9B" => "black-forest-labs/FLUX.2-klein-9B")
@@ -70,13 +68,14 @@ struct Assets <: AbstractAssets
 end
 
 """
-    assets(variant="4B"; precision=:original, graphs=nothing, snapshot=nothing)
+    assets(variant="4B"; precision=:int8, graphs=nothing, snapshot=nothing)
 
-Select a checkpoint and its graphs. `:original` uses the upstream snapshot
-and exported graphs, with optional paths for development. `:int8` loads the
-4B checkpoint, graphs, and tokenizer from its lazy Julia artifacts.
+Select a checkpoint and its graphs. `:int8`, the default, loads the 4B checkpoint,
+graphs, and tokenizer from its lazy Julia artifacts. `:original` uses an upstream
+Hugging Face snapshot and graphs exported with `tools/export_fluxklein.py`, for
+development and for the 9B, which has no artifact.
 """
-function assets(variant::AbstractString = "4B"; precision::Symbol=:original,
+function assets(variant::AbstractString = "4B"; precision::Symbol=:int8,
                 graphs=nothing, snapshot=nothing)
     haskey(REPOS, variant) || throw(ArgumentError("variant is 4B or 9B, got $variant"))
     if precision === :int8
@@ -617,7 +616,7 @@ function groupindices(key, xs)
 end
 
 """
-    generate(jobs::AbstractVector{FluxJob}; steps = 4, variant = "4B", precision = :original,
+    generate(jobs::AbstractVector{FluxJob}; steps = 4, variant = "4B", precision = :int8,
              quantize = false, quantcache = nothing,
              backend = Mantle.defaultbackend()) -> Vector{Array{Float32,3}}
 
@@ -641,7 +640,7 @@ Populate it once on any backend and reuse it to upload INT8 weights directly.
 Use a separate directory for each checkpoint and graph export.
 """
 function generate(jobs::AbstractVector{FluxJob}; steps::Integer = 4, variant::AbstractString = "4B",
-                  precision::Symbol = :original, backend = Mantle.defaultbackend(),
+                  precision::Symbol = :int8, backend = Mantle.defaultbackend(),
                   a::AbstractAssets = assets(variant; precision), quantize::Bool = false,
                   quantcache::Union{Nothing,AbstractString} = nothing)
     encache = quantcache === nothing ? nothing : joinpath(quantcache, "encoder")
@@ -695,7 +694,7 @@ end
 
 """
     generate(prompt; references = [], width = 1024, height = 1024, steps = 4, seed = 42,
-             variant = "4B", precision = :original, backend = Mantle.defaultbackend()) -> Array{Float32,3}
+             variant = "4B", precision = :int8, backend = Mantle.defaultbackend()) -> Array{Float32,3}
 
 One generation, `(width, height, 3)` in [0, 1]: text to image, or with
 `references` (pictures `(W, H, 3)` in [0, 1]) the multi-reference editing the

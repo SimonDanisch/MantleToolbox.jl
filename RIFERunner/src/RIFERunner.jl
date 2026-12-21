@@ -40,8 +40,6 @@ using DNNKernels: loadgraph, readsafetensors, toback, Model
 using GPUFiltering: tofloat, topixel
 using ColorTypes: AbstractRGB, RGB
 
-export rifegraph, rifeweights
-export rife, interpolate!, framesize, RIFE, release!
 
 const KA = KernelAbstractions
 # Through DNNKernels rather than a direct dependency: this package already has

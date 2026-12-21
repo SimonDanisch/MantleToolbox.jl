@@ -10,6 +10,7 @@ compile-time counter is per-process.
 """
 
 using Test, RIFERunner, ColorTypes
+using RIFERunner: RIFE, release!
 using RIFERunner.DNNKernels: readsafetensors
 
 @testset "RIFERunner" begin
@@ -66,6 +67,7 @@ end
 # the zero above means nothing and the test fails on that instead.
 const LATENCY_SUBPROCESS = raw"""
 using RIFERunner, KernelAbstractions, Lava, ColorTypes
+using RIFERunner: framesize, interpolate!, rife
 import Mantle
 const KA = KernelAbstractions
 

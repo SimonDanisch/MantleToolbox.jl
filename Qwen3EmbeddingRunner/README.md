@@ -1,19 +1,28 @@
 # Qwen3EmbeddingRunner
 
-Qwen3-Embedding-0.6B through DNNKernels and Mantle, producing normalized
-1024-dimensional vectors for retrieval.
+[Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) through
+DNNKernels and Mantle: normalized 1024-dimensional vectors for retrieval.
+Apache-2.0.
+
+## Use
 
 ```julia
 using Qwen3EmbeddingRunner
-m = qwen3embedding()
-query = embed_query(m, "macro for data wrangling")
-document = embed(m, "Macros for operating on DataFrames")
+
+m = Qwen3EmbeddingRunner.model()     # or model(; device = Mantle.Device("radeon"))
+v = m("Macros for operating on DataFrames")   # Vector{Float32}, unit length
+close(m)
 ```
 
-The graph, fp16 weights, host embedding table, retrieval instruction and tokenizer
-are the lazy `qwen3embedding` artifact in `Artifacts.toml`. First use downloads it;
-later environments on the same machine reuse the cached artifact.
-The `qwen3embedding-refs` artifact holds only the fp32 parity-test fixtures.
+| argument | |
+|---|---|
+| `text` | the text to embed |
 
-Upstream: [Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B).
-License: Apache-2.0; its license and attribution travel with the artifacts.
+Two texts are as similar as the dot product of their vectors.
+
+## Assets
+
+The graph, fp16 weights, host embedding table, retrieval instruction and
+tokenizer are the lazy `qwen3embedding` artifact, downloaded on first use; its
+license and attribution travel with it. The `qwen3embedding-refs` artifact holds
+only the fp32 parity-test fixtures.

@@ -54,6 +54,7 @@ end
 # the zero above means nothing and the test fails on that instead.
 const LATENCY_SUBPROCESS = raw"""
 using DepthAnythingRunner, KernelAbstractions, Lava, ColorTypes
+using DepthAnythingRunner: depthanything, depthmap!
 import Mantle
 const KA = KernelAbstractions
 

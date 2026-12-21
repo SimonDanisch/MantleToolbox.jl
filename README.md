@@ -71,11 +71,12 @@ interactive SAM 2.1 directly in a browser. See the [demo build guide](DemoApp/we
 | [`Hunyuan3DRunner`](Hunyuan3DRunner/README.md) | Hunyuan3D-2.1 shape: a mesh from one picture | **non-commercial** |
 | [`WhisperRunner`](WhisperRunner/README.md) | Whisper large-v3-turbo: speech to text | MIT |
 | [`KokoroRunner`](KokoroRunner/README.md) | Kokoro-82M: text to speech, 54 voices | Apache-2.0 |
-| [`BonsaiRunner`](BonsaiRunner/README.md) | Ternary Bonsai 2 27B: a language model in 1.58 bits | see upstream |
-| [`HorizonRunner`](HorizonRunner/README.md) | K2 Horizon 32B: Q4_K_M generation, graphs/tokenizer/weights as lazy artifacts | Apache-2.0 |
+| [`BonsaiRunner`](BonsaiRunner/README.md) | Ternary Bonsai 2 27B: a chat model in 1.58 bits | see upstream |
+| [`HorizonRunner`](HorizonRunner/README.md) | K2 Horizon 32B: a reasoning chat model, Q4_K_M | Apache-2.0 |
+| [`Qwen35Runner`](Qwen35Runner/README.md) | Qwen3.5 0.8B: a small chat model, Q4_K | Apache-2.0 |
 | [`Qwen3EmbeddingRunner`](Qwen3EmbeddingRunner/README.md) | Qwen3-Embedding-0.6B: text embeddings for retrieval | Apache-2.0 |
 | [`Trellis2Runner`](Trellis2Runner/README.md) | TRELLIS.2: image to textured mesh | see upstream |
-| [`FluxKleinRunner`](FluxKleinRunner/README.md) | FLUX.2-klein 4B and 9B text-to-image and multi-reference editing in 4 steps. Select the original checkpoint or the packed 4B INT8 artifacts. | Apache-2.0 (4B); 9B weights are **non-commercial** |
+| [`FluxKleinRunner`](FluxKleinRunner/README.md) | FLUX.2-klein 4B: text to image and editing with up to two references, in 4 steps, INT8 | Apache-2.0 |
 | [`IdeogramRunner`](IdeogramRunner/README.md) | Ideogram 4.6 Dev NF4 generation and editing with up to two references | [Ideogram model agreement](https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL) |
 
 The repository itself has no LICENSE file yet. The pictures on this page start
@@ -87,17 +88,25 @@ From the MantleToolbox checkout, start Julia with `julia --project=.` and run
 `import Pkg; Pkg.instantiate()`. The project resolves the GPU stack and the
 runner packages together.
 
+Every runner has the same interface. `Runner.model()` loads it, optionally
+on `device = Mantle.Device("radeon")`; calling the model runs it with the
+arguments `Runner.inputs()` lists, in that order; `Runner.outputs()` says what
+comes back; `close` frees its device memory:
+
 ```julia
-using SAM2Runner
-# img[x, y] is a width-first RGB image.
-mask = segment(img, [(0.5, 0.55)])                      # one click, normalized
-mask = segment(img, [(0.3, 0.4), (0.8, 0.9, false)])    # include, and exclude
+using SAM2Runner, FileIO
+
+m = SAM2Runner.model()
+img = load("fox.jpg")
+mask = m(img, [(row = 0.55, column = 0.5, include = true)])     # one click
+mask = m(img, [(row = 0.4, column = 0.3, include = true),
+               (row = 0.9, column = 0.8, include = false)])     # include, and exclude
+close(m)
 ```
 
 Weights download on first use and are shared by every environment on the
-machine; nothing is fetched at install time. Each package README has an example
-and what it produced, and [`docs/examples/`](docs/examples) is the code that made
-every picture here.
+machine; nothing is fetched at install time. Each package README lists its
+arguments and shows what it produced.
 
 The whole thing as one site: `julia --project=<env> docs/make.jl` writes it to
 `docs/build/` with [Bonito](https://github.com/SimonDanisch/Bonito.jl).
@@ -112,8 +121,9 @@ using DemoApp
 server = DemoApp.serve()
 ```
 
-The demo discovers the runner packages in the active Julia project. Open a runner
-in its own tab and choose its GPU. Inference runs on the machine serving the app.
+The demo discovers the runner packages in the active Julia project and builds a
+card for each from `inputs()` and `outputs()`. Open a runner in its own tab and
+choose its GPU. Inference runs on the machine serving the app.
 
 ## On a Radeon 8060S, from the examples
 
@@ -294,10 +304,10 @@ are tested separately on hardware.
 ## Assets
 
 Graphs and weights are Julia artifacts on the `assets-v1` release, not files in
-this repository. Each package writes `assetdir() = @artifact_str("<name>")` and
-reads its assets from there and nowhere else: no environment variable, no
-fallback to a local export, because a fallback is what makes a broken download
-invisible on the one machine that has the export. The `*-refs` artifacts are
+this repository. Each package reads its assets from its artifacts and nowhere
+else: no environment variable, no fallback to a local export, because a fallback
+is what makes a broken download invisible on the one machine that has the
+export. The `*-refs` artifacts are
 PyTorch activations the parity tests compare against; nobody running a model
 downloads them.
 

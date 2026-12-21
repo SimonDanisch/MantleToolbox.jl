@@ -34,8 +34,6 @@ using Mantle: @setup_workload, @compile_workload
 using LazyArtifacts
 using DNNKernels: loadgraph, readsafetensors, toback, Model, call
 
-export basicvsrppgraph, basicvsrppweights
-export basicvsrppmodel, upscale, BasicVSRPP
 
 const KA = KernelAbstractions
 

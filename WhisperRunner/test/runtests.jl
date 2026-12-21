@@ -21,6 +21,7 @@ Julia's compile-time counter is per-process; see SAM2Runner/test for the shape.
 """
 
 using Test, WhisperRunner, KernelAbstractions, Lava, Random
+using WhisperRunner: DecodeOptions, encode_text, transcribe, whisper
 import Mantle
 const KA = KernelAbstractions
 

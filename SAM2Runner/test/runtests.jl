@@ -24,6 +24,7 @@ is one interpolated string per dispatch on a 0.6 s run.
 """
 
 using Test, SAM2Runner, Random
+using SAM2Runner: SAM2, decode, encode, prompt, runsam2, segment
 using DNNKernels: verifygraph, toback
 import Lava
 # This file's OWN scope, which is not the subprocess's: the `import Mantle` below

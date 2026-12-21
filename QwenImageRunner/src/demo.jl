@@ -13,7 +13,7 @@ end
 model(; device=RunnerAPI.defaultdevice()) = QwenImage(device)
 Base.close(::QwenImage) = nothing
 
-function (m::QwenImage)(prompt::AbstractString, references=(), side=512, steps=20, reference_size=1024;
+function (m::QwenImage)(prompt::AbstractString, references=(), side=512, steps=20, reference_size=512;
                        progress=identity)
     image = if isempty(references)
         generate(prompt; width=side, height=side, steps, backend=m.device)

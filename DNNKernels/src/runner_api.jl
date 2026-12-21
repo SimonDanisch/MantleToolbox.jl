@@ -8,12 +8,14 @@ using TOML
 using UUIDs: UUID
 using ColorTypes: RGB, RGBA, red, green, blue
 using FixedPointNumbers: N0f8
+import GeometryBasics
 import Mantle
 
 export Text, Chat, Image, Audio, Video, Points, Mask, Mesh, Regions, Embedding
 export Many, Optional, Scalar, Choice, Toggle
 export Message, PromptPoint, AudioResult, MeshResult, Clip, discover
 export PartialText
+public digest, similarity, answers, picture
 
 abstract type Port end
 
@@ -134,6 +136,78 @@ end
 
 """Convert to the channel-first UInt8 RGBA layout used by 3D and Qwen runners."""
 rgba8(image) = collect(reinterpret(reshape, UInt8, permutedims(RGBA{N0f8}.(image))))
+
+"""
+    digest(port, output) -> Array
+
+What a runner's golden test stores of an `output` of type `port` and compares
+with [`similarity`](@ref): a picture's 8-bit `(width, height, channels)` pixels,
+the cells of a 64^3 grid over a mesh's bounding cube that its vertices fall in,
+a reply's bytes, the pictures of a clip's frames stacked.
+"""
+digest(::Image, image::AbstractMatrix{<:RGB}) = pixelbytes(RGB{N0f8}.(image))
+digest(::Image, image::AbstractMatrix{<:RGBA}) = pixelbytes(RGBA{N0f8}.(image))
+digest(::Mesh, result::MeshResult) = meshcells(meshpoints(result.mesh))
+digest(::Text, reply::AbstractString) = collect(codeunits(reply))
+digest(::Video, clip::Clip) = stack(digest(Image(), frame) for frame in clip.frames)
+
+pixelbytes(image::AbstractMatrix) = permutedims(reinterpret(reshape, UInt8, image), (3, 2, 1))
+
+meshpoints(mesh::NamedTuple{(:vertices, :faces)}) = eachcol(mesh.vertices)
+meshpoints(mesh::GeometryBasics.AbstractMesh) = GeometryBasics.coordinates(mesh)
+
+"The sorted linear indices of the cells of an `n`^3 grid over the points' bounding cube that hold a point."
+function meshcells(points; n::Integer = 64)
+    lo = reduce((a, p) -> min.(a, Float64.(Tuple(p))), points; init = (Inf, Inf, Inf))
+    hi = reduce((a, p) -> max.(a, Float64.(Tuple(p))), points; init = (-Inf, -Inf, -Inf))
+    side = maximum(hi .- lo)
+    centre = (lo .+ hi) ./ 2
+    cell(x, c) = clamp(floor(Int, ((x - c) / side + 0.5) * n), 0, n - 1)
+    cells = Int32[cell(p[1], centre[1]) + n * cell(p[2], centre[2]) + n^2 * cell(p[3], centre[3]) for p in points]
+    return sort!(unique!(cells))
+end
+
+"""
+    similarity(port, got, want) -> Float64
+
+How close the [`digest`](@ref) `got` of a runner's output is to the stored `want`:
+the PSNR in dB for pictures and clips, the intersection over union of the
+occupied cells for meshes, and for text the share of `want` that `got`
+reproduces before the first byte that differs.
+"""
+function similarity(::Union{Image,Video}, got::AbstractArray{UInt8}, want::AbstractArray{UInt8})
+    size(got) == size(want) || throw(DimensionMismatch("output $(size(got)), stored answer $(size(want))"))
+    mse = sum(i -> (Float64(got[i]) - Float64(want[i]))^2, eachindex(got, want)) / length(want)
+    return 10 * log10(255^2 / mse)
+end
+similarity(::Mesh, got::AbstractVector{Int32}, want::AbstractVector{Int32}) =
+    length(intersect(got, want)) / length(union(got, want))
+function similarity(::Text, got::AbstractVector{UInt8}, want::AbstractVector{UInt8})
+    differs = findfirst(i -> i > length(got) || got[i] != want[i], eachindex(want))
+    return (differs === nothing ? length(want) : differs - 1) / length(want)
+end
+
+"""
+    answers(runner::Module, cases, stored; device = defaultdevice()) -> Dict{String,Array}
+
+Load `runner.model(; device)` as DemoApp does, run `cases(model, stored)`, which
+returns the model's outputs by name, close the model and return each output's
+[`digest`](@ref). A runner's `test/goldencases.jl` defines `cases`; its tests compare
+the result with the answers stored next to it and `tools/make_goldens.jl` stores them.
+"""
+function answers(runner::Module, cases, stored; device = defaultdevice())
+    model = runner.model(; device)
+    outputs = try
+        cases(model, stored)
+    finally
+        close(model)
+    end
+    port = runner.outputs()
+    return Dict{String,Array}(name => digest(port, output) for (name, output) in outputs)
+end
+
+"An 8-bit `(width, height, channels)` picture, as stored by [`digest`](@ref), as the image DemoApp passes."
+picture(pixels::AbstractArray{UInt8,3}) = color_image(pixels ./ 255f0)
 
 """
     discover(project=Base.active_project())

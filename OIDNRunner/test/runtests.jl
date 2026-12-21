@@ -1,4 +1,5 @@
 using Test, OIDNRunner, Mantle
+using OIDNRunner: OIDNDenoiser, denoise, prefilter
 using .OIDNRunner.DNNKernels
 
 const exports = joinpath(@__DIR__, "references")

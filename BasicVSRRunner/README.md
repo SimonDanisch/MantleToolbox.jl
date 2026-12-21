@@ -1,34 +1,38 @@
 # BasicVSRRunner
 
 [BasicVSR++](https://github.com/ckkelvinchan/BasicVSR_PlusPlus) (REDS4) on Lava:
-4x upscaling of a short clip, each frame aligned against its neighbours through
+4x upscaling of a clip, each frame aligned against its neighbours through
 optical flow and deformable convolution. Apache-2.0.
 
-## Upscaling a clip
+## Use
 
 ```julia
 using BasicVSRRunner
-import KernelAbstractions as KA
+using BasicVSRRunner: RunnerAPI
 
-m  = basicvsrppmodel()
-lq = zeros(Float32, 64, 64, 3, 5, 1)   # (W, H, RGB, T, 1) in [0, 1]
-hr = upscale(m, lq)                    # (256, 256, 3, 5, 1) on the device
-KA.synchronize(m.backend)
+m = BasicVSRRunner.model()            # or model(; device = Mantle.Device("radeon"))
+clip = RunnerAPI.Clip(frames, 24.0)   # frames: (height, width) colour matrices
+hr = m(clip)                          # a Clip of 256x256 frames at the same fps
+close(m)
 ```
 
-The graph is static: five 64x64 frames. Another clip length or frame size needs
-a new artifact, not an argument.
-The output is not clamped; the model overshoots edges slightly.
+| argument | |
+|---|---|
+| `clip` | the frames and their frame rate |
+
+The network is static: it reads five 64x64 frames at a time. Every frame is
+brought to 64x64 by picking pixels, then upscaled to 256x256, five at a time.
 
 **The degradation matters.** REDS4's low-resolution frames are MATLAB
 `imresize(x, 1/4, 'bicubic')`, and that is what the model learned to invert.
-Frames reduced another way, an area mean for example, come back with ringing and
-vertical streaks. The example has a `bicubicdown` that matches the training data.
+Pass 64x64 frames reduced that way. Frames reduced another way, or larger frames
+the runner has to subsample, come back with ringing and vertical streaks. The
+output is not clamped; the model overshoots edges slightly.
 
 ## Examples
 
-Five 256x256 windows of the fox, 3 px apart, reduced to 64x64 and upscaled back:
-[`docs/examples/basicvsr.jl`](../docs/examples/basicvsr.jl).
+Five 256x256 windows of the fox, 3 px apart, reduced to 64x64 with a bicubic
+filter that matches the training data, and upscaled back:
 
 <img src="../media/basicvsr/fox.jpg" width="1024">
 
@@ -42,4 +46,4 @@ on a synthetic clip against values written by `tools/verify_basicvsrpp.py`.
 
 ## Assets
 
-One artifact, `basicvsrpp` (26 MB, fp32).
+One artifact, `basicvsrpp` (26 MB, fp32), downloaded on first use.

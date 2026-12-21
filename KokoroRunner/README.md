@@ -5,29 +5,37 @@
 device; the host turns text into phonemes with a Julia port of misaki's lexicon
 lookup.
 
-## Speaking
+## Use
 
 ```julia
 using KokoroRunner
+using KokoroRunner: RunnerAPI
 
-k = Kokoro()
-audio = speak(k, "The quick brown fox jumps over the lazy dog."; voice = "af_heart")
-# Vector{Float32}, mono, SAMPLERATE = 24000
+m = KokoroRunner.model()             # or model(; device = Mantle.Device("radeon"))
+speech = m("The quick brown fox jumps over the lazy dog.", "af_heart")
+speech.samples                       # Vector{Float32}, mono
+speech.sample_rate                   # 24000
+vulkan = m(nothing, "bm_george", 1.2, "vˈʌlkən")    # "Vulkan", from phonemes
+close(m)
 
-pronounce!(k, "Vulkan" => "vˈʌlkən")      # teach it a word
-audio = speak(k; phonemes = phonemize(k, "Hello world"), voice = "bm_george", speed = 1.2)
+RunnerAPI.choicevalues(KokoroRunner.inputs().voice)   # the voices
 ```
 
-`voices(k)` lists them: `af_*` and `am_*` are American, `bf_*` and `bm_*`
-British, and the English lexicon covers those four; any other voice wants
-`phonemes =` directly. The lexicon has 90k words and no proper nouns, and a word
-it does not know is **dropped** with a warning rather than guessed, which is what
-`pronounce!` is for. `speed` scales the predicted durations, so the pitch stays.
-`trim = true` cuts leading and trailing silence.
+| argument | |
+|---|---|
+| `text` | what to say, or `nothing` when `phonemes` are given |
+| `voice` | default `"af_heart"` |
+| `speed` | 0.5 to 2.0, default 1.0; scales the durations, so the pitch stays |
+| `phonemes` | IPA phonemes to speak instead of `text`; default `nothing` |
+
+`af_*` and `am_*` voices are American, `bf_*` and `bm_*` British, and the English
+lexicon covers those four; any other voice wants `phonemes`. The lexicon has 90k
+words and no proper nouns, and a word it does not know is **dropped** with a
+warning rather than guessed; spell such words out as phonemes.
 
 ### Word stress
 
-Inline controls use the Kokoro/Misaki demo syntax, e.g.
+Inline controls in `text` use the Kokoro/Misaki demo syntax, e.g.
 `"A wider opening, [not](-1) just [better](+2) glass."`:
 
 - `[word](-1)` demotes primary stress to secondary.
@@ -39,12 +47,9 @@ Inline controls use the Kokoro/Misaki demo syntax, e.g.
 These are stress levels, not volume controls: raising a word already bearing
 primary stress need not change it. Labels can contain multiple words; the level
 then applies to each word. The markup is not spoken. Other link targets are
-rejected; phoneme overrides still use `pronounce!` or `phonemes =`.
+rejected.
 
 ## Examples
-
-[`docs/examples/speech.jl`](../docs/examples/speech.jl), written as MP3 through
-the ffmpeg the package already depends on:
 
 | voice | text | audio |
 |---|---|---|

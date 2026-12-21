@@ -1,4 +1,5 @@
 using Test, Artifacts, Qwen3EmbeddingRunner
+using Qwen3EmbeddingRunner: embed, embed_long, embed_query, qwen3embedding
 using Qwen3EmbeddingRunner: assetdir, refsdir, ready, tokens, bucket, DNNKernels, JSON3
 using .DNNKernels: readsafetensors
 
