@@ -1,5 +1,6 @@
 module OIDNRunnerVideoEditorExt
-using OIDNRunner, VideoEditor
+using OIDNRunner: OIDNRunner, OIDNDenoiser
+import VideoEditor
 const KA = OIDNRunner.KA
 
 # One denoiser per device the frames come from: the networks run where the
