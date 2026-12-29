@@ -10,7 +10,7 @@ compile-time counter is per-process.
 """
 
 using Test, RIFERunner, ColorTypes
-using RIFERunner: RIFE, release!
+using RIFERunner: RIFE, interpolate!, release!, rife
 using RIFERunner.DNNKernels: readsafetensors
 
 @testset "RIFERunner" begin

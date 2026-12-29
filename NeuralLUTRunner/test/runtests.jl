@@ -10,7 +10,7 @@ compile-time counter is per-process.
 """
 
 using Test, NeuralLUTRunner, ColorTypes
-using NeuralLUTRunner: NeuralLUT
+using NeuralLUTRunner: NeuralLUT, grade!, neurallut, predictlut
 using NeuralLUTRunner.DNNKernels: readsafetensors
 import KernelAbstractions as KA
 

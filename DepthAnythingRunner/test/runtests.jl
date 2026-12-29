@@ -10,6 +10,7 @@ compile-time counter is per-process.
 """
 
 using Test, DepthAnythingRunner, ColorTypes
+using DepthAnythingRunner: depthanything, depthmap!
 using DepthAnythingRunner.DNNKernels: readsafetensors
 
 @testset "DepthAnythingRunner" begin
