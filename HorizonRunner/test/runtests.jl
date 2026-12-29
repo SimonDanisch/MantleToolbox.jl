@@ -220,7 +220,7 @@ include("artifacts.jl")
 end
 
 # The uniform API, called as DemoApp calls it, against the answers that
-# tools/make_goldens.jl stored on an RTX 4000 Ada.
+# tools/make_goldens.jl stored on a Radeon 8060S.
 using DNNKernels: RunnerAPI, readsafetensors
 include("goldencases.jl")
 @testset "golden answers" begin

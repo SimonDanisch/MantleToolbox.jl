@@ -5,6 +5,8 @@ inputs() = (messages=RunnerAPI.Chat(), max_tokens=RunnerAPI.Scalar("Max new toke
             effort=RunnerAPI.Choice("Reasoning effort", ["low", "medium", "high"]; default="medium"))
 outputs() = RunnerAPI.Text("Reply")
 
+const EFFORT_TAGS = Dict("low" => "ifm|think_faster", "medium" => "ifm|think_fast", "high" => "ifm|think")
+
 struct HorizonChat{M}
     network::M
     tokenizer::BPE.QwenTokenizer
@@ -48,15 +50,17 @@ function chat_prompt(messages, effort)
             print(io, "<|ifm|im_start|>", message.role, '\n', message.content, "<|ifm|im_end|>")
         end
     end
-    tags = Dict("low" => "ifm|think_faster", "medium" => "ifm|think_fast", "high" => "ifm|think")
-    print(io, "<|ifm|im_start|>assistant\n<", tags[effort], ">\n")
+    print(io, "<|ifm|im_start|>assistant\n<", EFFORT_TAGS[effort], ">\n")
     return String(take!(io))
 end
 
 function (m::HorizonChat)(messages, max_tokens=128, effort="medium"; progress=identity)
     ids = BPE.encode(m.tokenizer, chat_prompt(messages, effort); split=m.split)
     tokens = generate(m.network, ids; maxnew=max_tokens, stop=(1, 250019))
-    return BPE.decode(m.tokenizer, filter(id -> id ∉ (1, 250019), tokens))
+    reply = BPE.decode(m.tokenizer, filter(id -> id ∉ (1, 250019), tokens))
+    # Match the reply portion that chat_prompt writes for earlier turns.
+    closing = findlast("</" * EFFORT_TAGS[effort] * ">", reply)
+    return closing === nothing ? reply : String(lstrip(reply[nextind(reply, last(closing)):end], '\n'))
 end
 
 Base.close(m::HorizonChat) = close(m.network.model)
