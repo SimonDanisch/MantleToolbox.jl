@@ -274,7 +274,7 @@ function planned_copy_program(plan, op, cont, mode, Tg, address::CopyAddress, AI
             fetched(q,first_value)
         else
             elements=[:(shared_element($(fetched(sq,sv)),$(sv%chunk))) for (sq,sv) in store.sources]
-            packed_chunk(elements, unit == sw ? t.storage : nothing)
+            unit == 1 ? only(elements) : packed_chunk(elements, unit == sw ? t.storage : nothing)
         end
         push!(stores[store.ready+1].args,unit==sw ? :(@inbounds $s[$(dest(n))+off]=$value) :
             :(plan_store_part!(pointer($s),off*$I($sw)+$(dest(n)),$value,$T)))

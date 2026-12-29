@@ -14,7 +14,7 @@ Base.eltype(::BlockPackedWeights) = Float16
 gemvok(::BlockPackedWeights) = false
 
 struct BlockPackedSource end
-source_storage_type(::BlockPackedSource, tile) = V4h
+source_storage_type(::BlockPackedSource, tile) = stagingtype(tile) === Float16 ? V4h : V4f
 source_names(::BlockPackedSource) = (:decode_weight, :weight_arrays, :packed_k)
 source_matches(::BlockPackedSource, op, shape) = op === :A
 operand_element_type(::BlockPackedSource, storage) = Float16
@@ -22,8 +22,10 @@ source_setup(::BlockPackedSource, access, t) = nothing
 
 @generated function with_packed_copy(::Val{P}, ::Val{Owner}, ::Val{Source}) where {P,Owner,Source}
     tile = plan_tile(P)
+    # The decoder owns one row at a time. Register tiles read across rows.
+    store = SharedStore(atomof(tile) <: OuterProduct ? 1 : nothing)
     a = CopyPlan(Owner, Source, P.copy_a.destination,
-                 GlobalLoad(shape_size(layout_shape(Owner.layout)[2]); bounds = copy_bounds(isexact(tile))))
+                 GlobalLoad(shape_size(layout_shape(Owner.layout)[2]); bounds = copy_bounds(isexact(tile))), store)
     GemmPlan(tile, a, P.copy_b; matrix = P.matrix, pipeline = P.pipeline, traversal = P.traversal,
              storage_elements = plan_placement(P))
 end
@@ -40,7 +42,7 @@ function source_fetch!(::BlockPackedSource, setup, t, rep)
     body = Expr(:block, :($key = kf + $(t.kk(0, rep))), :($data = $weights))
     for w in 0:W-1
         v = w * chunk
-        push!(body.args, :($(t.fetched(rep, v)) = $data[$(w+1)]))
+        push!(body.args, :($(t.fetched(rep, v)) = tosmem($(stagingtype(t.tile)), $data[$(w+1)])))
     end
     return body
 end
@@ -58,7 +60,7 @@ function block_packed_ownership(tile, (run, span))
     return LogicalMap(make_layout(layout_mode(partition, 1), values, layout_mode(partition, 2)), (m, k))
 end
 
-function block_packed_specs(op, facts, keys; alternatives = false)
+function block_packed_specs(op, facts, keys; alternatives = false, matrix_only = false)
     # Promote at least a full packed block, just as a dense K tile has to cover
     # the reduction depth of an MMA atom. Preserve IREE's other size-class seeds.
     seeding = bounds -> begin
@@ -73,6 +75,12 @@ function block_packed_specs(op, facts, keys; alternatives = false)
         candidate = PlanSpec(staged.tile, staged.contract, staged.layouts, staged.pipeline,
                              spec.traversal, staged.padded)
         candidate in specs || push!(specs, candidate)
+    end
+    if !matrix_only && (alternatives || isempty(matrix_intrinsics(facts, op.Ta, op.Tb)))
+        # Each copy decodes both halves of a packed block in one K tile.
+        accepts = tile -> block_packed_ownership(tile, keys) !== nothing
+        tile = fit_register_tile(op, facts; min_k=last(keys), accepts)
+        tile === nothing || push!(specs, tile_spec(tile, ScalarOperands(), op, facts; stages=(0, 1, :pipeliner)))
     end
     return specs
 end
@@ -115,23 +123,23 @@ function build(spec::PlanSpec, op::BlockPackedOperation)
     return with_packed_copy(Val(build(spec, op.gemm)), Val(owner), Val(BlockPackedSource()))
 end
 
-function tuning_plans(dev, C, A::BlockPackedWeights, B; alternatives = true, β = 0f0)
+function tuning_plans(dev, C, A::BlockPackedWeights, B; alternatives = true, β = 0f0, matrix_only = false)
     m, n, k = checkdims(C, A, B)
     k % last(A.keys) == 0 && minimum((m, n, k)) > 0 || return GemmPlan[]
     op = BlockPackedOperation(C, A, B; β)
     op === nothing && return GemmPlan[]
     facts = Mantle.DeviceCaps(Mantle.caps(dev); mapped_matrix = false)
     plans = GemmPlan[]
-    for spec in block_packed_specs(op.gemm, facts, op.keys; alternatives)
+    for spec in block_packed_specs(op.gemm, facts, op.keys; alternatives, matrix_only)
         plan = build(spec, op)
         plan === nothing || push!(plans, plan)
     end
     return plans
 end
 
-function derivedexecution(dev, C, A::BlockPackedWeights, B; β = 0f0)
+function derived_block_packed(dev, C, A, B; β = 0f0, matrix_only = false)
     m, n, k = checkdims(C, A, B)
-    for alternatives in (false, true), plan in tuning_plans(dev, C, A, B; alternatives, β)
+    for alternatives in (false, true), plan in tuning_plans(dev, C, A, B; alternatives, β, matrix_only)
         splits = splitsfor(plan, plan_facts(dev, plan), m, n, k)
         for count in (splits == 1 ? (1,) : (splits, 1))
             choice = prepare_execution(plan, count, dev, C, A, B; β)
@@ -141,10 +149,18 @@ function derivedexecution(dev, C, A::BlockPackedWeights, B; β = 0f0)
     return nothing
 end
 
-function block_packed_execution(dev, C, A::BlockPackedWeights, B; epi = identity)
+function derivedexecution(dev, C, A::BlockPackedWeights, B; β = 0f0)
+    choice = derived_block_packed(dev, C, A, B; β)
+    choice === nothing && throw(UnsupportedPlan("no generated $(A.format) plan for this product"))
+    return choice
+end
+
+function block_packed_execution(dev, C, A::BlockPackedWeights, B; epi = identity, matrix_only = false)
     measured = measuredchoice(dev, C, A, B; epi)
-    measured === nothing || return measured
-    return derivedexecution(dev, C, A, B)
+    if measured !== nothing && (!matrix_only || atomof(plan_tile(measured.config)) <: Cooperative)
+        return measured
+    end
+    return derived_block_packed(dev, C, A, B; matrix_only)
 end
 
 function gemm_launches(choice::ExecutionChoice, C, A::BlockPackedWeights, B;

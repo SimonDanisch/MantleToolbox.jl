@@ -573,7 +573,7 @@ function kquant_matrix_possible(caps, ::Type{T}, m, k, n) where {T}
     op = MantleBLAS.GemmOperation(m, n, k, Float16, Float16, T, (:k, :k), false)
     facts = Mantle.DeviceCaps(caps; mapped_matrix = false)
     for alternatives in (false, true)
-        plans = MantleBLAS.block_packed_specs(op, facts, KQUANT_COPY_KEYS; alternatives)
+        plans = MantleBLAS.block_packed_specs(op, facts, KQUANT_COPY_KEYS; alternatives, matrix_only = true)
         any(p -> MantleBLAS.block_packed_ownership(p.tile, KQUANT_COPY_KEYS) !== nothing, plans) && return true
     end
     return false

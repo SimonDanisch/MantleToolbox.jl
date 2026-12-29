@@ -4815,7 +4815,7 @@ function gemm!(emitctx::EmitCtx, op::Op, out, A, B; bias = nothing, epi = identi
         if N > Q4K_GEMV_COLUMNS[] && prepared === nothing && eltype(B) === Float16
             weight = packed_kquant(A)
             packed_epi = bias === nothing ? epi : identity
-            choice = MantleBLAS.block_packed_execution(dev, out, weight, B; epi = packed_epi)
+            choice = MantleBLAS.block_packed_execution(dev, out, weight, B; epi = packed_epi, matrix_only = true)
             if choice !== nothing
                 partials = choice.splits == 1 ? nothing : scratch(emitctx, Float32, Mm, N, choice.splits)
                 launches = MantleBLAS.gemm_launches(choice, out, weight, B; device = dev, epi = packed_epi, partials)

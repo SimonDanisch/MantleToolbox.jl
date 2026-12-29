@@ -51,12 +51,12 @@ function decode_packed_weights!(out, words, scales, codebook, decode, k, n)
     return nothing
 end
 
-@testset "Packed NF4 weight decoding on the device" begin
+@testset "Packed NF4 decoding and projection on the device" begin
     dev = Mantle.Device()
-    rows, k = 3, 128
+    rows, k = 77, 192
     codes = UInt8[mod(3key + 5row + key ÷ 8, 16) for key in 0:k-1, row in 0:rows-1]
     packed_bytes = vec((codes[1:2:end, :] .<< 4) .| codes[2:2:end, :])
-    scales = Float32[0.5, 2, 1, 4, 0.25, 0.75]
+    scales = Float32[2f0 ^ (mod(3row + block, 7) - 3) for row in 0:rows-1 for block in 0:k÷64-1]
     codebook = Float32.(range(-1, 1; length=16))
     key = "test.weight"
     raw = Dict{String,Any}(
@@ -70,6 +70,10 @@ end
     @test IR.weight(weights, key; matrix=true) === packed
 
     out = Mantle.Buffer(dev, Float16, (k, rows))
+    columns = 21
+    input = Float16[(mod((2i + 3j) * (i + j), 19) - 9) / 16 for i in 1:k, j in 1:columns]
+    activation = Mantle.Buffer(dev, input)
+    product = Mantle.Buffer(dev, Float32, (rows, columns))
     try
         graph = Mantle.Graph(dev)
         n = rows * k ÷ 16
@@ -82,8 +86,15 @@ end
                            scales[(row - 1) * (k ÷ 64) + (col - 1) ÷ 64 + 1]
                            for col in 1:k, row in 1:rows]
         @test Array(Mantle.storage(out)) == expected
+
+        graph = Mantle.Graph(dev)
+        IR.BLAS.gemm_dispatch!(graph, product, packed, activation; name="nf4-projection")
+        Mantle.runonce!(graph)
+        Mantle.waitidle(dev)
+        reference = transpose(Float32.(expected)) * Float32.(input)
+        @test Array(Mantle.storage(product)) ≈ reference rtol=1e-5
     finally
-        foreach(Mantle.free!, (out, packed.arrays...))
+        foreach(Mantle.free!, (out, activation, product, packed.arrays...))
     end
 end
 

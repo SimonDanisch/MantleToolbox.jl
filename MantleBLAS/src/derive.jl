@@ -445,14 +445,15 @@ end
 
 """IREE's `fitScheduleInSharedMemory` (GPUHeuristics.cpp 239-287): until `valid`, take one
 tile from M, else N, else K, then one subgroup from M, else N. With `shrink_n=false`,
-keep the number of N tiles while fitting the other dimensions. Return `nothing` if none fit."""
-function fit_schedule(s::MMASchedule, valid; shrink_n::Bool=true)
+keep the number of N tiles while fitting the other dimensions. Keep at least
+`min_k_tiles` reduction tiles. Return `nothing` if none fit."""
+function fit_schedule(s::MMASchedule, valid; shrink_n::Bool=true, min_k_tiles::Int=1)
     while !valid(s)
         if s.m_tiles > 1
             s = MMASchedule(s.intrinsic, s.m_subgroups, s.n_subgroups, s.m_tiles - 1, s.n_tiles, s.k_tiles)
         elseif shrink_n && s.n_tiles > 1
             s = MMASchedule(s.intrinsic, s.m_subgroups, s.n_subgroups, s.m_tiles, s.n_tiles - 1, s.k_tiles)
-        elseif s.k_tiles > 1
+        elseif s.k_tiles > min_k_tiles
             s = MMASchedule(s.intrinsic, s.m_subgroups, s.n_subgroups, s.m_tiles, s.n_tiles, s.k_tiles - 1)
         elseif s.m_subgroups > 1
             s = MMASchedule(s.intrinsic, s.m_subgroups - 1, s.n_subgroups, s.m_tiles, s.n_tiles, s.k_tiles)
@@ -687,6 +688,13 @@ remainder in its tail loop, where IREE's greatest common divisor with an unalign
 (`getBestKTileSizes`, 4 for K = 300) leaves the copies of a skinny operand (N = 1) fewer
 16-byte vectors than threads."""
 function register_tile(op::GemmOperation, facts)
+    tile = fit_register_tile(op, facts)
+    tile === nothing &&
+        throw(ArgumentError("no register tile fits a $(op.M)x$(op.N)x$(op.K) product with layouts $(op.layouts) on this device"))
+    return tile
+end
+
+function fit_register_tile(op::GemmOperation, facts; min_k::Int=1, accepts=Returns(true))
     L = register_lanes(facts); AT = register_atom(L); contract = ScalarOperands()
     intrinsic = (atom_m(AT), atom_n(AT), 1)
     problem = (op.M, op.N, op.K)
@@ -696,13 +704,16 @@ function register_tile(op::GemmOperation, facts)
     # K further within the original fit can only reduce the number of copies.
     widths = (base.subgroups, base.subgroups ÷ 2, 1)
     for subgroups in widths, (bounds, aligned) in ((problem, true), (padded_problem(problem), true), (problem, false))
-        seeds = adjust_seeds(MMASeeds(subgroups, base.tiles, base.k_tiles, base.k_elements), bounds, intrinsic, facts.cores)
+        seeds = adjust_seeds(MMASeeds(subgroups, base.tiles, base.k_tiles, max(base.k_elements, min_k)),
+                             bounds, intrinsic, facts.cores)
         s = optimal_schedule(bounds, intrinsic, seeds)
         aligned || (s = MMASchedule(s.intrinsic, s.m_subgroups, s.n_subgroups, s.m_tiles, s.n_tiles, seeds.k_elements))
-        fitted = fit_schedule(s, x -> valid_schedule(x, bounds, L, contract, op.layouts, (op.Ta, op.Tb), Float32, 0, facts, aligned))
+        valid = x -> valid_schedule(x, bounds, L, contract, op.layouts, (op.Ta, op.Tb), Float32, 0, facts, aligned) &&
+                     accepts(schedule_tile(x, AT, L, true))
+        fitted = fit_schedule(s, valid; min_k_tiles=min_k)
         fitted === nothing || return schedule_tile(fitted, AT, L, true)
     end
-    throw(ArgumentError("no register tile fits a $(op.M)x$(op.N)x$(op.K) product with layouts $(op.layouts) on this device"))
+    return nothing
 end
 
 """Tensile's WMMA solution 99 as a tile (MT 128x128, DepthU 32, four wave32 subgroups),

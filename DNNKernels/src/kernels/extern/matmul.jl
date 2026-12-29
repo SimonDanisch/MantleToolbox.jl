@@ -344,7 +344,7 @@ function matmul!(ctx, ::MMKQuantPlan, out, A, B, bias, epi; gemm=NamedTuple())
     dev = M.todevice(ctx.backend)
     weight = packed_kquant(A)
     if bias === nothing && eltype(B) === Float16
-        choice = MantleBLAS.block_packed_execution(dev, out, weight, B; epi)
+        choice = MantleBLAS.block_packed_execution(dev, out, weight, B; epi, matrix_only = true)
         if choice !== nothing
             M.runlaunches!(dev, MantleBLAS.gemm_launches(choice, out, weight, B; device = dev, epi))
             return out
