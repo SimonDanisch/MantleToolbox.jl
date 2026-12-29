@@ -92,5 +92,5 @@ WhisperRunner = {path = "WhisperRunner"}
 Lava = {url = "https://github.com/SimonDanisch/Lava.jl", rev = "main"}
 Mantle = {url = "https://github.com/SimonDanisch/Mantle.jl", rev = "main", subdir = "Mantle"}
 Shaders = {url = "https://github.com/SimonDanisch/Mantle.jl", rev = "main", subdir = "Shaders"}
-Metal = {url = "https://github.com/JuliaGPU/Metal.jl", rev = "main"}
+Metal = {url = "https://github.com/JuliaGPU/Metal.jl", rev = "v1.13.0"}
 Raycore = {url = "https://github.com/JuliaGeometry/Raycore.jl", rev = "master"}
