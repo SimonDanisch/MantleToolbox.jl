@@ -233,7 +233,7 @@ function attention(g, q, k, v, name; mask=nothing)
     d, nt, h = size(q)
     out = temporary(g, Float16, d, nt, h)
     BLAS.attention_dispatch!(g, out, q, k, v; name, mask) === nothing &&
-        error("No generated attention plan for $name with $(size(q))")
+        DK.gemm_attention_dispatch!(g, out, q, k, v; name, mask)
     flat = temporary(g, Float16, d*h, nt)
     M.dispatch!(g, flatten_heads!, (flat, out, Int32(d), Int32(nt), Int32(h), Int32(length(out)), Int32(0)),
                 length(out); group=256, name=name*".flatten")
@@ -520,7 +520,7 @@ function DK.emitop!(ctx::DK.EmitCtx, op::DK.Op, ::Val{Symbol("ideogram.attention
     out = M.viewof(dst,(size(v,1),size(q,2),size(q,3),size(q,4)))
     scale = Float32(get(op.attrs,"scale",1.0))
     BLAS.attention_dispatch!(ctx.g,out,q,k,v;name=op.id,scale) === nothing &&
-        error("No generated decoder attention plan for $(size(q))")
+        DK.gemm_attention_dispatch!(ctx.g, out, q, k, v, scale; name=op.id)
     return dst
 end
 

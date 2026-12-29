@@ -617,6 +617,13 @@ end
 const ATTN_SM_LQ = 32          # query rows per workgroup — one warp's worth, coalesced
 const ATTN_SM_CH = 8           # key-axis chunks per row; 32 × 8 = 256 threads
 
+@inline gemm_attention_score(score, ::Nothing, scale, key, query) = score * scale
+
+@inline function gemm_attention_score(score, mask, scale, key, query)
+    query <= size(mask, 2) || return -Inf32
+    @inbounds return muladd(score, scale, Float32(mask[key, query]))
+end
+
 
 """
     attn_softmax_rows!(p, sums, s, scale, nlk)
@@ -628,8 +635,8 @@ divides, exactly as [`attn_softmax16`](@ref) leaves it.
 Two passes over `s`, as before: the maximum has to be known before any `exp`.
 Both are chunked, so each pass reads `Lk / ATTN_SM_CH` elements per thread.
 """
-function attn_softmax_rows!(p, sums, s, scale::Float32,
-                                              nlk::Int32)
+function attn_softmax_rows!(p, sums, s, scale::Float32, nlk::Int32,
+                            mask = nothing, firstquery::Int32 = Int32(0))
     red = KI.localmemory(Float32, Val((ATTN_SM_LQ * ATTN_SM_CH,)))
     t = KI.get_local_id().x - 1
     blk = KI.get_group_id().x - 1
@@ -638,12 +645,13 @@ function attn_softmax_rows!(p, sums, s, scale::Float32,
     ntile = size(s, 1) ÷ ATTN_SM_LQ
     lq = (blk % ntile) * ATTN_SM_LQ + li
     hb = blk ÷ ntile
+    query = firstquery + lq + 1
 
     # ── pass 1: the row maximum
     m = -Inf32
     lk = ci
     @inbounds while lk < nlk
-        m = max(m, Float32(s[lq + 1, lk + 1, hb + 1]) * scale)
+        m = max(m, gemm_attention_score(Float32(s[lq + 1, lk + 1, hb + 1]), mask, scale, lk + 1, query))
         lk += ATTN_SM_CH
     end
     @inbounds red[t + 1] = m
@@ -666,7 +674,7 @@ function attn_softmax_rows!(p, sums, s, scale::Float32,
     acc = 0.0f0
     lk = ci
     @inbounds while lk < nlk
-        e = exp(Float32(s[lq + 1, lk + 1, hb + 1]) * scale - mx)
+        e = exp(gemm_attention_score(Float32(s[lq + 1, lk + 1, hb + 1]), mask, scale, lk + 1, query) - mx)
         p[lq + 1, lk + 1, hb + 1] = Float16(e)
         acc += e
         lk += ATTN_SM_CH
@@ -775,11 +783,13 @@ end
 """
 Declare the score product, softmax and value product using MantleBLAS GEMMs.
 Tile along the query axis and reuse the score, probability and output buffers
-one head at a time. Each softmax still sees the entire key axis.
+one head at a time. Each softmax sees the entire key axis and its additive mask.
 """
-function gemm_attention_dispatch!(g::M.Graph, out, q, k, v, scale; name)
-    E, Lq, H, B = size(q)
+function gemm_attention_dispatch!(g::M.Graph, out, q, k, v, scale=nothing; name, mask=nothing)
+    any(iszero, MantleBLAS.check_attention(out, q, k, v, mask)) && return out
+    E, Lq, H, B = MantleBLAS.dims4(q)
     Ev, Lk = size(v, 1), size(v, 2)
+    score_scale = Float32(something(scale, inv(sqrt(Float32(E)))))
     CH = attention_query_chunk(Lq)
     qc = M.Transient.Buffer(g, Float16, (CH, E, 1, 1))
     vt = M.Transient.Buffer(g, Float16, (Lk, Ev, 1, 1))
@@ -799,6 +809,12 @@ function gemm_attention_dispatch!(g::M.Graph, out, q, k, v, scale; name)
         qhead = M.viewof(q, (E, Lq, 1, 1); offset = head * E * Lq)
         khead = M.viewof(k, (E, Lk); offset = head * E * Lk)
         vhead = M.viewof(v, (Ev, Lk, 1, 1); offset = head * Ev * Lk)
+        maskhead = if mask !== nothing
+            batch, channel = divrem(head, H)
+            mh, mb = size(mask, 3), size(mask, 4)
+            slab = min(channel, mh - 1) + mh * min(batch, mb - 1)
+            M.viewof(mask, (Lk, Lq); offset = slab * Lk * Lq)
+        end
         launch!(g, toLEpad, vt, vhead, Ev; name = "$name.transpose_values")
         for firstquery in 0:CH:(Lq - 1)
             n = min(CH, Lq - firstquery)
@@ -806,7 +822,7 @@ function gemm_attention_dispatch!(g::M.Graph, out, q, k, v, scale; name)
                     name = "$name.transpose_queries")
             MantleBLAS.gemm_dispatch!(g, scoremat, qmat, khead; name = "$name.scores")
             M.dispatch!(g, attn_softmax_rows!,
-                        (prob, sums, scores, Float32(scale), Int32(Lk)), CH * ATTN_SM_CH;
+                        (prob, sums, scores, score_scale, Int32(Lk), maskhead, Int32(firstquery)), CH * ATTN_SM_CH;
                         group, name = "$name.softmax")
             MantleBLAS.gemm_dispatch!(g, valuemat, probmat, vmat; name = "$name.values")
             dest = M.viewof(out, (Ev, n, 1, 1); offset = (head * Lq + firstquery) * Ev)
