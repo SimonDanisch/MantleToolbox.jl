@@ -110,9 +110,7 @@ DK.kernelresults(::typeof(dense_gemm_tn!))=(1,)
 
 function linear_batch!(g,out,A::DenseWeight,x,n;name)
     if exactchunk(n)||A.k%DENSE_STEP!=0
-        dispatch(g,BR.dense_gemv_batch_kernel!,
-            (out,A.data,x,Int32(A.k),Int32(A.m),Int32(cld(A.m,4)),Val(Mantle.caps(g.dev).subgroup)),
-            cld(A.m,4)*n*256;name)
+        DK.gemm_kmajor!(g, out, A.data, x, A.k, A.m, n; name)
     else
         dispatch(g,dense_gemm_tn!,(out,A.data,x,Int32(A.k),Int32(A.m),Int32(n)),
             cld(A.m,DENSE_TILE)*cld(n,DENSE_TILE)*256;group=256,name)

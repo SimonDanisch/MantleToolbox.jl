@@ -499,66 +499,17 @@ _transform!(s::BonsaiSession, g, dest, x; permute::Bool=false) =
 function _ptq!(s::BonsaiSession, g, out, name::String, transformed,
                workspace=nothing)
     name in s.model.folded || error("$name is PTQ1 but has no Hadamard declaration")
-    A = _w(s, name)
-    M, K = size(A)
-    N = length(transformed) ÷ K
-    coopmat = workspace !== nothing && N % DNNKernels.PTQ1_COOP_BN == 0 &&
-              M % DNNKernels.PTQ1_COOP_BM == 0 &&
-              K % DNNKernels.PTQ1_COOP_BK == 0 &&
-              eltype(transformed) === Float16 &&
-              DNNKernels.coopmatkernels(s.model.caps)
-    if coopmat
-        blocks = (M ÷ DNNKernels.PTQ1_COOP_BM) *
-                 (N ÷ DNNKernels.PTQ1_COOP_BN)
-        _dispatch!(g, DNNKernels.ptq1_coopmat_kernel!,
-            (out, A.data, transformed, Val(M), Val(N), Val(K)),
-            blocks * DNNKernels.PTQ1_COOP_WG;
-            group=DNNKernels.PTQ1_COOP_WG, name)
-    elseif N == 1 && eltype(transformed) === Float32
-        DNNKernels.ptq1_rows!(g, out, A, transformed; name)
-    else
-        # Single-token prefill stores its transformed input in Float16 too.
-        # The decode kernel reinterprets float4, so only the column kernel may
-        # consume that input; passing it to decode read beyond its extent.
-        # From PTQ1_GEMM_COLS columns, the device's GEMM over a Float16 expansion
-        # takes the multiples of 32; the rest go a few columns at a time, sharing
-        # each decoded weight. The expansion and one pass over it are ~1.3 s a
-        # prompt on an M5, and a product whose columns are no multiple of 8 is not
-        # tiled at all (an 18-token prompt took 6 s); four columns a launch cost
-        # ~28 ms a token.
-        done = if N < PTQ1_GEMM_COLS
-            0
-        else
-            covered = DNNKernels.ptq1_native_gemm!(g, out, A, transformed, N; name)
-            if covered == 0
-                # No native GEMM: the scalar tile kernel, which reuses each weight
-                # across its 32-column tile.
-                mtiles = cld(M, DNNKernels.PTQ1_MM_BM)
-                ntiles = cld(N, DNNKernels.PTQ1_MM_BN)
-                _dispatch!(g, DNNKernels.ptq1_mul_mm_kernel!,
-                    (out, A.data, transformed, Int32(M), Int32(K), Int32(N),
-                     Int32(mtiles)),
-                    mtiles * ntiles * DNNKernels.PTQ1_WG;
-                    group=DNNKernels.PTQ1_WG, name=name)
-                N
-            else
-                covered
-            end
-        end
-        done < N && DNNKernels.ptq1_cols!(g, out, A, transformed, done, N; name)
-    end
-    out
+    return DNNKernels.ptq1_product!(g, out, _w(s, name), transformed;
+                                    allow_matrix = workspace !== nothing, name)
 end
 
 function _recurrent!(s::BonsaiSession, g, q, il::Int, xnorm)
     prefix = "blk.$il."
     _ptq!(s, g, q[:qkv], prefix * "attn_qkv.weight", q[:had5120])
     _ptq!(s, g, q[:z], prefix * "attn_gate.weight", q[:had5120])
-    _dispatch!(g, dense2_gemv_kernel!,
-        (q[:alpha], q[:beta], _w(s, prefix * "ssm_alpha.weight"),
-         _w(s, prefix * "ssm_beta.weight"), xnorm, Int32(length(xnorm)), Int32(48),
-         Val(s.model.caps.subgroup)), 96 * 256;
-        group=256, name=prefix * "ssm_alpha_beta")
+    DNNKernels.gemv_kmajor_pair!(g, q[:alpha], q[:beta],
+        _w(s, prefix * "ssm_alpha.weight"), _w(s, prefix * "ssm_beta.weight"),
+        xnorm; name = prefix * "ssm_alpha_beta")
     convstate, state = s.recurrent[il]
     _dispatch!(g, DNNKernels.depthwise_conv4_kernel!,
         (q[:conv], convstate, q[:qkv], _w(s, prefix * "ssm_conv1d.weight"),
@@ -719,42 +670,9 @@ function _transform_batch!(s::BonsaiSession, g, dest, x, width::Int, ntokens::In
     dest
 end
 
-function _dense_batch!(s::BonsaiSession, g, out, weight, x, K::Int, M::Int,
-                       ntokens::Int, name::String)
-    # The device's own GEMM where it has one for single precision: the weight
-    # expanded once to a Float32 M x K transient (it is BF16 words, stored K-major),
-    # then `out = W * x`. On an M5, 96x5120 by 2048 tokens: 0.86 ms through Metal's
-    # tensor product against 6.8 through `dense_mul_mm_kernel!`, and closer to a
-    # Float64 reference (4.5e-7 against 2.4e-6).
-    if ntokens >= 8 && Mantle.native_gemm_available(g.dev, Float32, Float32, eltype(out)) &&
-       eltype(x) === Float32
-        W = _transient(g, Float32, (M, K))
-        _dispatch!(g, weight_transpose_kernel!, (W, weight, Int32(K), Int32(M)), K * M;
-                   group=256, name=name * ".expand")
-        fused = _native_gemm!(g, Mantle.viewof(out, (M, ntokens)), W,
-                                             Mantle.viewof(x, (K, ntokens)); name)
-        fused === nothing && error(
-            "_dense_batch!: `native_gemm_available` admitted Float32 on $(typeof(g.dev)) " *
-            "and `native_gemm_dispatch!` then declined $(M)x$(ntokens)x$(K) for `$name`.")
-    elseif ntokens >= 8
-        mtiles = cld(M, DENSE_MM_BM)
-        ntiles = cld(ntokens, DENSE_MM_BN)
-        _dispatch!(g, dense_mul_mm_kernel!,
-            (out, weight, x, Int32(K), Int32(M), Int32(ntokens), Int32(mtiles)),
-            mtiles * ntiles * 256; group=256, name)
-    else
-        rows = cld(M, DENSE_ROWS_PER_WG)
-        _dispatch!(g, dense_gemv_batch_kernel!,
-            (out, weight, x, Int32(K), Int32(M), Int32(rows),
-             Val(s.model.caps.subgroup)),
-            rows * ntokens * 256; group=256, name)
-    end
-    out
-end
-
-function _dense_coop_batch!(g, out, weight, xhalf,
-                            K::Int, M::Int, ntokens::Int, name::String)
-    _coop_gemm!(g, Mantle.viewof(out, (M, ntokens)), weight, Mantle.viewof(xhalf, (K, ntokens)); name)
+function _dense_coop_batch!(g, out, weight, xhalf, K::Int, M::Int, ntokens::Int, name::String)
+    DNNKernels.gemm_dispatch!(g, Mantle.viewof(out, (M, ntokens)), weight,
+                              Mantle.viewof(xhalf, (K, ntokens)); name)
     return out
 end
 
@@ -774,10 +692,10 @@ function _recurrent_batch!(s::BonsaiSession, g, q, il::Int, xnorm, ntokens::Int)
             (q[:alpha], q[:beta], q[:alphabeta], Int32(ntokens)),
             48 * ntokens; group=256, name=prefix * "ssm_alpha_beta_split")
     else
-        _dense_batch!(s, g, q[:alpha], _w(s, prefix * "ssm_alpha.weight"),
-                      xnorm, WIDTH, 48, ntokens, prefix * "ssm_alpha_batch")
-        _dense_batch!(s, g, q[:beta], _w(s, prefix * "ssm_beta.weight"),
-                      xnorm, WIDTH, 48, ntokens, prefix * "ssm_beta_batch")
+        DNNKernels.gemm_kmajor!(g, q[:alpha], _w(s, prefix * "ssm_alpha.weight"),
+                               xnorm, WIDTH, 48, ntokens; name = prefix * "ssm_alpha_batch")
+        DNNKernels.gemm_kmajor!(g, q[:beta], _w(s, prefix * "ssm_beta.weight"),
+                               xnorm, WIDTH, 48, ntokens; name = prefix * "ssm_beta_batch")
     end
     convstate, state = s.recurrent[il]
     _dispatch!(g, depthwise_conv4_batch_kernel!,
@@ -898,11 +816,6 @@ end
 # that cost is spread over. On an M5 a 2048-token prompt took 15.7 s in four
 # chunks of 512 and 13.7 in one; the scratch is ~600 KiB a token.
 const PREFILL_CHUNK = 2048
-
-# Where the expansion and GEMM start to beat four columns a launch, measured on an
-# M5: 64 tokens took 1.29 s through the GEMM and 63 took 1.83 four at a time, while
-# 48 took 1.64 as 32 through the GEMM plus 16, against 1.32 for 47 four at a time.
-const PTQ1_GEMM_COLS = 64
 
 # A recording of all 64 layers outruns what the driver allows in ONE submission
 # and is cancelled, which presents as a device loss with nothing naming the

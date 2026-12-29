@@ -82,25 +82,11 @@ function main()
     for (name, E, Lq, Lk, H, B, calls) in ATTN
         q, k, v = f16(backend, E, Lq, H, B), f16(backend, E, Lk, H, B), f16(backend, E, Lk, H, B)
         out = KA.allocate(backend, Float32, E, Lq, H, B); fill!(out, 0f0)
-        # **The plan the MODEL would get, which is unclamped first.**
-        # `emitsdpa!` asks `flashcm_plan` with no clamp and only retries through
-        # `flashcm_padded_plan` when that declines; this file used to force
-        # `clamp = Lk % 32 != 0` instead, which is not the same rule and is
-        # wrong wherever the chosen `BC` divides `Lk` anyway. `sam2-windowed-16`
-        # is exactly that: `Lk = 16` fails `% 32` but the tiling is `(16, 16)`,
-        # and the clamped plan is a different tiling on the staged kernel —
-        # **1.319 ms against 0.568**, so this row reported a shape SAM 2 does
-        # not run, 2.3x slow.
-        plan = DK.flashcm_plan(caps, q, k, v, nothing)
-        plan isa DK.FlashCMPlan ||
-            (plan = DK.flashcm_padded_plan(caps, q, k, v, nothing))
-        if plan isa DK.FlashCMPlan
-            t = best(backend, () -> DK.sdpaflashcm!(ctx, out, plan, q, k, v, Float32(1/sqrt(E))))
-            push!(rows, (kind = "attention", name = name, ms = t,
-                         flops = 2.0 * 2 * Lq * Lk * E * H * B,
-                         params = Dict("E" => E, "Lq" => Lq, "Lk" => Lk, "H" => H,
-                                       "B" => B, "calls" => calls)))
-        end
+        t = best(backend, () -> DK.sdpa(ctx, q, k, v, nothing, inv(sqrt(Float32(E))); out))
+        push!(rows, (kind = "attention", name = name, ms = t,
+                     flops = 2.0 * 2 * Lq * Lk * E * H * B,
+                     params = Dict("E" => E, "Lq" => Lq, "Lk" => Lk, "H" => H,
+                                   "B" => B, "calls" => calls)))
         q = k = v = out = nothing; GC.gc()
     end
 
@@ -117,9 +103,8 @@ function main()
 
     for (name, Mm, Nn, Kk) in GEMM
         a, b = f16(backend, Mm, Kk), f16(backend, Kk, Nn)
-        _, sk = M.coopmat_gemm_shape(Mm, Nn, Kk)
-        c = KA.allocate(backend, Float32, Mm, Nn, max(sk, 1))
-        t = best(backend, () -> M.coopmat_gemm!(c, a, b, Mm, Nn, Kk; partials = c, reduce = false); n = 8, warm = 3)
+        c = KA.allocate(backend, Float32, Mm, Nn)
+        t = best(backend, () -> DK.MantleBLAS.gemm!(c, a, b); n = 8, warm = 3)
         push!(rows, (kind = "gemm-fp16", name = name, ms = t,
                      flops = 2.0 * Mm * Nn * Kk,
                      params = Dict("M" => Mm, "N" => Nn, "K" => Kk)))

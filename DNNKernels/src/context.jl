@@ -114,7 +114,7 @@ launchgroup(dev::M.DeviceCaps) = min(256, dev.workgrouplimit)
     # addressable by a cooperative-matrix kernel. A `Buffer` wrapping exactly
     # such a region would answer `false` to the bare type test and decline a
     # shape the kernel handles, which is what happened to the masked prefill
-    # and to `q8gemm_tiling`. `storage` is the identity on anything that is
+    #. `storage` is the identity on anything that is
     # already an array.
     islavaarray(x) = Mantle.storage(x) isa Mantle.LavaArray
 else
@@ -230,44 +230,12 @@ struct Ctx{B,N,S,P,W,L,R}
     # ── Let an attention whose extents do not divide the tile take the fused
     # cooperative-matrix path anyway, padded and masked.
     #
-    # A property of *this graph run*, which is why it is here and not in the device
-    # (it is not a device fact) and not in a plan (the plan is per call). SAM 2's
-    # decoder wants it and its encoder does not: the decoder's attentions are 23
-    # tokens and want exactly this, while the encoder has six `Lq = 16` calls that
-    # would go along at 50% waste and cost **+2.12 ms of encode** for nothing.
-    # Measured interleaved in one process on the autocast export, which is the
-    # only form that means anything for a 4 ms call on a shared card: decode
-    # 8.24 -> 4.22 ms with the clamp, encode 118.63 -> 120.75. (On an RTX 4000
-    # Ada; the Radeon 8060S APU runs the same encode in ~270 ms — 2.3x is the
-    # card, not a regression.)
-    #
-    # A field and not a `Ref` a caller sets around the decode: `flashcm_tiling`
-    # reads it six frames down, inside `runop!`, and `Ctx` reaches every
-    # `runop!`. It also leaves no state a decoder error could leave switched on
-    # for the next encode.
-    clampattn::Bool
-
-    # ── May attention take the coopmat2 kernel?
-    #
-    # On, because it is measured faster on every shape it accepts — -27% on SAM
-    # 2's global attention blocks and -45% on the windowed ones — and it declines
-    # the rest (`flashcm2_tiling`).
-    #
-    # A field rather than a global for the reason `clampattn` is one: it is a
-    # property of a run. It is the kill switch for a newly routed kernel — the
-    # thing to flip first when attention looks wrong — and `test_flash_cm2.jl`
-    # asserts that flipping it really does hand the call back to `FlashCMPlan`,
-    # because an off switch nothing exercises is one that quietly stops working.
-    #
-    # It is NOT how the model-level A/B is done: `bench_sam2.jl` empties
-    # `wggran` on the device caps instead, which makes the whole planner decide
-    # as if the card had no workgroup-scope matrices, and needs no flag threaded
-    # through `Model` and `call`.
-    flashcm2::Bool
+    # Allow generated online attention in the immediate path.
+    online_attention::Bool
 
     # ── Where `rand`/`randn_like` get their values.
     #
-    # A property of this run, like `clampattn`. Kokoro's `SineGen` draws a noise
+    # Kokoro's `SineGen` draws a noise
     # floor, so the model is genuinely stochastic and two calls on identical
     # input differ — which makes it uncomparable to a reference by default. A
     # [`ZeroNoise`](@ref) run removes that term and leaves the deterministic path,
@@ -349,7 +317,7 @@ function Ctx(values, graph, dims, dev::M.Device;
              noise::NoiseSource = RandomNoise())
     backend = dev
     Ctx(values, graph, dims, backend, caps(dev), M.runscalls(dev),
-        clampattn, flashcm2, noise,
+        flashcm2, noise,
         slab, plan, outid, ws, lazy, rec, diag)
 end
 

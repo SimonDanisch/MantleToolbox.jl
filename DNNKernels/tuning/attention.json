@@ -1,0 +1,44 @@
+[
+    {
+        "device": "WebGPU amd rdna-3",
+        "subgroup": 64,
+        "shared_bytes": 65536,
+        "head_width": 128,
+        "value_width": 128,
+        "heads": 12,
+        "batch": 1,
+        "gemm_query_key_buckets": [
+            [512, 512],
+            [1024, 1024],
+            [3968, 1152],
+            [3968, 3968],
+            [4096, 1152],
+            [4096, 4096]
+        ]
+    },
+    {
+        "device": "WebGPU amd rdna-3",
+        "subgroup": 64,
+        "shared_bytes": 65536,
+        "head_width": 128,
+        "value_width": 128,
+        "heads": 32,
+        "batch": 1,
+        "matrix_subgroup": 64,
+        "gemm_query_key_buckets": [
+            [4096, 4224], [4096, 4352], [4096, 4480], [4096, 4608],
+            [4096, 4736], [4096, 4864], [4096, 4992], [4096, 5120]
+        ]
+    },
+    {
+        "device": "WebGPU amd rdna-3",
+        "subgroup": 64,
+        "shared_bytes": 65536,
+        "head_width": 72,
+        "value_width": 72,
+        "heads": 8,
+        "batch": 1,
+        "matrix_subgroup": 64,
+        "gemm_query_key_buckets": [[4096, 4096]]
+    }
+]

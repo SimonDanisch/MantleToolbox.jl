@@ -16,7 +16,8 @@ function run(dev)
     @testset "Runner-independent semantic PTQ1" begin
         try
             @test which(DK.ptq1_rows!,Tuple{DK.SemanticGraph,M.Buffer,DK.PTQ1Matrix,M.Buffer}).module===DK
-            for (columns,T) in ((1,Float32),(1,Float16),(3,Float16),(64,Float16))
+            for (columns,T,allow_matrix) in ((1,Float32,false),(1,Float16,false),
+                                               (3,Float16,false),(64,Float16,false),(64,Float16,true))
                 x=alloc(T,(k,columns));outputs=Any[]
                 for semantic in (false,true)
                     g=semantic ? DK.SemanticGraph(dev) : M.Graph(dev)
@@ -26,8 +27,7 @@ function run(dev)
                         DK.ptq1_rows!(g,y,A,x;name="rows")
                         DK.ptq1_rows2!(g,y,A,z,A,x;name="pair")
                     else
-                        cover=DK.ptq1_native_gemm!(g,y,A,x,columns;name="native")
-                        cover<columns && DK.ptq1_cols!(g,y,A,x,cover,columns;name="columns")
+                        DK.ptq1_product!(g,y,A,x;allow_matrix,name="packed product")
                     end
                     if semantic
                         @test all(startswith(op.aten,"dnn.ptq1_") for op in g.ops)

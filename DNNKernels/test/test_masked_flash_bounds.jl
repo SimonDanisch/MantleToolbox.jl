@@ -18,12 +18,9 @@ using Test, DNNKernels, Mantle, Random, LinearAlgebra
             q, k, v = map(a -> Mantle.Buffer(dev, a), (qh, kh, vh))
             out = Mantle.Buffer(dev, Float16, size(qh))
             scale = Float32(inv(sqrt(e)))
-            flash = DNNKernels.flashcm_plan(caps, q, k, v, nothing;
-                clamp=true, BR=16, BC=32, NW=8, rego=false, split=false)
-            @test flash isa DNNKernels.FlashCMPlan
             g = Mantle.Graph(dev)
-            DNNKernels.flash_dispatch!(g, caps, out, flash, q, k, v, scale,
-                                      nothing, nothing; mask)
+            @test DNNKernels.MantleBLAS.attention_dispatch!(g, out, q, k, v;
+                name = "masked", mask, scale, rounded_scores = true) === out
             plan = Mantle.record!(Mantle.Plan(g))
             try
                 Mantle.run!(plan)

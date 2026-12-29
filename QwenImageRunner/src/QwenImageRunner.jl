@@ -588,8 +588,7 @@ single 1024² decode and nothing else — 4.79 s against 16.9 s including the
 build — at seventeen times the memory.
 
 `fuseattn = false`, because the fused form cannot be recorded: the mid-block
-attention is a single head 1152 wide, which `flashcm_plan` declines and
-`coopmat_sdpa_plan` accepts, and that plan has no declared form. Unfusing costs
+attention is a single head 1152 wide, which may need the staged GEMM form. Unfusing costs
 nothing measurable — 12.7 s against 12.8 s — because it is one attention among
 422 ops. It used to be `!record`, which is to say it was already false whenever
 a plan was built.

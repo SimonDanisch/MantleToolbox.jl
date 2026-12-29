@@ -23,9 +23,7 @@
 # token cannot cost less than **2.07 ms** and essentially all of it is weight
 # traffic. Every matmul has `M = 1`.
 #
-# That is why `Mantle.gemv!` exists: `mul!` measured 8.7 ms/token on these shapes
-# because `coopmat_gemm!` needs `M >= 16` and pads away fifteen sixteenths of
-# every tile.
+# DNNKernels routes these single-position products to MantleBLAS's GEMV path.
 #
 # On top of the weights, the cache costs: reading it is 18 MB of self plus 61 MB
 # of cross per token, and the functional write copies the self cache twice more

@@ -59,54 +59,6 @@ function masked_prefill_softmax!(p, s, mask,
     return nothing
 end
 
-function masked_batch_gemm!(C,A,B,
-        ::Val{M},::Val{N},::Val{K},as,bs) where {M,N,K}
-    sa = KI.localmemory(Mantle.GemmV2, Val((72*32,)))
-    sb = KI.localmemory(Mantle.GemmV2, Val((24*128,)))
-    tid=Int32(KI.get_local_id().x)-Int32(1)
-    block=Int32(KI.get_group_id().x)-Int32(1)
-    batch=block÷Int32((M÷128)*(N÷128))
-    tile=block%Int32((M÷128)*(N÷128))
-    tm=(tile%Int32(M÷128))*Int32(128)
-    tn=(tile÷Int32(M÷128))*Int32(128)
-    sg=tid÷Int32(32); sm=(sg%Int32(2))*Int32(4); sn=(sg÷Int32(2))*Int32(2)
-    Base.Cartesian.@nexprs 2 j -> Base.Cartesian.@nexprs 4 i ->
-        c_i_j=zero(Mantle.AcceleratedMatrix{Float32,16,16,Mantle.Accumulator})
-    for kb in Int32(0):Int32(K÷32-1)
-        k0=kb*Int32(32)
-        @inbounds for r in Int32(0):Int32(7)
-            idx=tid+r*Int32(256)
-            # Int32 indices (`splitidx` returns `Int`): an Int64 one loses
-            # the pair's second load on Lava, as in `q8gemm.jl`.
-            p,kk=map(Int32, Mantle.splitidx(idx,Val(64)))
-            ai=Int32(1)+tm+Int32(2)*p+(k0+kk)*Int32(M)+batch*as
-            sa[Int32(1)+p+kk*Int32(72)]=(VecElement(A[ai]),VecElement(A[ai+Int32(1)]))
-            p,j=map(Int32, Mantle.splitidx(idx,Val(16)))
-            bi=Int32(1)+k0+Int32(2)*p+(tn+j)*Int32(K)+batch*bs
-            sb[Int32(1)+p+j*Int32(24)]=(VecElement(B[bi]),VecElement(B[bi+Int32(1)]))
-        end
-        KI.barrier()
-        Base.Cartesian.@nexprs 2 u -> begin
-            kt=Int32((u-1)*16)
-            Base.Cartesian.@nexprs 4 i -> begin
-                a= Mantle.AcceleratedMatrix{Float16,16,16,Mantle.MatrixA}(
-                    sa,Int32(1)+(sm+Int32(i-1))*Int32(8)+kt*Int32(72),Int32(72))
-                Base.Cartesian.@nexprs 2 j -> begin
-                    b= Mantle.AcceleratedMatrix{Float16,16,16,Mantle.MatrixB}(
-                        sb,Int32(1)+kt÷Int32(2)+(sn+Int32(j-1))*Int32(16*24),Int32(24))
-                    c_i_j=muladd(a,b,c_i_j)
-                end
-            end
-        end
-        KI.barrier()
-    end
-    Base.Cartesian.@nexprs 2 j -> Base.Cartesian.@nexprs 4 i ->
-        Mantle.accstore!(C,Int32(1)+tm+(sm+Int32(i-1))*Int32(16)+
-            (tn+(sn+Int32(j-1))*Int32(16))*Int32(M)+batch*Int32(M*N),
-            Int32(M),c_i_j,identity)
-    return nothing
-end
-
 """
     maskedprefill_dispatch!(emitctx, op, out, q, k, v, mask, scale) -> out
 
@@ -121,14 +73,10 @@ function maskedprefill_dispatch!(emitctx,op,out,q,k,v,mask,scale)
     s=scratch(emitctx,Float16,nk,nq,h,b)
     p=scratch(emitctx,Float16,nk,nq,h,b)
     transposeLE_dispatch!(emitctx.g,kt,k;name="$(op.id).kt")
-    M.dispatch!(emitctx.g,masked_batch_gemm!,
-        (s,kt,q,Val(nk),Val(nq),Val(e),Int32(nk*e),Int32(e*nq)),
-        (nk÷128)*(nq÷128)*h*b*256;group=256,name="$(op.id).scores")
+    MantleBLAS.batched_gemm_dispatch!(emitctx.g, s, kt, q; name = "$(op.id).scores")
     M.dispatch!(emitctx.g,masked_prefill_softmax!,
         (p,s,mask,Float32(scale),Val(nk),Val(nq)),
         nq*h*b*32;group=32,name="$(op.id).softmax")
-    M.dispatch!(emitctx.g,masked_batch_gemm!,
-        (out,v,p,Val(e),Val(nq),Val(nk),Int32(e*nk),Int32(nk*nq)),
-        (e÷128)*(nq÷128)*h*b*256;group=256,name="$(op.id).apply")
+    MantleBLAS.batched_gemm_dispatch!(emitctx.g, out, v, p; name = "$(op.id).apply")
     out
 end

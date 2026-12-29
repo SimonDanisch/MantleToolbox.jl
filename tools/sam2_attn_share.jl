@@ -1,11 +1,4 @@
-# What does attention actually cost inside SAM 2's encode, and does the coopmat2
-# kernel change it?
-#
-# This exists because a microbenchmark and a model disagreed. `attn_flash_cm2!`
-# is 27-45% faster than `attn_flash_cm!` on the encoder's own attention shapes,
-# measured interleaved and checked against a third implementation — and switching
-# the whole model between them moved the encode by -0.1%. One of those two
-# numbers is not measuring what it claims to, and per-op device time says which.
+# Measure SAM 2 encoder attention with and without workgroup-scope matrices.
 #
 # **`call`, not `encode`.** `encode` runs a baked Mantle plan: the first call
 # records command buffers and the rest replay them, so per-op instrumentation
@@ -65,7 +58,7 @@ end
 setcm2(true)
 
 println("\nper-op device time, one interpreted encode (cm1 = no workgroup scope):")
-@printf("%-44s %6s %10s %10s %8s\n", "aten", "calls", "cm1 ms", "cm2 ms", "delta")
+@printf("%-44s %6s %10s %10s %8s\n", "aten", "calls", "subgrp ms", "workgrp ms", "delta")
 tot = [0.0, 0.0]
 for (k, v) in sort(collect(rows); by = x -> -(length(x[2]) == 2 ? x[2][1][2] : 0.0))
     length(v) == 2 || continue

@@ -197,8 +197,8 @@ end
 product's intrinsic is the atom, the second's consumes the first's columns (P's keys) a
 whole atom at a time, so its K tile, like IREE's for matrix intrinsics, is a multiple of
 the first product's N (`pvKTile % intrinsicAN`, GPUHeuristics.cpp 1216-1222)."""
-function register_attention(facts)
-    L = register_lanes(facts); AT = register_atom(L)
+function register_attention(L::Int)
+    AT = register_atom(L)
     (AT, L, [((atom_m(AT), atom_n(AT), 1), (atom_m(AT), atom_n(AT), atom_n(AT)))], ScalarOperands(), Float32)
 end
 
@@ -230,7 +230,9 @@ function find_attention_spec(op::AttentionOperation, facts; shuffles::Bool,
     isempty(intrinsics) || push!(candidates, (i -> Cooperative{i...}, facts.coopmatsubgroup,
                                               [(i, i) for i in intrinsics], contract, Float16))
     if !staged
-        let (AT, L, pairs, contract, T) = register_attention(facts)
+        # A narrower register tile needs less shared memory for the whole head.
+        for lanes in register_lanes(facts):-32:32
+            AT, L, pairs, contract, T = register_attention(lanes)
             push!(candidates, (i -> AT, L, pairs, contract, T))
         end
     end

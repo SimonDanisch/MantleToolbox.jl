@@ -72,3 +72,26 @@ end
         foreach(Mantle.free!, (outs..., a.q, a.scale, b))
     end
 end
+
+@testset "Eager packed GEMV reads a strided activation" begin
+    dev = Mantle.Device()
+    rng = MersenneTwister(91)
+    m, k = 37, 131
+    q = Mantle.Buffer(dev, rand(rng, UInt32, cld(m, 4), k))
+    s = Mantle.Buffer(dev, rand(rng, Float32, m) ./ 128)
+    xh = Float16.(rand(rng, Float32, 2k) .- 0.5f0)
+    b = Mantle.Buffer(dev, xh)
+    dense = Mantle.Buffer(dev, xh[2:2:end])
+    output = [Mantle.Buffer(dev, Float16, (m,)) for _ in 1:2]
+    try
+        weight = DNNKernels.QInt8Matrix(Mantle.storage(q), Mantle.storage(s), m)
+        ctx = DNNKernels.Ctx(dev)
+        for (c, x) in zip(output, (view(Mantle.storage(b), 2:2:2k), Mantle.storage(dense)))
+            DNNKernels.matmul!(ctx, Mantle.storage(c), weight, x; epi = abs)
+        end
+        Mantle.waitidle(dev)
+        @test Array(output[1]) == Array(output[2])
+    finally
+        foreach(Mantle.free!, (q, s, b, dense, output...))
+    end
+end

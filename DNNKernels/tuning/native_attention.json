@@ -1,0 +1,33 @@
+[
+    {
+        "device": "NVIDIA RTX 4000 Ada Generation",
+        "subgroup": 32,
+        "matrix_subgroup": 32,
+        "shared_bytes": 49152,
+        "cores": 48,
+        "output_types": ["Float16", "Float32"],
+        "pipelined_seeds": [2, 4, 4],
+        "problems": [[64, 64, 23, 4096, 8, 1]]
+    },
+    {
+        "device": "NVIDIA RTX 4000 Ada Generation",
+        "subgroup": 32,
+        "matrix_subgroup": 32,
+        "shared_bytes": 49152,
+        "cores": 48,
+        "output_types": ["Float16", "Float32"],
+        "pipelined_seeds": [2, 4, 1],
+        "problems": [[128, 128, 127, 513, 8, 1]]
+    },
+    {
+        "device": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+        "subgroup": 64,
+        "matrix_subgroup": 32,
+        "shared_bytes": 65536,
+        "cores": 40,
+        "pipelined_seeds": [4, 2, 2],
+        "shared_vector_bytes": 8,
+        "output_types": ["Float16", "Float32"],
+        "problems": [[128, 128, 4096, 4118, 32, 1]]
+    }
+]

@@ -1,4 +1,4 @@
-using DNNKernels, Mantle, KernelAbstractions, Random, Statistics, Test
+using DNNKernels, Mantle, MantleBLAS, KernelAbstractions, Random, Statistics, Test
 
 function bench_q8_gateup(; shapes=((1024,2048),(26624,5120)), repeats=12, inner=20,
                           graph=false)
@@ -32,9 +32,9 @@ function bench_q8_gateup(; shapes=((1024,2048),(26624,5120)), repeats=12, inner=
             end
             g = Mantle.Graph(dev)
             parts = Mantle.Transient.Buffer(g,Float32,(4mg,1,splits))
-            Mantle.dispatch!(g,DNNKernels.q8gemv_kernel!,
-                (parts,q,b,Int32(mg),Int32(4mg),Int32(k),Int32(cld(k,splits)),Int32(mg*splits)),
-                mg*splits;group=256)
+            weight = MantleBLAS.PackedInt8Weights(q,scale,m;scale_after=true)
+            partial = MantleBLAS.packed_gemv_partial_launch(dev,parts,weight,b)
+            Mantle.dispatchlaunches!(g,(partial,);name="packed_gemv")
             if fused
                 Mantle.dispatch!(g,DNNKernels.q8gateup_reduce!,
                     (outs[i],parts,scale,Int32(h),Int32(4mg),Int32(splits),Int32(0),Int32(h),Val(Float16)),h;group=256)

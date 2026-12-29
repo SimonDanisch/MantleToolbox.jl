@@ -28,18 +28,24 @@ SparseDecoder(dev::Mantle.Device, path::AbstractString; kw...) = SparseDecoder(d
 
 function SparseDecoder(dev::Mantle.Device, raw::AbstractDict; out::Int, subdiv::Bool,
                        channels = [1024, 512, 256, 128, 64], nblocks = [4, 16, 8, 4, 0])
+    # Pad the eight subdivision rows before uploading the checkpoint.
+    paddedkeys = Set{String}()
+    if subdiv
+        for i in 0:(length(channels) - 2)
+            key = "blocks.$i.$(nblocks[i + 1]).to_subdiv.weight"
+            haskey(raw, key) || throw(KeyError(key))
+            push!(paddedkeys, key)
+        end
+    end
     w = Dict{String,Mantle.Buffer}()
     for (k, a) in raw
-        w[k] = Mantle.Buffer(dev, devicelayout(a))
-    end
-    # A GEMM operand's rows come in multiples of 16: the subdivision head's eight
-    # outputs are padded with zero rows, which the epilogue never writes out.
-    subdiv && for i in 0:(length(channels) - 2)
-        key = "blocks.$i.$(nblocks[i + 1]).to_subdiv.weight"
-        wt = Array(Mantle.storage(w[key]))
-        padded = zeros(Float16, 16, size(wt, 2))
-        padded[1:size(wt, 1), :] .= wt
-        w[key] = Mantle.Buffer(dev, padded)
+        layout = devicelayout(a)
+        if k in paddedkeys
+            padded = zeros(Float16, 16, size(layout, 2))
+            padded[1:size(layout, 1), :] .= layout
+            layout = padded
+        end
+        w[k] = Mantle.Buffer(dev, layout)
     end
     return SparseDecoder(dev, w, collect(channels), collect(nblocks), out, subdiv)
 end
@@ -105,6 +111,12 @@ struct DecodeResult
     masks::Vector{Matrix{Bool}}
 end
 
+const DecoderDeviceLatent = Union{Mantle.Buffer{Float32,2},Mantle.ResourceView{Float32,2}}
+const DecoderLatent = Union{AbstractMatrix{Float32},DecoderDeviceLatent}
+
+decoderinput(dev, slat::AbstractMatrix{Float32}) = Mantle.Buffer(dev, Matrix{Float32}(slat))
+decoderinput(dev, slat::DecoderDeviceLatent) = slat
+
 """
     decode(dec, slat, coords; res = 32, guide = nothing, probe = nothing) -> DecodeResult
 
@@ -119,7 +131,7 @@ subdivide) and sizes the next one, so the host reads the mask between them and
 builds the next level's voxels. `probe(name, array)` sees each level's input,
 the upsampler's input and its logits, named as the dump does.
 """
-function decode(dec::SparseDecoder, slat::AbstractMatrix{Float32}, coords::AbstractMatrix{<:Integer};
+function decode(dec::SparseDecoder, slat::DecoderLatent, coords::AbstractMatrix{<:Integer};
                 res::Int = 32, guide::Union{Nothing,DecodeResult} = nothing, probe = nothing)
     levels, masks, out = decodelevels(dec, slat, coords, length(dec.channels); res, guide, probe)
     return DecodeResult(out, levels, masks)
@@ -132,7 +144,7 @@ The shape decoder's `upsample`: its first `times` levels, subdivisions
 included, and the voxels the last of them creates, without the rest of the
 decoder. What the 1024 cascade places its high-resolution latent on.
 """
-upsample(dec::SparseDecoder, slat::AbstractMatrix{Float32}, coords::AbstractMatrix{<:Integer};
+upsample(dec::SparseDecoder, slat::DecoderLatent, coords::AbstractMatrix{<:Integer};
          res::Int = 32, times::Int = 4) = decodelevels(dec, slat, coords, times; res)[1][end]
 
 """
@@ -164,7 +176,7 @@ A level's graph opens with the upsampler that creates it, both halves (see
 [`upsample!`](@ref)), so what crosses from one graph to the next is only the
 parent level's voxels and features and where each child comes from.
 """
-function decodelevels(dec::SparseDecoder, slat::AbstractMatrix{Float32}, coords::AbstractMatrix{<:Integer},
+function decodelevels(dec::SparseDecoder, slat::DecoderLatent, coords::AbstractMatrix{<:Integer},
                       stop::Int; res::Int, guide::Union{Nothing,DecodeResult} = nothing, probe = nothing,
                       graph_factory = SparseDecoderGraph)
     dec.subdiv || guide !== nothing || throw(ArgumentError(
@@ -187,9 +199,8 @@ function decodelevels(dec::SparseDecoder, slat::AbstractMatrix{Float32}, coords:
         lin = nothing
         if l == 0
             lin = Mantle.Buffer(dev, Float32, (C, n))
-            decoderdispatch!(g, linear32!, (lin, Mantle.Buffer(dev, Matrix{Float32}(slat)),
-                                            dec.w["from_latent.weight"], dec.w["from_latent.bias"],
-                                            C, size(slat, 1), n), C * n; name = "from_latent")
+            DNNKernels.gemm_dispatch!(g, lin, dec.w["from_latent.weight"],
+                decoderinput(dev, slat); bias = dec.w["from_latent.bias"], name = "from_latent")
             decoderdispatch!(g, tofp16!, (x, lin, C * n), C * n; name = "from_latent/fp16")
         else
             upsample!(g, dec, "blocks.$(l - 1).$(dec.nblocks[l])", x, up, pos, grid, level.res, n)
@@ -429,44 +440,19 @@ width)` right-hand side for columns `n0 .+ (1:width)`, and the epilogue writes
 chunk.
 """
 function gemmchunks!(operand, g, out, w, K, M, n, cols, b, f, residual; name, rows = M)
-    mode = decoderproductmode(g.dev)
-    C = decodertransient(g, Float32, M, cols, 1)
+    C = decodertransient(g, Float32, M, cols)
     dst = destination(g, out, rows, cols)
     for n0 in 0:cols:(n - 1)
         w_ = min(cols, padded(n - n0))
         B = operand(n0, w_)
-        Cw = Mantle.viewof(C, (M, w_, 1))
-        s = decoderproduct!(mode, g, Cw, w, B, M, w_, K; name = "$name/gemm")
+        Cw = Mantle.viewof(C, (M, w_))
+        DNNKernels.gemm_dispatch!(g, Cw, w, Mantle.viewof(B, (K, w_)); name = "$name/gemm")
         valid = min(w_, n - n0)
-        decoderdispatch!(g, epilogue!, (dst, Cw, b, residual, f, Val(s), rows, M,
-                                        w_, n0, column(out, n0), valid), rows * valid;
+        decoderdispatch!(g, epilogue!, (dst, Cw, b, residual, f, rows, n0, column(out, n0), valid), rows * valid;
                          name = "$name/epilogue")
         produced!(out, dst, n0, valid)
     end
     return out
-end
-
-decoderproductmode(device) =
-    Mantle.native_gemm_available(device, Float16, Float16, Float32) ? Val(:native) : Val(:generated)
-
-"""
-`C = w B` over the first `N` columns of `B`, as the partial planes `C[:, :, s]`
-the epilogue sums; returns their number. `B` may be wider than `N` (the im2col
-buffer of the widest chunk).
-"""
-function product!(::Val{:native}, g, C, w, B, M, N, K; name)
-    fused = Mantle.native_gemm_dispatch!(g.dev, g, Mantle.viewof(C, (M, N)), w,
-                                         Mantle.viewof(B, (K, N)); name)
-    fused === nothing && error("product!: `native_gemm_available` admitted Float16 x Float16 -> ",
-                               "Float32 on $(typeof(g.dev)), and `native_gemm_dispatch!` declined ",
-                               "$(M)x$(N)x$(K) for `$name`. The two answers have to agree.")
-    return 1
-end
-
-function product!(::Val{:generated}, g, C, w, B, M, N, K; name)
-    DNNKernels.MantleBLAS.gemm_dispatch!(g, Mantle.viewof(C, (M, N)), w,
-                                       Mantle.viewof(B, (K, N)); name)
-    return 1
 end
 
 """
@@ -544,20 +530,16 @@ function im2col3!(col, x, pos, bricks, cells, res, ::Val{CI}, n0, width) where {
 end
 
 """
-`out[m, o + j] = f(Σ_s C[m, j, s] + b[m])` for result column `n0 + j`, rounded
+`out[m, o + j] = f(C[m, j] + b[m])` for result column `n0 + j`, rounded
 to `out`'s type as torch rounds each op, then `+ residual` (see
 [`residualat`](@ref)) and rounded again.
 """
-function epilogue!(out, C, b, residual, f::F, ::Val{S}, rows, M, width, n0, o, valid) where {F,S}
+function epilogue!(out, C, b, residual, f::F, rows, n0, o, valid) where {F}
     t = KI.get_global_id().x
     t <= rows * valid || return nothing
     m = (t - 1) % rows + 1
     j = (t - 1) ÷ rows + 1
-    acc = 0f0
-    for s in 1:S
-        @inbounds acc += C[m + M * ((j - 1) + width * (s - 1))]
-    end
-    @inbounds acc += Float32(b[m])
+    acc = @inbounds C[m, j] + Float32(b[m])
     T = eltype(out)
     v = T(f(Float32(T(acc))))
     if residual !== nothing
@@ -659,20 +641,6 @@ function normlinear!(out, x, w, b, ::Val{C}, M, n, eps::Float32) where {C}
         end
         @inbounds out[m, j] = acc + Float32(b[m])
     end
-    return nothing
-end
-
-"""A Float32 linear layer, one output element per item: the two small ends."""
-function linear32!(out, x, w, b, M, K, n)
-    t = KI.get_global_id().x
-    t <= M * n || return nothing
-    m = (t - 1) % M + 1
-    j = (t - 1) ÷ M + 1
-    acc = 0f0
-    for k in 1:K
-        @inbounds acc += Float32(w[m, k]) * Float32(x[k, j])
-    end
-    @inbounds out[m, j] = acc + Float32(b[m])
     return nothing
 end
 

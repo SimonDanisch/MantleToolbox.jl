@@ -113,6 +113,11 @@ function fusedfunc(g::Graph, op::Op)
         hi = bound(get(op.attrs, "arg2", nothing), Inf32)
         (lo isa Real && hi isa Real) || return nothing
         return (ClampF32(Float32(lo), Float32(hi)), 1)
+    elseif a == "gelu.default"
+        approximate = String(atenarg(op, 1, "approximate", "none"))
+        return (approximate == "tanh" ? gelutanh : geluexact, 1)
+    elseif a == "pow.Tensor_Scalar" && scalar(get(op.attrs, "arg1", nothing)) == 2
+        return (square_element, 1)
     end
     f = get(UNARY_FUSED, a, nothing)
     f === nothing ? nothing : (f, 1)
@@ -165,6 +170,53 @@ function fusable(g::Graph, op::Op)
     operandrefs(g, op, fa[2], Dict{String,Any}(), String[]) !== nothing
 end
 
+"""Share identical elementwise expressions in an imported SSA graph.
+
+The first occurrence dominates its duplicate. Compare the original ordered
+operands, attributes, and result type and shape, including explicit casts.
+An in-place update invalidates expressions across that operation.
+"""
+function common_elementwise(g::Graph)
+    outputs = Set(g.outputs)
+    written = Set{String}()
+    root(id) = begin
+        b = get(g.buffers, id, nothing)
+        while b !== nothing && b.kind === :view && !isempty(b.of)
+            id = b.of
+            b = get(g.buffers, id, nothing)
+        end
+        id
+    end
+    for op in g.ops
+        isaliasing(op) && foreach(i -> push!(written, root(i)), op.ins)
+    end
+    seen = Dict{Any,String}()
+    aliases = Dict{String,String}()
+    buffers = Dict{String,Buffer}(g.buffers)
+    ops = Op[]
+    duplicates = 0
+    for op in g.ops
+        isaliasing(op) && empty!(seen)
+        b = get(buffers, op.out, nothing)
+        if b !== nothing && b.kind === :transient && !(op.out in outputs) && !(op.out in written) &&
+           fusable(g, op)
+            operands = Tuple(get(aliases, id, id) for id in op.ins)
+            key = (op.aten, operands, op.attrs, Tuple(b.shape), b.dtype)
+            prior = get!(seen, key, op.out)
+            if prior != op.out
+                buffers[op.out] = Buffer(op.out, :view, b.shape, b.dtype, "", (0, 0),
+                                         prior, "alias.default", b.attrs)
+                aliases[op.out] = prior
+                duplicates += 1
+                continue
+            end
+        end
+        push!(ops, op)
+    end
+    duplicates == 0 && return g, 0
+    return Graph(g.name, g.symbols, g.inputs, g.outputs, buffers, g.order, ops, g.fusion), duplicates
+end
+
 """
     fusegroups(g) -> Vector{Vector{Op}}
 
@@ -173,11 +225,8 @@ result leaves the group.
 
 A group grows backwards from its final op: an operand joins when it is fusable,
 is produced inside this graph, has exactly one reader, and shares the group's
-declared dtype. The dtype rule is what keeps the result numerically the
-reference's: under autocast the graph's dtypes *are* the reference's precision
-policy, and a chain fused across a boundary keeps intermediates in registers
-where the reference rounds. Fusing across one moves SAM 2's IoU from
-1.00000/0.99972/0.97727 to 0.98750/0.99978/0.95556.
+declared dtype or is connected by an explicit cast. The recipe preserves
+rounding at each operation's declared dtype, including the cast.
 """
 function fusegroups(g::Graph)
     producer = Dict(o.out => o for o in g.ops)
@@ -204,7 +253,6 @@ function fusegroups(g::Graph)
     for op in reverse(g.ops)
         op.id in taken && continue
         fusable(g, op) || continue
-        dt = g.buffers[op.out].dtype
         oshape = g.buffers[op.out].shape
         members = Op[op]
         push!(taken, op.id)
@@ -212,7 +260,8 @@ function fusegroups(g::Graph)
         # order and is flipped at the end.
         k = 1
         while k <= length(members)
-            for i in members[k].ins
+            consumer = members[k]
+            for i in consumer.ins
                 id = resolvealias(g, i)
                 p = get(producer, id, nothing)
                 p === nothing && continue
@@ -220,7 +269,9 @@ function fusegroups(g::Graph)
                 get(readers, id, 0) == 1 || continue
                 fusable(g, p) || continue
                 pb = get(g.buffers, p.out, nothing)
-                (pb === nothing || pb.dtype !== dt) && continue
+                pb === nothing && continue
+                explicit_cast = p.aten == "_to_copy.default" || consumer.aten == "_to_copy.default"
+                (explicit_cast || pb.dtype === g.buffers[consumer.out].dtype) || continue
                 # **Do not absorb an op that is SMALLER than the group's output.**
                 # A fused expression is evaluated once per output element, so an
                 # operand the output broadcasts over gets its producer recomputed

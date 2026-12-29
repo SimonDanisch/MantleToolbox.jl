@@ -53,4 +53,20 @@ include("generate.jl")
 
 include("demo.jl")
 
+# Compile the host paths on an installed backend's types. Package precompilation
+# needs neither a GPU context nor the TRELLIS.2 artifacts.
+Mantle.@setup_workload begin
+    rgba = fill(UInt8(255), 4, 20, 32)
+    Mantle.@compile_workload begin
+        dinoinput(rgba; size = 16)
+        for D in Mantle.precompile_device_types()
+            Base.precompile(GPUMeshing.runonce!, (Mantle.Graph{D},))
+            Base.precompile(DNNKernels.planfor,
+                (D, DNNKernels.Graph, Dict{String,Any}, NamedTuple{()}))
+            Base.precompile(Tuple{typeof(Core.kwcall),NamedTuple{(:backend,:cascade),Tuple{D,Bool}},
+                                  Type{Trellis2}})
+        end
+    end
+end
+
 end # module

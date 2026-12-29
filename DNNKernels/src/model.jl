@@ -343,7 +343,7 @@ function Model(graphs::Dict{String,Graph}, weights::AbstractDict;
                # and `CoopMatSDPAPlan` has none, so a model whose attention it
                # claims can be recorded OR fused and not both. Qwen-Image 2.1's
                # VAE is the case: one mid-block head 1152 wide, which
-               # `flashcm_plan` declines and `coopmat_sdpa_plan` takes.
+               # can require the staged GEMM form.
                fuseattn::Bool = true,
                # Store the matmul weights as int8 with a per-output-channel
                # scale (`true` or `:int8`), or as Q4_K (`:q4k`), or each as a
@@ -631,6 +631,7 @@ function buildmodel(graphs, host, dev, stats, thost; memevery=5, memframes=5, to
                 noutcast += nattncast
             end
         end
+        graphs = Dict(name => first(common_elementwise(g)) for (name, g) in graphs)
         graphs, fusionreport = genericfusion(graphs)
         nfused=fusionreport.elementwise
         nmasked=fusionreport.masked_attention
@@ -730,7 +731,7 @@ end
     record
 
 **Not a mode any more.** `call` declares each graph into a Mantle plan once per
-`(name, dims, clampattn, noise)` and replays that plan on every later call; there
+`(name, dims, noise)` and replays that plan on every later call; there
 is no immediate path left for it to be turned off in favour of. The keyword is
 accepted and ignored. What follows is why the recorded form is the one there is,
 and what a model has to satisfy for it to be correct — which is still true and
@@ -927,14 +928,14 @@ end
 """
 What `call` caches a plan under, in `Model.scratch`.
 
-`clampattn` is in the key because it changes which kernels the graph dispatches
-and `noise` because `ZeroNoise` and `RandomNoise` are different computations.
+The graph and its dimensions identify the operation, and each noise source
+has its own plan.
 
 Its own function so [`planahead!`](@ref) cannot key differently from `call` and
 silently build a second plan that the first call then ignores.
 """
-plankey(name::AbstractString, dims, clampattn::Bool, noise::NoiseSource) =
-    (:plan, name, dims, clampattn, typeof(noise))
+plankey(name::AbstractString, dims, noise::NoiseSource) =
+    (:plan, name, dims, typeof(noise))
 
 """
     planahead!(model, name; dims = (;), clampattn = false, noise = RandomNoise())
@@ -953,7 +954,7 @@ planahead!(m::Model, name::AbstractString; dims = (;), clampattn::Bool = false,
     (recordedplan(m, name; dims, clampattn, noise); m)
 
 """
-    recordedplan(model, name; dims, clampattn, noise, before, after) -> RecordedPlan
+    recordedplan(model, name; dims, clampattn, noise, inputs, before, after) -> RecordedPlan
 
 The plan `call` replays for these arguments, built now if it has not been built
 yet, and the place a runner puts work of its own that is not in the export.
@@ -977,19 +978,30 @@ The hooks are a LOAD-time thing: the plan is cached under a key that cannot name
 a closure, so asking for hooks on a graph something already called is an error
 rather than a second plan.
 
-`mp.inputs` and `mp.outputs` are the arrays it recorded against, valid while the
-plan lives — `releaseplans!` frees it and them.
+`mp.inputs` and `mp.outputs` are the arrays the plan recorded against.
+`releaseplans!` releases the plan and its owned allocations.
+
+Supply `inputs` as a tuple of caller-owned device arrays in graph input order
+to record against existing storage. The arrays must match the declared shapes
+and types and live for the lifetime of the plan. This plan has its own cache entry
+and reuses the same bindings until `releaseplans!`.
 """
 function recordedplan(m::Model, name::AbstractString; dims = (;),
                       clampattn::Bool = false, noise::NoiseSource = RandomNoise(),
+                      inputs::Union{Nothing,Tuple} = nothing,
                       before = nothing, after = nothing)
-    key = plankey(name, dims, clampattn, noise)
+    key = plankey(name, dims, noise)
+    if inputs !== nothing
+        key = (key..., :bound_inputs)
+    end
     mp = get(m.scratch, key, nothing)
     if mp === nothing
-        mp = planfor(m, m.graphs[name], name, dims, clampattn, noise; before, after)
+        mp = planfor(m, m.graphs[name], name, dims, noise; inputs, before, after)
         m.scratch[key] = mp
         return mp
     end
+    inputs === nothing || map(Mantle.storage, inputs) === mp.inputs ||
+        throw(ArgumentError("recordedplan: $name already has different input bindings"))
     # A plan is built once and its passes are part of what it IS, so a caller
     # that wants its own in there cannot be handed one built without them. The
     # key cannot tell them apart — a closure is not something to key on, being a
@@ -1030,15 +1042,13 @@ function call(m::Model, name::AbstractString, args...; dims, clampattn::Bool = f
             "$name input `$id` is declared $want but got $(size(a))"))
     end
     # One plan per (graph, resolution, kernel selection), built on first call and
-    # replayed after. `clampattn` is in the key because it changes which kernels
-    # the graph dispatches, and `noise` because ZeroNoise and RandomNoise are
-    # different computations.
+    # replayed after. The noise source is part of the computation.
     #
     # No run precedes the plan: `emitgraph` declares instead of running, so
     # `Plan` sees the whole graph before a byte is touched and places every
     # intermediate itself.
-    mp = get!(m.scratch, plankey(name, dims, clampattn, noise)) do
-        planfor(m, g, name, dims, clampattn, noise)
+    mp = get!(m.scratch, plankey(name, dims, noise)) do
+        planfor(m, g, name, dims, noise)
     end
     # The plan reads the buffers it was declared against, so the call's arguments
     # have to land in those. Identical objects are the common case and cost
@@ -1056,7 +1066,7 @@ function call(m::Model, name::AbstractString, args...; dims, clampattn::Bool = f
 end
 
 """
-    planfor(m, g, name, dims, clampattn, noise) -> RecordedPlan
+    planfor(m, g, name, dims, noise) -> RecordedPlan
 
 Declare one graph into a Mantle plan and record it. Runs no op.
 
@@ -1072,8 +1082,8 @@ it needs no copy, and an input is the array the plan's dispatches were packed
 with, which is why `call` copies into it rather than rebinding.
 """
 planfor(m::Model, g::Graph, name::AbstractString, dims,
-        clampattn::Bool, noise::NoiseSource; before = nothing, after = nothing) =
-    planfor(m.device, g, m.weights, dims; noise, before, after)
+        noise::NoiseSource; inputs = nothing, before = nothing, after = nothing) =
+    planfor(m.device, g, m.weights, dims; noise, inputs, before, after)
 
 # `profile = true` builds the plan with a timestamp query pool, so
 # `Mantle.timings(plan.plan)` reports per-pass GPU milliseconds after a replay.
@@ -1081,13 +1091,17 @@ planfor(m::Model, g::Graph, name::AbstractString, dims,
 # a plan asked for it is a plan being measured.
 function planfor(dev, g::Graph, weights::AbstractDict, dims;
                  noise::NoiseSource = RandomNoise(),
+                 inputs::Union{Nothing,Tuple} = nothing,
                  profile::Bool = false, before = nothing, after = nothing)
+    inputs === nothing || (length(inputs) == length(g.inputs) && all(!isnothing, inputs)) ||
+        throw(ArgumentError("planfor: $(g.name) requires $(length(g.inputs)) input bindings"))
+    bound = inputs === nothing ? Dict{String,Any}() : Dict{String,Any}(zip(g.inputs, inputs))
     resident = residentweights(dev, g, weights)
     # Already-resident weights belong to the caller's model.
     uploads = Any[v for (k, v) in resident if v !== get(weights, k, nothing)]
     emitctx = plan = nothing
     try
-        mantlegraph, emitctx = emitgraph(dev, g, resident, dims; noise, before, after)
+        mantlegraph, emitctx = emitgraph(dev, g, resident, dims; noise, inputs=bound, before, after)
         plan = Mantle.Plan(mantlegraph; profile)
         Mantle.record!(plan)
         ins = Tuple(Mantle.storage(emitctx.res[id]) for id in g.inputs)
@@ -1109,7 +1123,7 @@ end
 
 Free every plan `call` has built on `m` and drop the cache.
 
-`call` keys its plans on `(:plan, name, dims, clampattn, noisetype)` and keeps
+`call` keys its plans on `(:plan, name, dims, noisetype)` and keeps
 them in `m.scratch` for the model's life, which is the point — one build, many
 replays. A caller that is finished with a model wants the device memory back,
 and the key shape is this file's business, not a runner's: `release!` in

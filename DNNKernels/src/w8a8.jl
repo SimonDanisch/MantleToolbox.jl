@@ -107,7 +107,7 @@ function w8a8_quantize_kernel!(
         Base.Cartesian.@nexprs 4 r -> begin
             k = w * Int32(4) + Int32(r - 1)
             v = col < N ? round(Float32(x[Int32(1) + k + col * Int32(K)]) * inv) : 0f0
-            byte = reinterpret(UInt8, unsafe_trunc(Int8, clamp(v, -127f0, 127f0)))
+            byte = reinterpret(UInt8, unsafe_trunc(Int8, min_fast(max_fast(v, -127f0), 127f0)))
             word |= UInt32(byte) << (8 * (r - 1))
         end
         q32[Int32(1) + w + col * Int32(K ÷ 4)] = word

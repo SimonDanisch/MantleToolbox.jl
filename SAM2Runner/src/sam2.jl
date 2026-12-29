@@ -154,15 +154,10 @@ click, and an editor encodes once and decodes many.
 `feat` exists because the two graphs disagree about dtype — the decoder declares
 its three feature inputs in its own, and `encode` converts into these on the way
 past. `prompt` is one pair rather than one per click because a click writes into
-it in place; `DNNKernels.call` copies from here into the plan's own inputs, so
-nothing downstream depends on these addresses.
+it in place. The decoder records against these buffers.
 
-Built through `DNNKernels.call`, which declares each graph into a Mantle plan
-and replays it, and never by assembling passes here: Mantle has no `custom!`
-(see the `Trace` docstring in `Mantle/src/graph/types.jl` — a `custom!` body
-packed its arguments out of per-run scratch, so a recorded plan aimed at memory
-the queue had since handed to somebody else). The declared path is the one
-Horizon 32B is validated on.
+The encoder uses `DNNKernels.call`. The decoder's `DNNKernels.recordedplan`
+reads the handover buffers directly on each replay.
 """
 function handover(s::SAM2)
     h = s.plans[]
@@ -225,17 +220,9 @@ function decode(s::SAM2, feats, point, label; replay::Bool = true)
     point === pb[1] || copyto!(pb[1], point)
     label === pb[2] || copyto!(pb[2], label)
 
-    # `clampattn` is the decoder's business and no one else's: its attentions are
-    # 23 tokens and want the padded cooperative-matrix path, while the encoder
-    # has six `Lq = 16` calls that would go along at 50% waste and cost +2.12 ms
-    # of encode for nothing. Measured interleaved on the autocast export: decode
-    # 8.24 -> 4.22 ms with the clamp, encode 118.63 -> 120.75. (Those
-    # milliseconds are an RTX 4000 Ada's; the Radeon 8060S APU runs the same
-    # encode in ~270 ms — the gap is the card, not a regression.) A plan per
-    # graph is what lets the two disagree about it: `call` keys its recording on
-    # `clampattn`, so the encoder's and the decoder's are separate plans.
-    DNNKernels.call(s.model, "sam2_decoder", p.feat[1], p.feat[2], p.feat[3],
-                    pb[1], pb[2]; dims = s.dims, clampattn = true)
+    inputs = (p.feat..., pb...)
+    plan = DNNKernels.recordedplan(s.model, "sam2_decoder"; dims = s.dims, inputs)
+    DNNKernels.replay!(plan, "sam2_decoder", inputs)
 end
 
 """

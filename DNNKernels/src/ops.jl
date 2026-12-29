@@ -1078,8 +1078,7 @@ end
 # ── the iSTFT pair ───────────────────────────────────────────────────────────
 #
 # `_fft_r2c` / `_fft_c2r` are Kokoro's inverse STFT, one of each per utterance,
-# at length 20 batched over ~11.7k windows. They map onto the FFT ported from
-# VkFFT (`Mantle.rfft`, `Mantle.fft`) — 20 is 4x5, which the mixed-radix plan covers.
+# at length 20 batched over ~11.7k windows. Mantle's FFTL extension declares both passes.
 #
 # torch's `normalization` enum on both: 0 none, 1 by sqrt(n), 2 by n. It is read
 # rather than assumed, because getting it wrong scales the audio by 20 and still

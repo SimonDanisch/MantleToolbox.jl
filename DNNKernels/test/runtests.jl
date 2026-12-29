@@ -123,20 +123,9 @@ include(joinpath(@__DIR__, "test_topk.jl"))
 # binary op handed one argument, which runs and returns the wrong answer.
 include(joinpath(@__DIR__, "test_fusepass.jl"))
 
-# ── The three attention paths, and the plan that chooses between them.
-#
-# All three are registered here. Unregistered, `test_flash.jl` and
-# `test_coopmat_attention.jl` sat on `Shaders.DeviceCaps(dev; …)` after `caps`
-# started returning Mantle's struct, which is a `MethodError` on the first line
-# that reaches it. A test nothing runs is not a test.
-#
-# GPU-only, and they skip themselves without one.
+# Generated attention and the batched-GEMM attention path.
 include(joinpath(@__DIR__, "test_flash.jl"))
 include(joinpath(@__DIR__, "test_coopmat_attention.jl"))
-include(joinpath(@__DIR__, "test_flash_cm2.jl"))
-# The fourth: subgroups that own their query rows, taken ahead of the other two
-# at the shapes it is written for.
-include(joinpath(@__DIR__, "test_flash_rows.jl"))
 # An elementwise op that allocates its own output instead of taking the planned
 # one. Values stayed correct, so nothing here caught it for as long as it shipped.
 include(joinpath(@__DIR__, "test_clamp_planned.jl"))

@@ -232,10 +232,7 @@ neuralweights(m)=Dict{String,Any}(p for (k,v) in m.weights for p in semanticweig
 matrix(x)=ndims(x)==2 ? x : Mantle.viewof(x,(length(x),1))
 
 function linear!(g,out,A::DenseWeight,x;name,prepared=nothing)
-    sg=Mantle.caps(g.dev).subgroup
-    dispatch(g,BR.dense_gemv_batch_kernel!,
-        (out,A.data,x,Int32(A.k),Int32(A.m),Int32(cld(A.m,4)),Val(sg)),
-        cld(A.m,4)*256;name)
+    DK.gemm_kmajor!(g, out, A.data, x, A.k, A.m, 1; name)
 end
 # A standard product: activation preparation, its sharing and any producer
 # fusion are the shared emitter's capability-selected decisions.

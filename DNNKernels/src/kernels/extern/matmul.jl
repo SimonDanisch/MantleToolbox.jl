@@ -227,7 +227,7 @@ library_gemm_preferred(dev::M.Device, epi) =
 
 # One method per plan type (review finding 1): a new GEMM path is a new plan type
 # and a new method here, not another branch in the function above.
-function matmul!(ctx, plan::MMCoopMatPlan, out, A, B, bias, epi; gemm=NamedTuple())
+function matmul!(ctx, ::MMCoopMatPlan, out, A, B, bias, epi; gemm=NamedTuple())
     # When a graph can record ecosystem calls, an identity epilogue does not
     # recover enough memory traffic to pay for replacing the tuned library
     # GEMM.  Keep the portable cooperative-matrix kernel for a real fused
@@ -235,7 +235,7 @@ function matmul!(ctx, plan::MMCoopMatPlan, out, A, B, bias, epi; gemm=NamedTuple
     if library_gemm_preferred(ctx.runscalls, epi)
         return matmul!(ctx, Decline(:library_faster), out, A, B, bias, epi; gemm)
     end
-    matmul_coopmat!(ctx, out, plan, A, B, bias, epi; gemm)
+    return generated_matmul!(out, A, B, bias, epi)
 end
 
 """
@@ -291,21 +291,44 @@ function mm_gemv_plan(dev, ::Type{Tout}, ::Type{Ta}, ::Type{Tb},
     MMGemvPlan()
 end
 
-"""Int8 weight: the GEMV dequantises in its inner loop, wider products
-dequantise once into the workspace and reuse the fp16 GEMM."""
+"""The MantleBLAS plan for a packed-weight product, with its weight view."""
+function generated_q8_choice(dev, out, A::QInt8Matrix, B, bias, epi; scale_after = false)
+    eltype(B) === Float16 && eltype(out) in (Float16, Float32) || return nothing
+    bias === nothing || biasfoldable(bias, size(A, 1)) || return nothing
+    M.gemmstrides(out) !== nothing && M.gemmstrides(B) !== nothing || return nothing
+    weight = MantleBLAS.PackedInt8Weights(A.q, A.scale, A.m; scale_after)
+    choice = MantleBLAS.measuredchoice(dev, out, weight, B; bias, epi)
+    if choice === nothing
+        op = MantleBLAS.PackedInt8Operation(out, weight, B)
+        choice = MantleBLAS.derived_packed_int8(dev, op, out, weight, B; β = 0f0)
+    end
+    return choice === nothing ? nothing : (; weight, choice)
+end
+
+# Preserve the packed format's wide-product rounding policy. The compiler
+# selects the actual tile and checks alignment and epilogue support.
+function late_q8_scaling(dev, ::Type{T}, m, k, n) where {T}
+    caps = M.caps(dev)
+    return caps.coopmat && caps.coopmatsubgroup == 32 && caps.tile == 16 &&
+           T in (Float16, Float32) && m % 64 == 0 && k % 32 == 0 && n >= 1024 &&
+           MantleBLAS.staged_matrix_facts(dev, caps) === nothing
+end
+
+"""Packed INT8 weights with floating-point activations."""
 function matmul!(ctx, ::MMInt8Plan, out, A, B, bias, epi; gemm=NamedTuple())
     if size(B, 2) == 1
-        q8gemv!(ctx, out, A, B, bias)
-        epi === identity || (out .= epi.(out))
-        return out
+        return q8gemv!(ctx, out, A, B, bias; epi)
     end
-    # The pipelined kernel first for a wide product; see `q8gemm_pipelined_tile`.
-    pcfg = islavaarray(B) && eltype(B) === Float16 && ndims(B) == 2 && islavaarray(out) ?
-        q8gemm_pipelined_tile(ctx.dev, eltype(out), size(A)..., size(B, 2)) : nothing
-    pcfg === nothing || M.basealignment(B) < 16 ||
-        return q8gemm_pipelined!(out, A, B; cfg = pcfg, bias, epilogue = epi)
-    tiling = q8gemm_tiling(ctx.dev, A, B, out)
-    tiling === nothing || return q8gemm!(out, A, B; tiling, bias, epilogue=epi)
+    dev = M.todevice(ctx.backend)
+    n = size(B, 2)
+    late = n % 128 == 0 && late_q8_scaling(dev, eltype(out), size(A)..., n)
+    generated = generated_q8_choice(dev, out, A, B, bias, epi; scale_after = late)
+    if generated === nothing && late
+        generated = generated_q8_choice(dev, out, A, B, bias, epi)
+    end
+    if generated !== nothing
+        return MantleBLAS.gemm!(out, generated.weight, B; bias, epi, ranking = (generated.choice,))
+    end
     # Wider than one column: hand the fp16 GEMM a dense operand and let it plan
     # for that operand like any other. Re-planning rather than assuming a path,
     # because which one applies depends on the dequantised extents.
@@ -318,9 +341,15 @@ past that, else the fp16 GEMM on the weight dequantized into the workspace."""
 function matmul!(ctx, ::MMKQuantPlan, out, A, B, bias, epi; gemm=NamedTuple())
     size(B, 2) <= 8 && return kqgemv!(ctx.backend, out, A, B; bias, epilogue = epi)
     m, k = size(A)
-    cfg = bias === nothing && eltype(B) === Float16 && M.basealignment(B) >= 16 ?
-        kqgemm_tile(ctx.dev, eltype(out), m, k, size(B, 2)) : nothing
-    cfg === nothing || return kqgemm!(out, A, B; cfg, epilogue = epi)
+    dev = M.todevice(ctx.backend)
+    weight = packed_kquant(A)
+    if bias === nothing && eltype(B) === Float16
+        choice = MantleBLAS.block_packed_execution(dev, out, weight, B; epi)
+        if choice !== nothing
+            M.runlaunches!(dev, MantleBLAS.gemm_launches(choice, out, weight, B; device = dev, epi))
+            return out
+        end
+    end
     W = scratch!(ctx.ws, ctx.backend, Float16, m, k)
     harnesslaunch!(ctx.backend, kqdequant_kernel(A), W, map(Mantle.storage, kqarrays(A))...,
                    Int32(m), Int32(k ÷ QK_K); ndrange = m * (k ÷ QK_K) * 8, workgroupsize = 256)
@@ -339,9 +368,9 @@ function matmul!(ctx, ::MMGemvPlan, out, A, B, bias, epi; gemm=NamedTuple())
     return generated_matmul!(out, A, B, bias, epi)
 end
 
-"""`LinearAlgebra.mul!`, which is Lava's scalar kernel — always available."""
 function matmul!(ctx, ::Decline, out, A, B, bias, epi; gemm=NamedTuple())
-    mul!(out, astranspose(A), astranspose(B))
+    a, b = astranspose(A), astranspose(B)
+    mul!(out, a, b)
     bias === nothing || (out .= out .+ bias)
     # The scalar path has no epilogue to fold into, so the activation is a second
     # pass here — the same one the graph would have run as its own op. Folding is
@@ -374,55 +403,6 @@ function padcols_kernel!(dst, B, ::Val{K}, N) where {K}
     (i <= K && i + K * (j - 1) <= length(dst)) || return nothing
     @inbounds dst[i + K * (j - 1)] = j <= N ? B[i, j] : zero(eltype(dst))
     return nothing
-end
-
-"""
-`out[i, j] = T(C[i, j] + bias[i])`, dropping the padded columns of `C` and
-summing the split-K planes on the way — this pass already reads every element,
-so a separate reduction kernel would be a second full traversal for nothing.
-"""
-function mm_epilogue_kernel!(out, C, bias, epi, ::Val{M},
-                                     ::Val{SPLITK}, plane, ntot) where {M,SPLITK}
-    # Flat launch: a 2-D `ndrange` is partitioned into 2-D workgroups, so a warp
-    # covers only a few consecutive `i` and neither the read of `C` nor the write
-    # of `out` (both `i`-major) coalesces. Doing the same to the convolution
-    # epilogue and im2col was worth 2.3 ms of a 31.7 ms step.
-    lin = KI.get_global_id().x
-    if lin <= ntot
-        @inbounds begin
-            q = Int32(lin) - Int32(1)
-            i = q % Int32(M) + Int32(1)
-            j = q ÷ Int32(M) + Int32(1)
-            k = Int32(i) + Int32(M) * (j - Int32(1))
-            v = C[k]
-            for s in Int32(1):Int32(SPLITK - 1)
-                v += C[k + s * Int32(plane)]
-            end
-            bias === nothing || (v += Float32(bias[i]))
-            # The activation goes on the *converted* value, exactly as it does in
-            # the fused path and for the same reason: the graph rounds between
-            # the matmul and the activation, so applying it to the fp32
-            # accumulator would compute a different function.
-            out[i, j] = epi(eltype(out)(v))
-        end
-    end
-    return nothing
-end
-
-# ── Why the GEMM writes `out` directly ───────────────────────────────────────
-#
-# Bias in the accumulator's initial value, fp32→fp16 conversion in registers,
-# instead of an fp32 scratch plus `mm_epilogue_kernel!`. Re-measuring that has
-# to A/B the two **inside one session**: cross-session encode numbers on this
-# machine have disagreed by 40 ms in both directions.
-#
-# The two are not bit-identical and are not meant to be: the bias joins the fp32
-# accumulation chain rather than being added after it, so 31 elements of a 2.36 M
-# output differ by at most 0.5 ulp of fp16. Maximum error against a Float64
-# reference is the same to four significant figures on every shape.
-
-function matmul_coopmat!(ctx, out, plan::MMCoopMatPlan, A, B, bias, epi; gemm=NamedTuple())
-    return generated_matmul!(out, A, B, bias, epi)
 end
 
 """
@@ -518,6 +498,10 @@ for a model run and not for the dispatch count.
 
 # The same question from the device's capabilities and whether both operands are
 # dense, which is all a declaration has: its operands are graph resources.
+const PLANEWISE_MIN_EXTENT = 64
+const PLANEWISE_MIN_TILES = 16
+const PLANEWISE_MAX_WASTE = 4
+
 @inline function planewise_worth(caps, out, A, B, dense::Bool)
     size(out, 3) == 1 && return true
     M, N = size(out, 1), size(out, 2)
@@ -731,4 +715,20 @@ function batchedmatmul!(ctx, out, A, B)
         return out
     end
     launch!(ctx, mm3, out, A, B)
+end
+
+# Dense projections from a checkpoint whose weights are stored K-major.
+@inline kmajor_float(w::UInt16) = reinterpret(Float32, UInt32(w) << 16)
+@inline kmajor_float(w::Real) = Float32(w)
+
+# A K-major dense weight, as the checkpoint stores it, to an M x K Float32 matrix,
+# for a GEMM that reads `A` column-major.
+function weight_transpose_kernel!(W, weight, K::Int32, M::Int32)
+    i = Int32(KI.get_global_id().x - 1)
+    if i < K * M
+        m = i % M
+        k = i ÷ M
+        @inbounds W[i + Int32(1)] = kmajor_float(weight[k + m * K + Int32(1)])
+    end
+    return nothing
 end

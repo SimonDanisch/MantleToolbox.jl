@@ -22,11 +22,11 @@ const DKA = DNNKernels
     # where Lava does, so naming it made this file ERROR on a machine with a
     # different GPU rather than take the capability skip below that was written
     # for exactly this case.
-    backend = first(Mantle.eachbackend())
+    backend = Mantle.defaultbackend()
     caps = DNNKernels.caps(backend)
     # `coopmatkernels`, not `caps.coopmat` alone: Metal reports cooperative
     # matrices (simdgroup matrices are real) while the staged GEMM these tests
-    # exercise -- `GEMM_TILINGS`, `q8gemm_tiling`, `conv_coopmat_plan` -- is
+    # exercise -- packed cooperative-matrix GEMM -- is
     # compiled in only where Lava is. Asking the narrower question is what makes
     # the skip below fire instead of a `Decline(:host)` failing an assertion.
     if DNNKernels.coopmatkernels(caps) && caps.coopmatsubgroup == 32
@@ -81,7 +81,6 @@ const DKA = DNNKernels
         B = DNNKernels.toback(backend, Float16.(randn(rng, Float32, K, N) .* 0.2f0))
         @test DNNKernels.q8gemm_columns(N) == 4224
         @test DNNKernels.q8gemm_columns(64) == 64
-        @test DNNKernels.q8gemm_tiling(caps, Float16, M, K, DNNKernels.q8gemm_columns(N)) !== nothing
 
         buf(id, shape; kind = :transient, dtype = Float16) =
             DKA.Buffer(id, kind, Any[shape...], dtype, id == "w" ? "w" : "", (0, 0), "", "",
@@ -136,10 +135,10 @@ end
 # left unwritten, since output column `j` reads only column `j` of `B` and the
 # output's pad is discarded.
 #
-# Both packed kernels behind it: `N = 4118` pads to 4224 and takes the pipelined
-# kernel, `N = 300` pads to 384 and takes the staged tiling.
+# The wide product can use padded staging. The generated plan accepts the
+# shorter product without a separate padding pass.
 @testset "ConvRot writes the padded GEMM input directly" begin
-    backend = first(Mantle.eachbackend())
+    backend = Mantle.defaultbackend()
     caps = DNNKernels.caps(backend)
     if DNNKernels.coopmatkernels(caps) && caps.coopmatsubgroup == 32
         rng = MersenneTwister(12)
@@ -150,9 +149,8 @@ end
             DKA.Buffer(id, kind, Any[shape...], dtype, id == "w" ? "w" : "", (0, 0), "", "",
                        Dict{String,Any}())
         for (N, pipelined) in ((4118, true), (300, false))
-            NP = DKA.q8gemm_columns(N)
-            @test (DKA.q8gemm_pipelined_tile(caps, Float16, Mm, K, NP) !== nothing) == pipelined
-            @test DKA.q8gemm_tiling(caps, Float16, Mm, K, NP) !== nothing
+            @test DKA.late_q8_scaling(Mantle.Device(backend), Float16, Mm, K,
+                                     DKA.q8gemm_columns(N)) == pipelined
             B = DKA.toback(backend, Float16.(randn(rng, Float32, K, N) .* 0.5f0))
             buffers = Dict(b.id => b for b in (buf("x", (N, K); kind = :external),
                                                buf("w", (Mm, K); kind = :weight),
@@ -205,11 +203,11 @@ end
     # where Lava does, so naming it made this file ERROR on a machine with a
     # different GPU rather than take the capability skip below that was written
     # for exactly this case.
-    backend = first(Mantle.eachbackend())
+    backend = Mantle.defaultbackend()
     caps = DNNKernels.caps(backend)
     # `coopmatkernels`, not `caps.coopmat` alone: Metal reports cooperative
     # matrices (simdgroup matrices are real) while the staged GEMM these tests
-    # exercise -- `GEMM_TILINGS`, `q8gemm_tiling`, `conv_coopmat_plan` -- is
+    # exercise -- packed cooperative-matrix GEMM -- is
     # compiled in only where Lava is. Asking the narrower question is what makes
     # the skip below fire instead of a `Decline(:host)` failing an assertion.
     if DNNKernels.coopmatkernels(caps)
@@ -265,11 +263,11 @@ end
     # where Lava does, so naming it made this file ERROR on a machine with a
     # different GPU rather than take the capability skip below that was written
     # for exactly this case.
-    backend = first(Mantle.eachbackend())
+    backend = Mantle.defaultbackend()
     caps = DNNKernels.caps(backend)
     # `coopmatkernels`, not `caps.coopmat` alone: Metal reports cooperative
     # matrices (simdgroup matrices are real) while the staged GEMM these tests
-    # exercise -- `GEMM_TILINGS`, `q8gemm_tiling`, `conv_coopmat_plan` -- is
+    # exercise -- packed cooperative-matrix GEMM -- is
     # compiled in only where Lava is. Asking the narrower question is what makes
     # the skip below fire instead of a `Decline(:host)` failing an assertion.
     if DNNKernels.coopmatkernels(caps)
@@ -313,7 +311,7 @@ end
 # `N = 4118` and `N = 300` pad (to the pipelined and the staged kernel), and
 # `N = 256` does not, which rotates into a plain `K x N` buffer instead.
 @testset "a SwiGLU is computed inside the ConvRot that reads it" begin
-    backend = first(Mantle.eachbackend())
+    backend = Mantle.defaultbackend()
     caps = DNNKernels.caps(backend)
     if DNNKernels.coopmatkernels(caps) && caps.coopmatsubgroup == 32
         rng = MersenneTwister(14)

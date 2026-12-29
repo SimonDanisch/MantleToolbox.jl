@@ -1,26 +1,22 @@
 using Test, Random, BonsaiRunner
 import Mantle
 
-@testset "batched dense GEMV sums all subgroup partials" begin
+@testset "DNNKernels routes K-major matrix products" begin
     dev = Mantle.Device()
-    sub = Mantle.caps(dev).subgroup
     rng = MersenneTwister(3527)
-    # The wide-subgroup path uses only exchanges within each 64-lane row,
-    # so a 64-lane device can also check that branch against the CPU.
-    widths = sub == 64 ? (64, 128) : (sub,)
-    for width in widths, K in (16, 65, 128), N in (1, 3)
+    for K in (16, 65, 128), N in (1, 3, 16), bf16 in (false, true)
         M = 17
         wh = randn(rng, Float32, K, M)
         xh = randn(rng, Float32, K, N)
-        w, x = Mantle.Buffer(dev, wh), Mantle.Buffer(dev, xh)
+        weight = bf16 ? UInt16.(reinterpret(UInt32, wh) .>> 16) : wh
+        reference = bf16 ? reinterpret(Float32, UInt32.(weight) .<< 16) : wh
+        w, x = Mantle.Buffer(dev, weight), Mantle.Buffer(dev, xh)
         out = Mantle.Buffer(dev, fill(NaN32, M, N))
         try
-            g = Mantle.Graph(dev)
-            Mantle.dispatch!(g, BonsaiRunner.dense_gemv_batch_kernel!,
-                (out, w, x, Int32(K), Int32(M), Int32(cld(M, 4)), Val(width)),
-                cld(M, 4) * N * 256; group = 256, name = "dense_subgroup_regression")
-            Mantle.runonce!(g)
-            @test Array(out) ≈ transpose(Float64.(wh)) * Float64.(xh) atol = 6e-6 rtol = 3e-6
+            g = BonsaiRunner.DNNKernels.SemanticGraph(dev)
+            BonsaiRunner.DNNKernels.gemm_kmajor!(g, out, w, x, K, M, N; name = "dense_subgroup_regression")
+            Mantle.runonce!(BonsaiRunner.DNNKernels.emitsemantic!(g).mantle)
+            @test Array(out) ≈ transpose(Float64.(reference)) * Float64.(xh) atol = 6e-6 rtol = 3e-6
         finally
             foreach(Mantle.free!, (w, x, out))
         end
@@ -95,7 +91,6 @@ end
 # are the top halves of Float32 values, so the reference is exact in Float64.
 @testset "two BF16 projections in one launch" begin
     dev = Mantle.Device()
-    sub = Mantle.caps(dev).subgroup
     rng = MersenneTwister(19)
     K, M = 5120, 48
     words = (rand(rng, UInt16, K, M) .& 0x3fff, rand(rng, UInt16, K, M) .& 0x3fff)
@@ -104,8 +99,7 @@ end
     w1, w2, x = Mantle.Buffer(dev, words[1]), Mantle.Buffer(dev, words[2]), Mantle.Buffer(dev, xh)
     o1, o2 = Mantle.Buffer(dev, fill(NaN32, M)), Mantle.Buffer(dev, fill(NaN32, M))
     g = Mantle.Graph(dev)
-    Mantle.dispatch!(g, BonsaiRunner.dense2_gemv_kernel!,
-        (o1, o2, w1, w2, x, Int32(K), Int32(M), Val(sub)), 2M * 256; group = 256, name = "ab")
+    BonsaiRunner.DNNKernels.gemv_kmajor_pair!(g, o1, o2, w1, w2, x; name = "ab")
     Mantle.runonce!(g)
     for (o, wd) in ((o1, words[1]), (o2, words[2]))
         want = transpose(val(wd)) * Float64.(xh)

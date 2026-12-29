@@ -1,7 +1,6 @@
 module Qwen35MoE
 import Mantle
 import KernelInterface as KI
-import BonsaiRunner
 import DNNKernels
 
 # Opaque kernels, declared into a plain Mantle graph or a DNNKernels semantic graph.
@@ -193,9 +192,7 @@ end
 function declare_dense!(g,out,W,x;name)
     k,m=size(W);tokens=size(x,2)
     size(x,1)==k && size(out)==(m,tokens) || throw(DimensionMismatch("dense MoE projection"))
-    kerneldispatch!(g,BonsaiRunner.dense_gemv_batch_kernel!,
-        (out,W,x,Int32(k),Int32(m),Int32(cld(m,4)),Val(Mantle.caps(g.dev).subgroup)),
-        cld(m,4)*tokens*256;group=256,name)
+    DNNKernels.gemm_kmajor!(g, out, W, x, k, m, tokens; name)
 end
 
 """Declare the floating-weight MoE FFN into its caller's graph.

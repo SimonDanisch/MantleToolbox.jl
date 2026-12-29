@@ -107,9 +107,6 @@ names the broadcast machinery and not the array that should not have been there.
 function logmelspectrogram(backend, audio, filters;
                            nfft::Int = 400, hop::Int = 160, window = nothing,
                            droplast::Bool = true)
-    # The BACKEND, not a `Ctx`. Nothing here launches a kernel of its own: the
-    # STFT, the magnitude, the mel projection and the two clamps are Mantle's
-    # array layer, and a `Ctx` was only ever carried to be asked for `.backend`.
     w = window === nothing ? Mantle.hannwindow(backend, nfft) : window
     S = Mantle.stft(audio, nfft, hop, w; center = true)
     nb, nt = size(S)
@@ -122,7 +119,11 @@ function logmelspectrogram(backend, audio, filters;
     # the upload and the multiply submitting would have it read retired memory.
     # Held across the submit; retirement after that waits for the device.
     Fb = toback(backend, filters)
-    mel = GC.@preserve Fb Mantle.storage(Fb) * mag  # (nmels, frames)
+    mel = GC.@preserve Fb begin
+        F = Mantle.storage(Fb)
+        out = similar(mag, promote_type(eltype(F), eltype(mag)), (size(F, 1), keep))
+        matmul!(Ctx(backend), out, F, mag)
+    end
     ls = log10.(max.(mel, 1.0f-10))
     ls = max.(ls, maximum(ls) - 8.0f0)
     return (ls .+ 4.0f0) ./ 4.0f0

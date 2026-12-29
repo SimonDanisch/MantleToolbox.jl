@@ -374,6 +374,12 @@ is what it said until 2026-09-14: "root DENSE array" is the question, a host
 stridedroot(x::Union{M.Buffer,M.TransientBuffer,M.ResourceView,M.BufferRange}) = (x, 0)
 declstrides(x) = map(Int32, colstrides(size(x)))
 
+flashstrides(a) = map(Int32, strides(a))
+flashstrides(x::Union{M.Buffer,M.TransientBuffer,M.ResourceView,M.BufferRange}) =
+    declstrides(x)
+flashflat(r) = reshape(r, length(r))
+flashflat(x::Union{M.Buffer,M.TransientBuffer,M.ResourceView,M.BufferRange}) = x
+
 # A declared operand that is NOT dense: a view the kernel reads in place, which
 # carries its own root and offset. `Base.strides` gives the rest, so the generic
 # `flashstrides` covers it. See [`StridedOperand`](@ref).
@@ -497,8 +503,7 @@ end
 # The three-pass kernels above are scalar: measured at 2.3 TFLOP/s on SAM 2's
 # global attention, against the 13 the same device's cooperative-matrix GEMM
 # sustains on the same product. Both halves of attention ARE matrix products —
-# `S = qT k` and `O = P vT` — one per (head, batch), so `Mantle.coopmat_gemm!`'s
-# `nbatch` runs all of them in a single dispatch.
+# `S = qT k` and `O = P vT` — one per (head, batch), routed through MantleBLAS.
 #
 # Measured against the three-pass path, whole op including the padding copies
 # and the softmax, same total token count throughout:
@@ -555,7 +560,9 @@ end
 """`(L,EP,H,B)` accumulator back to `(E,L,H,B)`, normalised by the row sums."""
 @inline function fromLEpad(I, c, sums)
     e, l, h, b = I
-    @inbounds c[l, e, h, b] / sums[l, h, b]
+    den = @inbounds sums[l, h, b]
+    iszero(den) && return zero(eltype(c))
+    @inbounds c[l, e, h, b] / den
 end
 
 """
@@ -710,6 +717,105 @@ function attnsoftmax!(ctx, sums, p, s, scale)
     sums
 end
 
+const ATTENTION_QUERY_CHUNK = 2048
+attention_query_chunk(Lq) = min(ATTENTION_QUERY_CHUNK, cld(Lq, ATTN_SM_LQ) * ATTN_SM_LQ)
+
+# Measurements select between the generated online attention and the two
+# generated GEMMs. Use the same padded bounds that IREE's tile derivation uses.
+const TUNED_GEMM_ATTENTION = let
+    path = joinpath(@__DIR__, "..", "..", "..", "tuning", "attention.json")
+    Base.include_dependency(path)
+    Set((String(row.device), Int(row.subgroup), Int(row.shared_bytes), Int(row.head_width),
+         Int(row.value_width), Int(row.heads), Int(row.batch), Int.(Tuple(bucket))...,
+         Int(get(row, :matrix_subgroup, 0)))
+        for row in JSON3.read(read(path, String)) for bucket in row.gemm_query_key_buckets)
+end
+
+function tuned_gemm_attention(dev, out, q, k, v)
+    M.syncbackend(dev) isa M.WebGPUAPI || return false
+    all(x -> eltype(x) === Float16, (out, q, k, v)) || return false
+    facts = M.caps(dev)
+    facts.coopmat && return false
+    E, Lq, H, B = size(q)
+    Ev, Lk = size(v, 1), size(v, 2)
+    buckets = MantleBLAS.padded_problem((Lq, Lk))
+    key = (M.devicename(dev), facts.subgroup, facts.sharedbudget, E, Ev, H, B, buckets...)
+    ((key..., 0) in TUNED_GEMM_ATTENTION ||
+        (key..., M.staged_matrix_gemm_width(dev)) in TUNED_GEMM_ATTENTION) || return false
+    CH = attention_query_chunk(Lq)
+    bytes = CH * (6Lk + 2E + 4Ev + 4) + 2Lk * Ev
+    return bytes <= M.maxalloc(dev)
+end
+
+const TUNED_NATIVE_ATTENTION = let
+    path = joinpath(@__DIR__, "..", "..", "..", "tuning", "native_attention.json")
+    Base.include_dependency(path)
+    schedule(row) = (; pipelined_seeds = MantleBLAS.MMASeeds(Int.(Tuple(row.pipelined_seeds))..., 0),
+                      shared_vector_bytes = Int(get(row, :shared_vector_bytes, 16)))
+    Dict((String(row.device), Int(row.subgroup), Int(row.matrix_subgroup),
+          Int(row.shared_bytes), Int(row.cores), Symbol(T), Int.(Tuple(problem))...) => schedule(row)
+         for row in JSON3.read(read(path, String)) for T in row.output_types for problem in row.problems)
+end
+
+"""Return a measured Vulkan preference for unmasked, head-contiguous attention."""
+function tuned_native_attention(dev, ::Type{T}, q, k, v) where T
+    M.syncbackend(dev) isa M.VulkanAPI || return nothing
+    all(x -> eltype(x) === Float16, (q, k, v)) || return nothing
+    E, Lq, H, B = size(q)
+    Ev, Lk = size(v, 1), size(v, 2)
+    size(k) == (E, Lk, H, B) && size(v) == (Ev, Lk, H, B) || return nothing
+    caps = M.caps(dev)
+    key = (M.devicename(dev), caps.subgroup, caps.coopmatsubgroup, caps.sharedbudget,
+           caps.cores, nameof(T), E, Ev, Lq, Lk, H, B)
+    choice = get(TUNED_NATIVE_ATTENTION, key, nothing)
+    choice === nothing && return nothing
+    return all(x -> flashstrides(x)[1] == 1, (q, k, v)) ? choice : nothing
+end
+
+"""
+Declare the score product, softmax and value product using MantleBLAS GEMMs.
+Tile along the query axis and reuse the score, probability and output buffers
+one head at a time. Each softmax still sees the entire key axis.
+"""
+function gemm_attention_dispatch!(g::M.Graph, out, q, k, v, scale; name)
+    E, Lq, H, B = size(q)
+    Ev, Lk = size(v, 1), size(v, 2)
+    CH = attention_query_chunk(Lq)
+    qc = M.Transient.Buffer(g, Float16, (CH, E, 1, 1))
+    vt = M.Transient.Buffer(g, Float16, (Lk, Ev, 1, 1))
+    scores = M.Transient.Buffer(g, Float32, (CH, Lk, 1))
+    prob = M.Transient.Buffer(g, Float16, (CH, Lk, 1))
+    sums = M.Transient.Buffer(g, Float32, (CH, 1))
+    values = M.Transient.Buffer(g, Float32, (CH, Ev, 1, 1))
+
+    qmat = M.viewof(qc, (CH, E))
+    vmat = M.viewof(vt, (Lk, Ev))
+    scoremat = M.viewof(scores, (CH, Lk))
+    probmat = M.viewof(prob, (CH, Lk))
+    valuemat = M.viewof(values, (CH, Ev))
+    rowsums = M.viewof(sums, (CH, 1, 1))
+    group = ATTN_SM_LQ * ATTN_SM_CH
+    for head in 0:(H * B - 1)
+        qhead = M.viewof(q, (E, Lq, 1, 1); offset = head * E * Lq)
+        khead = M.viewof(k, (E, Lk); offset = head * E * Lk)
+        vhead = M.viewof(v, (Ev, Lk, 1, 1); offset = head * Ev * Lk)
+        launch!(g, toLEpad, vt, vhead, Ev; name = "$name.transpose_values")
+        for firstquery in 0:CH:(Lq - 1)
+            n = min(CH, Lq - firstquery)
+            launch!(g, toLEpadchunk, qc, qhead, E, firstquery, Lq;
+                    name = "$name.transpose_queries")
+            MantleBLAS.gemm_dispatch!(g, scoremat, qmat, khead; name = "$name.scores")
+            M.dispatch!(g, attn_softmax_rows!,
+                        (prob, sums, scores, Float32(scale), Int32(Lk)), CH * ATTN_SM_CH;
+                        group, name = "$name.softmax")
+            MantleBLAS.gemm_dispatch!(g, valuemat, probmat, vmat; name = "$name.values")
+            dest = M.viewof(out, (Ev, n, 1, 1); offset = (head * Lq + firstquery) * Ev)
+            launch!(g, fromLEpad, dest, values, rowsums; name = "$name.normalize")
+        end
+    end
+    return out
+end
+
 
 """`(E,L,H,B)` read as `(CH,EP,H,B)` for query rows `q0+1 .. q0+CH`, zero past `E`."""
 @inline function toLEpadchunk(I, a, E, q0, Lq)
@@ -728,7 +834,7 @@ GEMM has no epilogue to add it in — supporting it would mean a third pass, whi
 is exactly the traffic this path exists to remove. The extents must land on the
 16-wide tile, which the mask decoder's 23-token prompt does not.
 """
-function coopmat_sdpa_plan(dev::M.DeviceCaps, q, k, v, bias; chunk::Int = 2048,
+function coopmat_sdpa_plan(dev::M.DeviceCaps, q, k, v, bias; chunk::Int = ATTENTION_QUERY_CHUNK,
                            minl::Int = 256)
     Lq, Lk = size(q, 2), size(k, 2)
     bias === nothing || return Decline(:bias)
@@ -743,12 +849,7 @@ function coopmat_sdpa_plan(dev::M.DeviceCaps, q, k, v, bias; chunk::Int = 2048,
     # is not a name at all on a device with 8-wide matrices. See the predicate.
     coopmatkernels(dev) || return Decline(:nocoopmat)
     Lq % dev.tile == 0 && Lk % dev.tile == 0 || return Decline(:extent)
-    # `coopmat_gemm_available` asks the *device*, not the operands. On the CPU
-    # backend of a machine that has a Vulkan device — which is every run of
-    # `verify_sam2.jl` — it says yes, and the encoder's attention then handed
-    # slab-backed `Vector{UInt8}` arrays to a cooperative-matrix kernel:
-    # "passing non-bitstype argument", and the CPU reference for SAM 2's encoder
-    # could not be produced at all. The operands have to be on the device too.
+    # The matrix capability also has to agree with the operands' actual storage.
     ondevice(q) && ondevice(k) && ondevice(v) || return Decline(:host)
 
     E = size(q, 1)
@@ -771,8 +872,7 @@ transposed as well as padded, which `attn_apply` did not need; that is one extra
 pass over `E*L*H*B` and it is in the measured numbers above.
 
 The second product is computed TRANSPOSED, `O(Lq x EP) = P(Lq x Lk) * vT(Lk x EP)`,
-because `coopmat_gemm!` needs `M` on the tile and `E = 72` is not; `fromLEpad`
-puts it back.
+and `fromLEpad` restores the head-major layout and divides by the row sum.
 """
 function sdpa_coopmat!(ctx, out, plan::CoopMatSDPAPlan, q, k, v, scale)
     backend = ctx.backend
@@ -820,81 +920,22 @@ function sdpa(ctx, q, k, v, bias, scale; out=nothing)
     # fallback as well: exported attributes arrive as Float64 on the host, a
     # type Metal (and several other GPU targets) cannot carry in device code.
     scale = Float32(scale)
-    # Decide once, then dispatch: deciding in pieces puts the last refusals
-    # inside `sdpaflashcm!`, after `out` has been allocated. See `FlashCMPlan`.
-    plan, k, v = sdpaplan(ctx, q, k, v, bias)
+    dev = M.todevice(ctx.backend)
+    M.native_gemm_available(dev, eltype(q), eltype(k), Float32) &&
+        return sdpa!(ctx, Decline(:native), out, q, k, v, bias, scale)
+    if bias === nothing && ctx.online_attention
+        T = out === nothing ? accum(eltype(q)) : eltype(out)
+        choice = tuned_native_attention(dev, T, q, k, v)
+        if all(x -> stridedroot(x) !== nothing, (q, k, v)) &&
+           (out === nothing || stridedroot(out) !== nothing)
+            dst = sdpaout(ctx, out, q, v, size(q, 2), size(q, 3), size(q, 4))
+            schedule = choice === nothing ? (;) : choice
+            MantleBLAS.attention!(dst, q, k, v; scale, required = false, schedule...) === nothing || return dst
+            out = dst
+        end
+    end
+    plan = coopmat_sdpa_plan(ctx.dev, q, k, v, bias)
     return sdpa!(ctx, plan, out, q, k, v, bias, scale)
-end
-
-"""
-    sdpaplan(ctx, q, k, v, bias) -> (plan, k, v)
-
-Which attention implementation this call gets, decided once. `k` and `v` come
-back because one refusal is recovered from by replacing them.
-
-The fused kernel is tried first: it computes the same thing without ever writing
-the score matrix, which is what both other paths spend most of their time on.
-`sdpa_coopmat!`'s own stage breakdown on the global blocks was softmax 5.1,
-second GEMM 4.0, first GEMM 2.2 — the two passes over `Lq x Lk` cost more than
-the arithmetic — and on the windowed blocks the padding kernels alone were half
-the op.
-"""
-function sdpaplan(ctx, q, k, v, bias)
-    # Native-matrix backends may expose a cooperative-matrix capability whose
-    # tile/layout is different from the portable flash kernels below.  The
-    # declared path makes the same choice in `emitsdpa!`: use its fully generic
-    # three-pass attention until that backend supplies a recordable native
-    # attention dispatch.  This keeps immediate diagnostics on the same
-    # algorithm instead of entering a backend implementation that is absent.
-    M.native_gemm_available(ctx.backend, eltype(q), eltype(k), Float32) &&
-        return (Decline(:native), k, v)
-    # The coopmat2 kernel first, where the device has workgroup-scope matrices.
-    # Measured 2026-08-11 against the cm1 path, interleaved: -27% on the global
-    # blocks, -45% on the windowed ones, -33% at 1024. It declines every shape it
-    # is not right for — chiefly the decoder's `Lq = 23`, where the grid is 8
-    # workgroups and cm1's key-axis split wins by 84%. See `flashcm2_tiling`.
-    cm2 = ctx.flashcm2 ? flashcm2_plan(ctx.dev, q, k, v, bias) : Decline(:off)
-    cm2 isa FlashCM2Plan && return (cm2, k, v)
-    # Subgroups that own their rows, where the shape is one it is written for:
-    # 10.8 ms against 27.2 for `flashcm_plan`'s kernel at Qwen-Image 2.1's
-    # attention. See `flash_rows.jl`.
-    rows = flashrows_plan(ctx.dev, q, k, v, bias)
-    rows isa FlashRowsPlan && return (rows, k, v)
-
-    plan = flashcm_plan(ctx.dev, q, k, v, bias; clamp = ctx.clampattn)
-    # An extent the tiling cannot divide is not a reason to write the score
-    # matrix. `flashcm_padded_plan` pads and masks the last tile where that is
-    # cheap — including the short-query-against-one-key-tile shape this branch
-    # used to special-case on its own.
-    if plan isa Decline && !ctx.clampattn && bias === nothing
-        plan = flashcm_padded_plan(ctx.dev, q, k, v, bias)
-    end
-
-    # The one refusal that is recoverable, and it recovers here: an operand
-    # stack `stridedroot` cannot account for is densified and the plan retried,
-    # rather than falling to a slower path nobody asked for.
-    #
-    # `k` and `v` are the ones worth densifying and `q` is not, which is not an
-    # oversight. Flash re-reads the whole of `k` and `v` once per query block — 64
-    # times over for a 4096-query global block — so a `PermutedDimsArray`'s four
-    # integer divisions per element get paid 64 times. **`q` is read exactly
-    # once**: each workgroup stages its own `BR` queries and no other workgroup
-    # touches them, so densifying it is a whole extra pass over the array to save
-    # nothing. Densifying when it is *not* needed costs 646.4 MB of copies per
-    # encode and 8.35 ms, which is why this is a fallback and not the default.
-    if plan isa Decline && plan.reason === :wrapped
-        k, v = densify(ctx, k), densify(ctx, v)
-        # Retry the coopmat2 plan too: it refuses the same operand stacks for the
-        # same reason, and densifying is exactly what it was waiting for.
-        cm2 = ctx.flashcm2 ? flashcm2_plan(ctx.dev, q, k, v, bias) : Decline(:off)
-        cm2 isa FlashCM2Plan && return (cm2, k, v)
-        plan = flashcm_plan(ctx.dev, q, k, v, bias; clamp = ctx.clampattn)
-    end
-    plan isa FlashCMPlan && return (plan, k, v)
-
-    cm = coopmat_sdpa_plan(ctx.dev, q, k, v, bias)
-    cm isa CoopMatSDPAPlan && return (cm, k, v)
-    (Decline(:threepass), k, v)
 end
 
 """Allocate the output if the caller did not."""
@@ -902,17 +943,6 @@ end
     out === nothing ?
         KernelAbstractions.allocate(ctx.backend, accum(eltype(q)), size(v, 1), Lq, H, B) :
         out
-
-# ── One method per plan type (review finding 1). A new attention path is now a
-# new plan type and a new `sdpa!` method: nothing here has to be edited to admit
-# it, and each method is reachable in a test by constructing its plan. That is
-# what `kernels-to-port.md` item 1 (flash-decoding for the decoder's `Lq = 23`
-# cross-attention) is meant to land as.
-
-function sdpa!(ctx, plan::FlashCMPlan, out, q, k, v, bias, scale)
-    Lq, H, B = size(q, 2), size(q, 3), size(q, 4)
-    sdpaflashcm!(ctx, sdpaout(ctx, out, q, v, Lq, H, B), plan, q, k, v, scale)
-end
 
 function sdpa!(ctx, plan::CoopMatSDPAPlan, out, q, k, v, bias, scale)
     Lq, H, B = size(q, 2), size(q, 3), size(q, 4)

@@ -208,9 +208,7 @@ for (kernel,writes) in ((q8act_kernel!,(1,2)),(mapped_q8_kernel!,(1,2,3)),(mappe
         (ptq1_getrows_kernel!,(1,)))
     @eval kernelresults(::typeof($kernel))=$writes
 end
-for kernel in (values(Q4K_GEMV_KERNELS)...,values(Q6K_GEMV_KERNELS)...)
-    @eval kernelresults(::typeof($kernel))=(1,)
-end
+kernelresults(::typeof(MantleBLAS.block_dot_gemv!)) = (1,)
 function emitop!(ctx::EmitCtx,op::Op,::Val{Symbol("dnn.kernel")})
     a=op.attrs
     M.dispatch!(ctx.g,a["kernel"],semanticargument(ctx,op,a["arguments"]),a["extent"];
@@ -300,6 +298,36 @@ function semanticargument(ctx,op,x::SemanticTensorArg)
 end
 semanticargument(ctx,op,x::Tuple)=map(a->semanticargument(ctx,op,a),x)
 semanticargument(ctx,op,x)=x
+
+function gemm_dispatch!(g::SemanticGraph, out, A, B; name, bias = nothing)
+    semanticop!(g, "dnn.matmul", (out, A, B, bias);
+                attrs = Dict{String,Any}("label" => String(name)))
+    return out
+end
+function emitop!(ctx::EmitCtx, op::Op, ::Val{Symbol("dnn.matmul")})
+    out, A, B, bias = semanticargument(ctx, op, op.attrs["arguments"])
+    return gemm_dispatch!(ctx.g, out, A, B; name = op.attrs["label"], bias)
+end
+
+function gemm_kmajor!(g::SemanticGraph, out, weight, x, k, m, n; name)
+    semanticop!(g, "dnn.kmajor_matmul", (out, weight, x, k, m, n);
+                attrs = Dict{String,Any}("label" => String(name)))
+    return out
+end
+function emitop!(ctx::EmitCtx, op::Op, ::Val{Symbol("dnn.kmajor_matmul")})
+    args = semanticargument(ctx, op, op.attrs["arguments"])
+    return gemm_kmajor!(ctx.g, args...; name = op.attrs["label"])
+end
+
+function gemv_kmajor_pair!(g::SemanticGraph, out1, out2, w1, w2, x; name)
+    semanticop!(g, "dnn.kmajor_matvec_pair", (out1, out2, w1, w2, x); writes = (1, 2),
+                attrs = Dict{String,Any}("label" => String(name)))
+    return nothing
+end
+function emitop!(ctx::EmitCtx, op::Op, ::Val{Symbol("dnn.kmajor_matvec_pair")})
+    args = semanticargument(ctx, op, op.attrs["arguments"])
+    return gemv_kmajor_pair!(ctx.g, args...; name = op.attrs["label"])
+end
 
 function semanticgraph(g::SemanticGraph)
     produced=Set(op.out for op in g.ops)

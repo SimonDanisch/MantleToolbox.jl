@@ -74,7 +74,6 @@ include("kernels/extern/conv_implicit.jl")
 include("quant.jl")
 include("ptq1.jl")
 include("gated_delta_net.jl")
-include("q8gemm.jl")
 include("w8a8.jl")
 include("q4k.jl")
 include("q6k.jl")
@@ -85,9 +84,6 @@ export activation_report
 include("quantcache.jl")
 include("kernels/extern/matmul.jl")
 include("kernels/extern/attention.jl")
-include("kernels/extern/flash.jl")
-include("kernels/extern/flash_cm2.jl")
-include("kernels/extern/flash_rows.jl")
 include("maskedprefill.jl")
 include("kernels/extern/lstm.jl")       # aten::lstm kept whole, loop in-kernel
 include("kernels/extern/spectral.jl")   # STFT + mel, on Lava's FFT

@@ -37,13 +37,21 @@ function test_sparse_decoder_graph(TR,device)
         g=TR.SparseDecoderGraph(dev);push!(declarations,g);g
     end
     records=Any[]
+    device_inputs=M.Buffer[]
     @testset "TRELLIS sparse semantic decoder" begin
         try
             # Two independent changed inputs catch frozen/captured activations.
             for repeat in 1:2
                 input=slat .* Float32(repeat)
                 old=TR.decodelevels(dec,input,coords,2;res=8,graph_factory=reference_factory)
-                new=TR.decodelevels(dec,input,coords,2;res=8,graph_factory=factory)
+                source = if repeat == 1
+                    input
+                else
+                    buffer = M.Buffer(device, reshape(input, size(input)..., 1))
+                    push!(device_inputs, buffer)
+                    TR.latentmatrix(buffer)
+                end
+                new=TR.decodelevels(dec,source,coords,2;res=8,graph_factory=factory)
                 @test old[2]==new[2]
                 @test map(l->l.coords,old[1])==map(l->l.coords,new[1])
                 @test all(isfinite,new[3])
@@ -62,8 +70,8 @@ function test_sparse_decoder_graph(TR,device)
                 ir=TR.decodergraph(g)
                 @test ir isa DK.Graph
                 @test g.emitted
-                @test all(startswith(op.aten,"trellis.") for op in ir.ops)
-                @test any(op.aten=="trellis.partial_matmul" for op in ir.ops)
+                @test all(startswith(op.aten,"trellis.") || op.aten=="dnn.matmul" for op in ir.ops)
+                @test any(op.aten=="dnn.matmul" for op in ir.ops)
                 @test any(b.kind===:weight for b in values(ir.buffers))
                 @test all(all(haskey(ir.buffers,id) for id in op.ins) for op in ir.ops)
                 @test length(unique(op.out for op in ir.ops))==length(ir.ops)
@@ -92,6 +100,7 @@ function test_sparse_decoder_graph(TR,device)
             end
             foreach(M.free!,keys(owned))
             foreach(M.free!,values(weights))
+            foreach(M.free!,device_inputs)
         end
     end
     records

@@ -392,23 +392,11 @@ end
     Shaders.dot4x8(f(q[1].value), x[1].value) + Shaders.dot4x8(f(q[2].value), x[2].value) +
     Shaders.dot4x8(f(q[3].value), x[3].value) + Shaders.dot4x8(f(q[4].value), x[4].value)
 
-const Q4K_WG = 256
-
-# Only the first lane uses the sum. Each logical group fits in one subgroup.
-@inline function kqgemv_sum(v::Float32, ::Val{LANES}) where {LANES}
-    LANES >= 32 && (v += KI.shfl_down(v, 16))
-    LANES >= 16 && (v += KI.shfl_down(v, 8))
-    LANES >= 8 && (v += KI.shfl_down(v, 4))
-    LANES >= 4 && (v += KI.shfl_down(v, 2))
-    LANES >= 2 && (v += KI.shfl_down(v, 1))
-    return v
-end
-
 q4krows(n) = n >= 4 ? 2 : 1
 
 """
 The widest product that runs as GEMV passes of eight columns, each a read of the
-weight, where the K-quant GEMM (`kquant_gemm!`) could run instead. Measured on the
+weight, where the K-quant GEMM could run instead. Measured on the
 8060S at Horizon's qkv and down projections, in ms:
 
     columns            16     32     64    128    512
@@ -423,73 +411,43 @@ const Q4K_GEMV_COLUMNS = Ref(16)
 GEMM on a dequantized copy of the weight past it."""
 const Q4K_GEMV_FALLBACK = 128
 
-const Q4K_GEMV_KERNELS = Dict{Tuple{Int,Int},Any}()
-for N in 1:8, R in (1, 2, 4)
-    name = Symbol("q4k_gemv_", N, "_", R, "!")
-    @eval function $name(out, Q, xq, xds, bias, epi, rows::Int32, nb::Int32,
-                         ::Val{HASBIAS}, width::Val{LANES}) where {HASBIAS,LANES}
-        lid = Int32(KI.get_local_id().x) - Int32(1)
-        lane = lid % Int32(LANES)
-        wave = (Int32(KI.get_group_id().x) - Int32(1)) * Int32(Q4K_WG ÷ LANES) + lid ÷ Int32(LANES)
-        r0 = wave * Int32($R)
-        cols = nb * Int32(16)           # activation vectors, and (d, d * sum) floats, a column
-        Base.Cartesian.@nexprs $N c -> Base.Cartesian.@nexprs $R r -> (acc_c_r = 0f0)
-        # Below eight lanes, each lane handles more than one fragment of a block.
-        for fragment in Int32(0):Int32(cld(8, LANES) - 1)
-            p = lane % Int32(8) + fragment * Int32(LANES)
-            j, h = p ÷ Int32(2), p % Int32(2)
-            keepmin = h == Int32(0) ? 1f0 : 0f0
-            b = lane ÷ Int32(8)
-            while b < nb
-                Base.Cartesian.@nexprs $R r -> begin
-                    vb_r = (min(r0 + Int32(r - 1), rows - Int32(1)) * nb + b) * Int32(Q4K_VECS)
-                    hd_r = @inbounds Q[vb_r + Int32(1)]
-                    qv_r = @inbounds Q[vb_r + Int32(2) + Int32(2) * j + h]
-                    d_r = q4k_half(hd_r[1].value, 0)
-                    dmin_r = q4k_half(hd_r[1].value, 1)
-                    sl_r, ml_r = q4k_scalemin(hd_r, Int32(2) * j)
-                    sh_r, mh_r = q4k_scalemin(hd_r, Int32(2) * j + Int32(1))
-                end
-                xv = b * Int32(16) + Int32(4) * j + h       # 0-based, the low half's vector
-                xs = (b * Int32(8) + Int32(2) * j) * Int32(2)
-                Base.Cartesian.@nexprs $N c -> begin
-                    xlo = @inbounds xq[xv + Int32(1) + Int32(c - 1) * cols]
-                    xhi = @inbounds xq[xv + Int32(3) + Int32(c - 1) * cols]
-                    o = xs + Int32(c - 1) * cols
-                    dlo, slo = @inbounds xds[o + Int32(1)], xds[o + Int32(2)]
-                    dhi, shi = @inbounds xds[o + Int32(3)], xds[o + Int32(4)]
-                    Base.Cartesian.@nexprs $R r -> begin
-                        il = q4k_dot(qv_r, xlo, q4k_lo)
-                        ih = q4k_dot(qv_r, xhi, q4k_hi)
-                        acc_c_r += d_r * (Float32(sl_r) * dlo * Float32(il) + Float32(sh_r) * dhi * Float32(ih)) -
-                                   keepmin * dmin_r * (Float32(ml_r) * slo + Float32(mh_r) * shi)
-                    end
-                end
-                b += Int32(cld(LANES, 8))
-            end
-        end
-        Base.Cartesian.@nexprs $N c -> Base.Cartesian.@nexprs $R r -> begin
-            v_c_r = kqgemv_sum(acc_c_r, width)
-            row_c_r = r0 + Int32(r - 1)
-            if lane == Int32(0) && row_c_r < rows
-                HASBIAS && (v_c_r += Float32(@inbounds bias[row_c_r + Int32(1)]))
-                @inbounds out[row_c_r + Int32(1) + Int32(c - 1) * rows] = eltype(out)(epi(v_c_r))
-            end
-        end
-        return nothing
-    end
-    Q4K_GEMV_KERNELS[(N, R)] = getfield(@__MODULE__, name)
+struct KQuantDot{Kind} end
+kqdot(::Q4KMatrix) = KQuantDot{:q4k}(), 8
+
+@inline function MantleBLAS.block_dot_weights(::KQuantDot{:q4k}, weights, row, block, segment, nb)
+    Q = first(weights)
+    j, h = divrem(segment, Int32(2))
+    base = (row * nb + block) * Int32(Q4K_VECS)
+    hd = @inbounds Q[base + Int32(1)]
+    q = @inbounds Q[base + Int32(2) + segment]
+    d, dmin = q4k_half(hd[1].value, 0), q4k_half(hd[1].value, 1)
+    sl, ml = q4k_scalemin(hd, Int32(2) * j)
+    sh, mh = q4k_scalemin(hd, Int32(2) * j + Int32(1))
+    return (q, d, dmin, sl, ml, sh, mh, h == Int32(0))
+end
+
+@inline function MantleBLAS.block_dot_activation(::KQuantDot{:q4k}, xq, xds, block, segment, offset)
+    j, h = divrem(segment, Int32(2))
+    xv = block * Int32(16) + Int32(4) * j + h + offset
+    xs = (block * Int32(8) + Int32(2) * j) * Int32(2) + offset
+    @inbounds return (xq[xv + Int32(1)], xq[xv + Int32(3)], xds[xs + Int32(1)],
+                      xds[xs + Int32(2)], xds[xs + Int32(3)], xds[xs + Int32(4)])
+end
+
+@inline function MantleBLAS.block_dot_product(::KQuantDot{:q4k}, weight, input)
+    q, d, dmin, sl, ml, sh, mh, keepmin = weight
+    xlo, xhi, dlo, slo, dhi, shi = input
+    il = q4k_dot(q, xlo, q4k_lo)
+    ih = q4k_dot(q, xhi, q4k_hi)
+    return d * (Float32(sl) * dlo * Float32(il) + Float32(sh) * dhi * Float32(ih)) -
+           Float32(keepmin) * dmin * (Float32(ml) * slo + Float32(mh) * shi)
 end
 
 function kqgemv_launch(dev, out, A::KQuantMatrix, xq, xds, bias, epi, R)
     m, k = size(A)
-    n = size(out, 2)
-    sg = Mantle.caps(dev).subgroup
-    lanes = sg > 0 ? gcd(sg, 32) : 1
-    (kern = kqgemv_kernels(A)[(n, R)],
-     args = (out, kqarrays(A)..., xq, xds, bias === nothing ? out : bias, epi,
-             Int32(m), Int32(k ÷ QK_K), Val(bias !== nothing), Val(lanes)),
-     ndrange = cld(cld(m, R), Q4K_WG ÷ lanes) * Q4K_WG, group = Q4K_WG)
+    decode, segments = kqdot(A)
+    return MantleBLAS.block_dot_gemv_launch(dev, out, decode, kqarrays(A), xq, xds, bias, epi,
+                                          (m, k ÷ QK_K), segments, R)
 end
 
 """
@@ -518,24 +476,9 @@ function kqgemv!(backend, out, A::KQuantMatrix, B; bias = nothing, epilogue = id
     return out
 end
 
-# ── the product for prompts ──────────────────────────────────────────────────
-#
-# Past a few hundred columns a product is compute-bound, and the GEMV's int8 dot
-# products run on the vector ALU while the matrix units sit idle. This is the
-# staged cooperative-matrix GEMM of `q8gemm_pipelined_kernel!`, reading Q4_K: the
-# weight tile is dequantized to fp16 as it is staged, and never exists in fp16
-# anywhere else, where the fallback below writes and reads 2 bytes a weight of
-# the whole matrix per product.
-#
-# A step of the reduction is one group of 64 weights (`K` is a multiple of 256).
-# A row's group is two 16-byte vectors of nibbles, each sixteen weights of the
-# group's two sub-blocks, so a thread stages one (row, vector) pair: one header
-# and one vector load, 32 weights. The tiles are k-contiguous, a row (weights) or
-# a column (activations) of `64 + 8` halves apiece, read as row- and column-major
-# fragments.
-
-const Q4K_GEMM_BK = 64
-const Q4K_GEMM_RS4 = (Q4K_GEMM_BK + 8) ÷ 4   # a staged row, in 4-half vectors
+# K-quant copy atom. A lane stages sixteen values from each of the two
+# subblocks packed in the same 16-byte vector.
+const KQUANT_COPY_KEYS = (16, 64)
 
 @inline q4k_h4(a, b, c, d) = (VecElement(Float16(a)), VecElement(Float16(b)),
                               VecElement(Float16(c)), VecElement(Float16(d)))
@@ -606,130 +549,32 @@ function kq_stage_mma end
     return (lo..., hi...)
 end
 
-"""
-    kquant_gemm!(C, Ws, B, epi, Val(kind), Val(M), Val(N), Val(K), Val(cfg))
+struct KQuantCopy{Kind} end
 
-`C = epi(A * B)` for a K-quant weight `A` (`M x K`, its arrays `Ws`) and fp16 `B`
-(`K x N`, `K` contiguous and 16-byte aligned). `cfg = (STM, STN, WM, WN)`: `WM x
-WN` subgroups of `16STM x 16STN` outputs each. A thread stages one row's
-`kq_stage` per step of 64.
-"""
-@inline function kquant_gemm!(C, Ws, B, epi, kind, ::Val{M}, ::Val{N}, ::Val{K},
-                              ::Val{CFG}) where {M,N,K,CFG}
-    # Sizes from the type parameters, never a local: see `flash.jl` on `@localmem`.
-    sA = KI.localmemory(Q8_H4, Val((16 * CFG[1] * CFG[3] * Q4K_GEMM_RS4,)))
-    sB = KI.localmemory(Q8_H4, Val((16 * CFG[2] * CFG[4] * Q4K_GEMM_RS4,)))
-    STM, STN, WM, WN = CFG
-    BM, BN, WG = 16STM * WM, 16STN * WN, 32WM * WN
-    RS4 = Int32(Q4K_GEMM_RS4)
-    NB = Int32(K ÷ QK_K)
-    APT = 2BM ÷ WG                     # (row, half) pairs a thread stages
-    BPT = BN * (Q4K_GEMM_BK ÷ 8) ÷ WG  # 16-byte activation chunks a thread stages
-
-    tid = Int32(KI.get_local_id().x) - Int32(1)
-    blk = Int32(KI.get_group_id().x) - Int32(1)
-    tm = (blk % Int32(M ÷ BM)) * Int32(BM)
-    tn = (blk ÷ Int32(M ÷ BM)) * Int32(BN)
-    sg = tid ÷ Int32(32)
-    sm, sn = (sg % Int32(WM)) * Int32(STM), (sg ÷ Int32(WM)) * Int32(STN)
-    @inbounds begin
-        Base.Cartesian.@nexprs 4 nt -> Base.Cartesian.@nexprs 4 mt -> if mt <= STM && nt <= STN
-            c_mt_nt = zero(Mantle.AcceleratedMatrix{Float32,16,16,Mantle.Accumulator})
-        end
-        Base.Cartesian.@nexprs 4 a -> if a <= APT
-            row_a = (tid + Int32((a - 1) * WG)) ÷ Int32(2)
-            h_a = (tid + Int32((a - 1) * WG)) % Int32(2)
-        end
-        Base.Cartesian.@nexprs 8 c -> if c <= BPT
-            kc_c = (tid + Int32((c - 1) * WG)) % Int32(Q4K_GEMM_BK ÷ 8)
-            col_c = (tid + Int32((c - 1) * WG)) ÷ Int32(Q4K_GEMM_BK ÷ 8)
-            pb_c = reinterpret(Ptr{Q8_U4}, pointer(B) + 2 * (Int(tn + col_c) * K + Int(kc_c) * 8))
-        end
-        for kb in Int32(0):Int32(K ÷ Q4K_GEMM_BK - 1)
-            b, g = kb ÷ Int32(4), kb % Int32(4)
-            Base.Cartesian.@nexprs 4 a -> if a <= APT
-                x = kq_stage_mma(kind, Ws, tm + row_a, b, g, h_a, NB)
-                base = Int32(1) + row_a * RS4 + Int32(4) * h_a
-                Base.Cartesian.@nexprs 4 w -> begin
-                    sA[base + Int32(w - 1)] = x[w]
-                    sA[base + Int32(8) + Int32(w - 1)] = x[w + 4]
-                end
-            end
-            k0 = Int(kb) * Q4K_GEMM_BK
-            Base.Cartesian.@nexprs 8 c -> if c <= BPT
-                v = Core.Intrinsics.pointerref(pb_c + 2k0, 1, 16)
-                sB[Int32(1) + col_c * RS4 + Int32(2) * kc_c] = q8h4lo(v)
-                sB[Int32(2) + col_c * RS4 + Int32(2) * kc_c] = q8h4hi(v)
-            end
-            KI.barrier()
-            Base.Cartesian.@nexprs 4 u -> begin
-                Base.Cartesian.@nexprs 4 mt -> if mt <= STM
-                    a_mt = Mantle.AcceleratedMatrix{Float16,16,16,Mantle.MatrixA}(sA,
-                        1 + (sm + Int32(mt - 1)) * Int32(16) * RS4 + Int32((u - 1) * 4), RS4, Val(true))
-                end
-                Base.Cartesian.@nexprs 4 nt -> if nt <= STN
-                    bm = Mantle.AcceleratedMatrix{Float16,16,16,Mantle.MatrixB}(sB,
-                        1 + (sn + Int32(nt - 1)) * Int32(16) * RS4 + Int32((u - 1) * 4), RS4, Val(false))
-                    Base.Cartesian.@nexprs 4 mt -> if mt <= STM
-                        c_mt_nt = muladd(a_mt, bm, c_mt_nt)
-                    end
-                end
-            end
-            KI.barrier()
-        end
-        Base.Cartesian.@nexprs 4 nt -> Base.Cartesian.@nexprs 4 mt -> if mt <= STM && nt <= STN
-            Mantle.accstore!(C, Int32(1) + tm + (sm + Int32(mt - 1)) * Int32(16) +
-                (tn + (sn + Int32(nt - 1)) * Int32(16)) * Int32(M), Int32(M), c_mt_nt, epi)
-        end
-    end
-    return nothing
+@inline function (::KQuantCopy{Kind})(weights, row, key, k) where {Kind}
+    # The copy passes a nonnegative K position, so the packed format's
+    # power-of-two block and group offsets are bit fields.
+    block_shift = trailing_zeros(QK_K)
+    run, span = KQUANT_COPY_KEYS
+    group = (key >>> trailing_zeros(span)) & Int32(QK_K ÷ span - 1)
+    half = (key >>> trailing_zeros(run)) & Int32(1)
+    return kq_stage_mma(Val(Kind), weights, row, key >>> block_shift, group, half, k >>> block_shift)
 end
 
-q4kgemm_kernel!(C, Q, B, epi, m::Val, n::Val, k::Val, cfg::Val) =
-    kquant_gemm!(C, (Q,), B, epi, Val(:q4k), m, n, k, cfg)
+packed_kquant(A::Q4KMatrix) = MantleBLAS.BlockPackedWeights(kqarrays(A), KQuantCopy{:q4k}(), size(A), KQUANT_COPY_KEYS, :q4k)
 
 kqarrays(A::Q4KMatrix) = (A.q,)
-kqgemm_kernel(::Q4KMatrix) = q4kgemm_kernel!
 kqdequant_kernel(::Q4KMatrix) = q4k_dequant_kernel!
-kqgemv_kernels(::Q4KMatrix) = Q4K_GEMV_KERNELS
 
-"""
-    kqgemm_tile(caps, Tout, m, k, n) -> cfg | nothing
-
-The tile `kquant_gemm!` runs an `(m, k) x (k, n)` K-quant product at, or `nothing`
-where it cannot: no 16 x 16 cooperative matrices on 32-lane subgroups, or extents
-no tile divides.
-"""
-function kqgemm_tile(caps, ::Type{Tout}, m::Integer, k::Integer, n::Integer) where {Tout}
-    caps.coopmat && caps.coopmatsubgroup == 32 && caps.tile == 16 || return nothing
-    Tout in (Float16, Float32) || return nothing
-    k % QK_K == 0 && m % 64 == 0 && n % 16 == 0 || return nothing
-    max(m * k, k * n, m * n) <= typemax(Int32) || return nothing
-    cfg = n % 128 == 0 ? (2, 4, 2, 2) : n % 64 == 0 ? (2, 2, 2, 2) : n % 32 == 0 ? (2, 1, 2, 2) : (2, 1, 2, 1)
-    STM, STN, WM, WN = cfg
-    shared = 8 * (16STM * WM + 16STN * WN) * Q4K_GEMM_RS4
-    32WM * WN <= caps.workgrouplimit && shared <= caps.sharedbudget || return nothing
-    return cfg
-end
-
-"""The launch for the K-quant GEMM at `cfg`."""
-function kqgemm_launch(C, A::KQuantMatrix, B, epi, cfg)
-    m, k = size(A)
-    n = size(B, 2)
-    STM, STN, WM, WN = cfg
-    BM, BN, WG = 16STM * WM, 16STN * WN, 32WM * WN
-    (kern = kqgemm_kernel(A),
-     args = (C, kqarrays(A)..., B, epi, Val(m), Val(n), Val(k), Val(cfg)),
-     ndrange = (m ÷ BM) * (n ÷ BN) * WG, group = WG)
-end
-
-"""Run the K-quant GEMM now; `cfg` from [`kqgemm_tile`](@ref)."""
-function kqgemm!(C, A::KQuantMatrix, B; cfg, epilogue = identity)
-    m, k = size(A)
-    size(B, 1) == k && size(C) == (m, size(B, 2)) || throw(DimensionMismatch("kqgemm operands"))
-    l = kqgemm_launch(C, A, B, epilogue, cfg)
-    l = (; l..., args = map(Mantle.storage, l.args))
-    harnesslaunch!(KernelAbstractions.get_backend(C), l.kern, l.args...;
-                   ndrange = l.ndrange, workgroupsize = l.group)
-    return C
+# The activation-preparation pass asks whether this consumer can use a matrix
+# schedule before it commits to quantizing the activation for GEMV.
+function kquant_matrix_possible(caps, ::Type{T}, m, k, n) where {T}
+    T in (Float16, Float32) && k % QK_K == 0 && min(m, k, n) > 0 || return false
+    op = MantleBLAS.GemmOperation(m, n, k, Float16, Float16, T, (:k, :k), false)
+    facts = Mantle.DeviceCaps(caps; mapped_matrix = false)
+    for alternatives in (false, true)
+        plans = MantleBLAS.block_packed_specs(op, facts, KQUANT_COPY_KEYS; alternatives)
+        any(p -> MantleBLAS.block_packed_ownership(p.tile, KQUANT_COPY_KEYS) !== nothing, plans) && return true
+    end
+    return false
 end

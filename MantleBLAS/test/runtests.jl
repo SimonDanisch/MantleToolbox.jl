@@ -54,6 +54,9 @@ include(joinpath(@__DIR__, "grid_division.jl"))
 GridDivisionTests.cpu()
 include(joinpath(@__DIR__, "register_tiles.jl"))
 RegisterTileTests.cpu()
+include(joinpath(@__DIR__, "convolution.jl"))
+ConvolutionTests.cpu()
+include(joinpath(@__DIR__, "graph_launches.jl"))
 include(joinpath(@__DIR__, "native_pipeline_codegen.jl"))
 @testset "native gfx1151 code generation" begin
     if NativePipelineCodegenTests.supported()
@@ -417,5 +420,9 @@ end
     end
     @testset "$(typeof(Mantle.syncbackend(d))): $(Mantle.devicename(d))" for d in ds
         blastests(d)
+        if applicable(Mantle.pool, d)
+            GraphLaunchTests.run(d)
+            ConvolutionTests.gpu(d)
+        end
     end
 end

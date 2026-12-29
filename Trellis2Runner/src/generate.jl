@@ -83,11 +83,24 @@ shapelatent(p::Trellis2, ::Nothing, rgba, cond, coords, noise) =
 
 function shapelatent(p::Trellis2, c::Cascade, rgba, cond, coords, noise)
     lr = shapeslat(p.shape, cond, coords, noise.shape(size(coords, 2)))
-    hr = cascadecoords(upsample(p.shapedec, Array(Mantle.storage(lr))[:, :, 1], coords[2:4, :]);
-                       resolution = resolution(c))
-    cond1024 = Array(encodeimage(p.cond, dinoinput(rgba; size = 1024); graph = "trellis2_cond_1024"))
-    return shapeslat(c.shape, cond1024, hr, noise.shape(size(hr, 2))), hr, cond1024
+    hr = try
+        cascadecoords(upsample(p.shapedec, latentmatrix(lr), coords[2:4, :]); resolution = resolution(c))
+    finally
+        Mantle.free!(lr)
+    end
+    image = dinoinput(rgba; size = 1024)
+    graph = "trellis2_cond_1024"
+    cond1024 = cond isa Mantle.Buffer ? devicecondition(p.cond, image; graph) :
+                                      Array(encodeimage(p.cond, image; graph))
+    try
+        return shapeslat(c.shape, cond1024, hr, noise.shape(size(hr, 2))), hr, cond1024
+    catch
+        cond1024 isa Mantle.Buffer && Mantle.free!(cond1024)
+        rethrow()
+    end
 end
+
+latentmatrix(latent) = Mantle.viewof(latent, (size(latent, 1), size(latent, 2)))
 
 """
     generate(p, rgba; noise = Noise(42), texture = 4096, decimation = 500_000) -> MetaMesh
@@ -107,14 +120,24 @@ cascade's remesh of a tall figure did not fit next to the resident models in 20 
 """
 function generate(p::Trellis2, rgba::AbstractArray{UInt8,3}; noise = Noise(42), texture::Int = 4096,
                   decimation::Int = 500_000, release::Bool = false)
-    cond = Array(encodeimage(p.cond, dinoinput(rgba)))
-    coords = sparsestructure(p.ss, p.ssdec, cond, noise.ss)
-    shape, coords, cond = shapelatent(p, rgba, cond, coords, noise)
-    tex = texslat(p.tex, cond, coords, shape, noise.tex(size(coords, 2)))
-    voxels = coords[2:4, :]
-    res = resolution(p) ÷ 16
-    geometry = decode(p.shapedec, Array(Mantle.storage(shape))[:, :, 1], voxels; res)
-    material = decode(p.texdec, Array(Mantle.storage(tex))[:, :, 1], voxels; res, guide = geometry)
+    cond = devicecondition(p.cond, dinoinput(rgba))
+    finalcond = cond
+    shape = tex = nothing
+    geometry, material = try
+        coords = sparsestructure(p.ss, p.ssdec, cond, noise.ss)
+        shape, coords, finalcond = shapelatent(p, rgba, cond, coords, noise)
+        tex = texslat(p.tex, finalcond, coords, shape, noise.tex(size(coords, 2)))
+        voxels = coords[2:4, :]
+        res = resolution(p) ÷ 16
+        geometry = decode(p.shapedec, latentmatrix(shape), voxels; res)
+        material = decode(p.texdec, latentmatrix(tex), voxels; res, guide = geometry)
+        geometry, material
+    finally
+        finalcond === cond || Mantle.free!(finalcond)
+        Mantle.free!(cond)
+        shape === nothing || Mantle.free!(shape)
+        tex === nothing || Mantle.free!(tex)
+    end
     level = geometry.levels[end]
     dev = p.shapedec.dev
     # Nothing below needs a model; the remesh's hash maps are the largest buffers of the whole run.

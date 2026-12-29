@@ -51,17 +51,13 @@ end
             vh = randn(rng,Float16,128,lk,2,1)
             q,k,v = map(a->DNNKernels.toback(backend,a),(qh,kh,vh))
             out = similar(q)
-            g = DNNKernels.Graph("empty",String[],String[],String[],Dict{String,DNNKernels.Buffer}(),String[],DNNKernels.Op[])
-            ctx = DNNKernels.Ctx(Dict{String,Any}(),g,(;),backend;ws=DNNKernels.nothing)
-            plan = DNNKernels.flashcm_plan(caps,q,k,v,nothing;clamp=true)
-            @test plan isa DNNKernels.FlashCMPlan
             for offset in (0, lk÷2)
                 maskh = [s <= min(lk,offset+mod(r-1,max(1,lq÷8))+1) ? Float16(0) : -floatmax(Float16)
                          for s in 1:lk, r in 1:lq, h in 1:1, b in 1:1]
                 mask = DNNKernels.toback(backend,maskh)
                 scale = Float32(1/sqrt(128))
-                DNNKernels.reset!(ctx.ws)
-                DNNKernels.sdpaflashcm!(ctx,out,plan,q,k,v,scale;mask)
+                @test DNNKernels.MantleBLAS.attention!(out, q, k, v;
+                    scale, mask, rounded_scores = true) === out
                 got = Array(out)
                 want = similar(qh)
                 for h in 1:2
@@ -95,8 +91,7 @@ end
             dk.Buffer(id, kind, Any[shape...], Float16, "", (0, 0), "", "", Dict{String,Any}())
         rng = MersenneTwister(7)
         H, E = 2, 128
-        # (lq, lk): a short query over few keys (register tiling), over many (keys
-        # split eight ways), a long query (flash), a longer one (staged prefill).
+        # Cover short and long generated schedules, plus staged prefill.
         for (lq, lk) in ((8, 128), (8, 512), (256, 512), (2048, 256))
             qh = randn(rng, Float16, E, lq, H, 1) .* Float16(0.2)
             kh = randn(rng, Float16, E, lk, H, 1) .* Float16(0.2)
@@ -115,6 +110,11 @@ end
             args = map(a -> dk.toback(backend, a), (qh, kh, vh, maskh))
             plan = dk.planfor(dev, g, Dict{String,Any}(), NamedTuple())
             got = Float32.(Array(only(dk.replay!(plan, "masked", args))))
+            if lq < 2048
+                @test any(d -> d.kernel isa dk.MantleBLAS.AttentionKernel &&
+                               last(d.args) isa dk.MantleBLAS.RoundedScoreScale,
+                          (d for pp in plan.plan.passes for d in Mantle.dispatches(pp.pass)))
+            end
             Mantle.free!(plan.plan)
             want = zeros(Float32, E, lq, H)
             for h in 1:H

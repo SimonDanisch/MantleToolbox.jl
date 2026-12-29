@@ -44,8 +44,34 @@ function q8device(backend, dev, X)
     return d .* Float32.(q), d
 end
 
+function check_packed_kquant(backend, A, upload, rng, decoded, n)
+    rows, k = size(A)
+    dev = Mantle.Device(backend)
+    X = Float16.(randn(rng, Float32, k, n))
+    B = upload(X)
+    C = KernelAbstractions.allocate(backend, Float32, rows, n)
+    weight = DKA.packed_kquant(A)
+    choice = DKA.MantleBLAS.block_packed_execution(dev, C, weight, B)
+    if choice === nothing
+        @test !DKA.kquant_matrix_possible(Mantle.caps(dev), Float32, rows, k, n)
+        return
+    end
+    g = Mantle.Graph(dev)
+    partials = choice.splits == 1 ? nothing : Mantle.Transient.Buffer(g, Float32, (rows, n, choice.splits))
+    Mantle.dispatchlaunches!(g, DKA.MantleBLAS.gemm_launches(choice, C, weight, B; device = dev, partials);
+                             name = "packed")
+    plan = Mantle.record!(Mantle.Plan(g))
+    try
+        Mantle.run!(plan)
+        ref = Float64.(Float16.(decoded)) * Float64.(X)
+        @test maximum(abs.(Array(C) .- ref)) / maximum(abs.(ref)) < 1e-4
+    finally
+        Mantle.free!(plan)
+    end
+end
+
 @testset "Q4_K" begin
-    backend = first(Mantle.eachbackend())
+    backend = Mantle.defaultbackend()
     rng = MersenneTwister(7)
     rows, K = 64, 1024
     W = Float16.(randn(rng, Float32, rows, K) .* 0.02f0)
@@ -99,19 +125,8 @@ end
         @test maximum(abs.(Array(out) .- ref)) / maximum(abs.(ref)) < 1e-5
     end
 
-    @testset "GEMM, $n columns" for n in (16, 48, 128)
-        caps = DKA.caps(backend)
-        cfg = DKA.kqgemm_tile(caps, Float32, rows, K, n)
-        if cfg === nothing
-            @info "no Q4_K GEMM tile on this device" n
-        else
-            X = Float16.(randn(rng, Float32, K, n))
-            C = KernelAbstractions.allocate(backend, Float32, rows, n)
-            DKA.kqgemm!(C, A, dev(X); cfg)
-            # The kernel stages the dequantized weight as fp16.
-            ref = Float64.(Float16.(deqd)) * Float64.(X)
-            @test maximum(abs.(Array(C) .- ref)) / maximum(abs.(ref)) < 1e-4
-        end
+    @testset "generated GEMM, $n columns" for n in (16, 48, 128)
+        check_packed_kquant(backend, A, dev, rng, deqd, n)
     end
 
     @testset "dequantized for wide products" begin
@@ -126,7 +141,7 @@ end
 # host port was checked byte for byte against ggml's `quantize_row_q6_K_ref` like
 # Q4_K's: 512 blocks, an all-zero block and an all-zero sub-block among them.
 @testset "Q6_K" begin
-    backend = first(Mantle.eachbackend())
+    backend = Mantle.defaultbackend()
     rng = MersenneTwister(8)
     rows, K = 64, 1024
     W = Float16.(randn(rng, Float32, rows, K) .* 0.02f0)
@@ -154,15 +169,8 @@ end
         @test maximum(abs.(Array(out) .- ref)) / maximum(abs.(ref)) < 1e-5
     end
 
-    @testset "GEMM, $n columns" for n in (16, 128)
-        cfg = DKA.kqgemm_tile(DKA.caps(backend), Float32, rows, K, n)
-        if cfg !== nothing
-            X = Float16.(randn(rng, Float32, K, n))
-            C = KernelAbstractions.allocate(backend, Float32, rows, n)
-            DKA.kqgemm!(C, A, dev(X); cfg)
-            ref = Float64.(Float16.(deqd)) * Float64.(X)
-            @test maximum(abs.(Array(C) .- ref)) / maximum(abs.(ref)) < 1e-4
-        end
+    @testset "generated GEMM, $n columns" for n in (16, 128)
+        check_packed_kquant(backend, A, dev, rng, deqd, n)
     end
 
     Wd = KernelAbstractions.allocate(backend, Float16, rows, K)

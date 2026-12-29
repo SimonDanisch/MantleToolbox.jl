@@ -1,6 +1,47 @@
 # Packed products are DNN operations, not properties of one model runner.
 # These overloads are available without loading BonsaiRunner, and retain the
 # existing capability-selected PTQ1 arithmetic when the IR is lowered.
+
+"""Declare a packed projection, including the column tail after a native product."""
+function ptq1_product!(g::M.Graph, out, A::PTQ1Matrix, x; allow_matrix::Bool, name)
+    m, k = size(A)
+    n = length(x) ÷ k
+    cooperative = allow_matrix && eltype(x) === Float16 && coopmatkernels(caps(g.dev)) &&
+                  n % PTQ1_COOP_BN == 0 && m % PTQ1_COOP_BM == 0 && k % PTQ1_COOP_BK == 0
+    if cooperative
+        blocks = (m ÷ PTQ1_COOP_BM) * (n ÷ PTQ1_COOP_BN)
+        M.dispatch!(g, ptq1_coopmat_kernel!, (out, A.data, x, Val(m), Val(n), Val(k)),
+                    blocks * PTQ1_COOP_WG; group = PTQ1_COOP_WG, name)
+    elseif n == 1 && eltype(x) === Float32
+        ptq1_rows!(g, out, A, x; name)
+    else
+        # A native GEMM amortizes the weight expansion at 64 or more columns.
+        covered = n < 64 ? 0 : ptq1_native_gemm!(g, out, A, x, n; name)
+        if n >= 64 && covered == 0
+            mt = cld(m, PTQ1_MM_BM)
+            nt = cld(n, PTQ1_MM_BN)
+            M.dispatch!(g, ptq1_mul_mm_kernel!,
+                        (out, A.data, x, Int32(m), Int32(k), Int32(n), Int32(mt)),
+                        mt * nt * PTQ1_WG; group = PTQ1_WG, name)
+        elseif covered < n
+            ptq1_cols!(g, out, A, x, covered, n; name)
+        end
+    end
+    return out
+end
+function ptq1_product!(g::SemanticGraph, out, A::PTQ1Matrix, x; allow_matrix::Bool, name)
+    semanticop!(g, "dnn.ptq1_product", (out, A.data, x);
+                attrs = Dict{String,Any}("m" => A.m, "k" => A.k,
+                                         "allow_matrix" => allow_matrix, "label" => String(name)))
+    return out
+end
+function emitop!(ctx::EmitCtx, op::Op, ::Val{Symbol("dnn.ptq1_product")})
+    a = op.attrs
+    out, data, x = semanticargument(ctx, op, a["arguments"])
+    return ptq1_product!(ctx.g, out, PTQ1Matrix(data, a["m"], a["k"]), x;
+                         allow_matrix = a["allow_matrix"], name = a["label"])
+end
+
 function ptq1_rows!(g::SemanticGraph,out,A::PTQ1Matrix,x;name::AbstractString)
     eltype(x)===Float32 || throw(ArgumentError("PTQ1 decode rows require Float32 activations"))
     semanticop!(g,"dnn.ptq1_rows",(out,A.data,x);

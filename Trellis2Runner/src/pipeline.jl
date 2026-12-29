@@ -120,6 +120,24 @@ reversed), giving `(1024, tokens, 1)`: 1029 tokens at 512 px through
 encodeimage(m::Model, image; graph::AbstractString = "trellis2_cond") =
     copy(Mantle.storage(only(call(m, graph, image; dims = (;)))))
 
+function devicecondition(m::Model, image; graph::AbstractString = "trellis2_cond")
+    src = Mantle.storage(only(call(m, graph, image; dims = (;))))
+    out = Mantle.Buffer(m.device, eltype(src), size(src))
+    copyto!(Mantle.storage(out), src)
+    return out
+end
+
+const ConditionInput = Union{AbstractArray,Mantle.Buffer}
+
+function flowcondition!(g, cond::ConditionInput; guided::Bool = true)
+    input = cond isa Mantle.Buffer ? cond : Mantle.Buffer(g.dev, cond)
+    guided || return (input, nothing)
+    negative = Mantle.Transient.Buffer(g, eltype(input), size(input))
+    Mantle.dispatch!(g, Mantle.fill_kernel!, (negative, zero(eltype(input))), length(input);
+                     name = "unconditional input")
+    return (input, negative)
+end
+
 """
     outputbuffer(model, name, id; dims) -> Mantle.Buffer
 
@@ -142,19 +160,24 @@ then [`occupiedcoords`](@ref) at `resolution` (32 for the 512 and cascade
 pipelines) on the host, because how many voxels there are is what the next
 stage is sized by.
 """
-function sparsestructure(ss::FlowStage, ssdec::Model, cond::AbstractArray,
+function sparsestructure(ss::FlowStage, ssdec::Model, cond::ConditionInput,
                          noise::AbstractArray; resolution::Integer = 32)
     dev = ss.model.device
     g = Mantle.Graph(dev)
     x = Mantle.Buffer(dev, noise)
-    sampleflow!(g, ss.model, ss.name, ss.sampler, x, Mantle.Buffer(dev, cond),
-                Mantle.Buffer(dev, zero(cond)))
+    input, negative = flowcondition!(g, cond)
+    sampleflow!(g, ss.model, ss.name, ss.sampler, x, input, negative)
     dec = ssdec.graphs["trellis2_ssdec"]
     logits = outputbuffer(ssdec, "trellis2_ssdec", only(dec.outputs))
     emitgraph!(g, ssdec, "trellis2_ssdec"; inputs = Dict(only(dec.inputs) => x),
                outputs = Dict(only(dec.outputs) => logits))
-    runonce!(g)
-    return occupiedcoords(Array(Mantle.storage(logits)), resolution)
+    try
+        runonce!(g)
+        return occupiedcoords(Array(Mantle.storage(logits)), resolution)
+    finally
+        foreach(Mantle.free!, (x, logits))
+        input === cond || Mantle.free!(input)
+    end
 end
 
 """
@@ -163,18 +186,27 @@ end
 `sample_shape_slat`: the shape flow over the `N` voxels of `coords` from `noise`
 (`(32, N, 1)`), then denormalised, as one graph.
 """
-function shapeslat(stage::FlowStage, cond::AbstractArray, coords::AbstractMatrix{Int32},
+function shapeslat(stage::FlowStage, cond::ConditionInput, coords::AbstractMatrix{Int32},
                    noise::AbstractArray)
     dev = stage.model.device
     g = Mantle.Graph(dev)
     x = Mantle.Buffer(dev, noise)
     rope = Mantle.Buffer(dev, ropetable(coords))
-    sampleflow!(g, stage.model, stage.name, stage.sampler, x, Mantle.Buffer(dev, cond),
-                Mantle.Buffer(dev, zero(cond)), (rope,); dims = (; n = size(coords, 2)))
+    input, negative = flowcondition!(g, cond)
+    sampleflow!(g, stage.model, stage.name, stage.sampler, x, input, negative, (rope,);
+                dims = (; n = size(coords, 2)))
     slat = fill!(Mantle.Buffer(dev, Float32, size(noise)), 0)
     Mantle.dispatch!(g, denormalize!, (slat, x, stage.norm.mean, stage.norm.std),
                      length(slat); name = "shape/denormalize")
-    runonce!(g)
+    try
+        runonce!(g)
+    catch
+        Mantle.free!(slat)
+        rethrow()
+    finally
+        foreach(Mantle.free!, (x, rope))
+        input === cond || Mantle.free!(input)
+    end
     return slat
 end
 
@@ -185,7 +217,7 @@ end
 as `concat_cond`, unguided (strength 1), then denormalised with the texture
 statistics, as one graph. `shape` is [`shapeslat`](@ref)'s result.
 """
-function texslat(stage::FlowStage, cond::AbstractArray, coords::AbstractMatrix{Int32},
+function texslat(stage::FlowStage, cond::ConditionInput, coords::AbstractMatrix{Int32},
                  shape::Mantle.Buffer, noise::AbstractArray)
     dev = stage.model.device
     g = Mantle.Graph(dev)
@@ -194,11 +226,20 @@ function texslat(stage::FlowStage, cond::AbstractArray, coords::AbstractMatrix{I
     concat = Mantle.Transient.Buffer(g, Float32, size(shape)...)
     Mantle.dispatch!(g, normalize!, (concat, shape, stage.concat.mean, stage.concat.std),
                      length(concat); name = "tex/normalize shape")
-    sampleflow!(g, stage.model, stage.name, stage.sampler, x, Mantle.Buffer(dev, cond),
-                Mantle.Buffer(dev, zero(cond)), (rope, concat); dims = (; n = size(coords, 2)))
+    input, negative = flowcondition!(g, cond; guided = any(last, guidanceruns(stage.sampler)))
+    sampleflow!(g, stage.model, stage.name, stage.sampler, x, input, negative, (rope, concat);
+                dims = (; n = size(coords, 2)))
     slat = fill!(Mantle.Buffer(dev, Float32, size(noise)), 0)
     Mantle.dispatch!(g, denormalize!, (slat, x, stage.norm.mean, stage.norm.std),
                      length(slat); name = "tex/denormalize")
-    runonce!(g)
+    try
+        runonce!(g)
+    catch
+        Mantle.free!(slat)
+        rethrow()
+    finally
+        foreach(Mantle.free!, (x, rope))
+        input === cond || Mantle.free!(input)
+    end
     return slat
 end

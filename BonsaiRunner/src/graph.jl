@@ -5,9 +5,6 @@ const BonsaiGraph = DNNKernels.SemanticGraph
 
 _transient(g::Mantle.Graph,T,dims)=Mantle.Transient.Buffer(g,T,dims)
 _transient(g::BonsaiGraph,T,dims)=_transient(g.mantle,T,dims)
-_native_gemm!(g::Mantle.Graph,out,w,x;kw...)=Mantle.native_gemm_dispatch!(g.dev,g,out,w,x;kw...)
-_coop_gemm!(g::Mantle.Graph, out, w, x; name) =
-    DNNKernels.MantleBLAS.gemm_dispatch!(g, out, w, x; name)
 _recordneural(g::Mantle.Graph;kw...)=Mantle.record!(Mantle.Plan(g;kw...))
 _recordneural(g::BonsaiGraph;kw...)=_recordneural(DNNKernels.emitsemantic!(g).mantle;kw...)
 
@@ -26,12 +23,9 @@ end
 # callback. Several kernels already fuse multiple elementary operations.
 const BONSAI_SCHEMAS = (
     (DNNKernels.hadamard1024_kernel!,"hadamard",(1,)),
-    (DNNKernels.ptq1_coopmat_kernel!,"packed_coop_product",(1,)),
-    (DNNKernels.ptq1_mul_mm_kernel!,"packed_tile_product",(1,)),
     (DNNKernels.ptq1_getrows_kernel!,"packed_embedding",(1,)),
     (DNNKernels.depthwise_conv4_kernel!,"depthwise_conv_state",(1,2)),
     (DNNKernels.gated_delta_net_kernel!,"gated_delta_state",(1,2)),
-    (dense2_gemv_kernel!,"dense_pair",(1,2)),
     (prepare_q_kernel!,"prepare_query",(1,2)),
     (prepare_kv_kernel!,"write_kv",(1,2,3,4)),
     (attention_partial_kernel!,"attention_partials",(1,2,3)),
@@ -39,9 +33,6 @@ const BONSAI_SCHEMAS = (
     (swiglu_hadamard1024_batch_kernel!,"swiglu_hadamard",(1,)),
     (gdn_permute_hadamard1024_batch_kernel!,"gdn_hadamard",(1,)),
     (hadamard1024_out_batch_kernel!,"hadamard_copy",(1,2)),
-    (weight_transpose_kernel!,"weight_transpose",(1,)),
-    (dense_mul_mm_kernel!,"dense_tiled_product",(1,)),
-    (dense_gemv_batch_kernel!,"dense_batched_product",(1,)),
     (dense_ab_split_kernel!,"dense_split",(1,2)),
     (depthwise_conv4_batch_kernel!,"batched_depthwise_state",(1,2)),
     (recurrent_split_batch_kernel!,"recurrent_split",(1,2,3)),
@@ -93,24 +84,6 @@ function declare_argmax!(g::BonsaiGraph,best,x;name::AbstractString)
         name=string(name,".parts"))
     _dispatch!(g,argmax_final_kernel!,(best,pv,pidx),256;name)
     nothing
-end
-
-function _native_gemm!(g::BonsaiGraph,out,w,x;name)
-    DNNKernels.semanticop!(g,"bonsai.native_product",(out,w,x);attrs=Dict{String,Any}("label"=>String(name)))
-    true
-end
-function DNNKernels.emitop!(ctx::DNNKernels.EmitCtx,op::DNNKernels.Op,::Val{Symbol("bonsai.native_product")})
-    out,w,x=DNNKernels.semanticargument(ctx,op,op.attrs["arguments"])
-    _native_gemm!(ctx.g,out,w,x;name=op.attrs["label"])===nothing && error("Native product lowering refused")
-end
-function _coop_gemm!(g::BonsaiGraph, out, w, x; name)
-    DNNKernels.semanticop!(g,"bonsai.cooperative_product",(out,w,x);
-        attrs=Dict{String,Any}("label" => String(name)))
-    out
-end
-function DNNKernels.emitop!(ctx::DNNKernels.EmitCtx,op::DNNKernels.Op,::Val{Symbol("bonsai.cooperative_product")})
-    out,w,x=DNNKernels.semanticargument(ctx,op,op.attrs["arguments"]);a=op.attrs
-    _coop_gemm!(ctx.g, out, w, x; name=a["label"])
 end
 
 function zero_kernel!(a)

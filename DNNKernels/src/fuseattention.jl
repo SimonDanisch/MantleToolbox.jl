@@ -128,9 +128,8 @@ One attention operand as fp16, with any scaling on the way to it.
 
 `lastmatching` alone finds the operand the `bmm` reads, and under this export
 that is an fp32 copy of an fp16 tensor: torch's decomposition scales q and k by
-`scale^0.5` each and runs the product in fp32. Fed that, `flashcm_plan` declines
-on `:eltype` and a 4096-query attention falls back to materialising its scores —
-2.12 GB per layer, which is what made this worth writing.
+`scale^0.5` each and runs the product in fp32. Recovering the half operands allows a matrix plan that keeps the scores
+in registers and shared memory.
 
 So the walk continues through `mul.Scalar` and the widening `_to_copy` to the
 fp16 tensor underneath, multiplying the scalars out as it goes; the fused op

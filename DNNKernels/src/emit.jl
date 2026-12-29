@@ -91,9 +91,12 @@ kernelcallable(ctx::EmitCtx, f::FusedOp) =
     FusedOp(kernelcallable(ctx, f.funcs), kernelcallable(ctx, f.args))
 
 """
-    emitgraph(dev, aten, weights, dims; keepall = false, skip = (), noise = RandomNoise())
+    emitgraph(dev, aten, weights, dims; keepall = false, skip = (), noise = RandomNoise(), inputs = Dict())
 
 Declare `aten` into a fresh Mantle graph. Runs nothing.
+
+`inputs` binds graph inputs to caller-owned resources. The remaining graph
+inputs and the outputs get persistent storage.
 
 `keepall` gives EVERY buffer storage of its own instead of a transient the placer
 may alias, which is what layer-by-layer verification needs: an intermediate's
@@ -110,13 +113,13 @@ writes it before the run.
 """
 function emitgraph(dev, aten::Graph, weights::AbstractDict, dims::NamedTuple;
                    keepall::Bool = false, skip = (), noise::NoiseSource = RandomNoise(),
+                   inputs::AbstractDict = Dict{String,Any}(),
                    before = nothing, after = nothing)
     g = M.Graph(dev)
     live = consumedids(aten; all = keepall)
-    # Standalone, the graph's inputs and outputs are its own persistent buffers:
-    # the caller copies into the one and reads the other after the run.
+    # Unbound standalone inputs and outputs get persistent storage.
     esc = keepall ? live : union!(escaping(aten), externals(aten))
-    emitctx = emitinto!(g, aten, weights, dims, live, esc, Dict{String,Any}();
+    emitctx = emitinto!(g, aten, weights, dims, live, esc, inputs;
                         skip, noise, before, after)
     return g, emitctx
 end
@@ -216,7 +219,7 @@ function emitinto!(g, aten::Graph, weights::AbstractDict, dims::NamedTuple,
     emitctx.activations.enabled = SHARE_ACTIVATIONS[]
     shapes = resultshapes(aten)
     gateups = Dict{String,Op}()
-    if Q8GATEUP[] && !Q8SINGLE[] && before === nothing && after === nothing
+    if Q8GATEUP[] && before === nothing && after === nothing
         for i in 1:(length(aten.ops) - 1)
             mm, sw = aten.ops[i], aten.ops[i + 1]
             (mm.out in skip || sw.out in skip) && continue
@@ -345,8 +348,7 @@ function emit_mapped_activation!(ctx,op,weights)
         a=get(weights,wb.key,nothing)
         a isa KQuantMatrix && size(a,2)==k || return false
         n<=Q4K_GEMV_COLUMNS[] ||
-            kqgemm_tile(M.caps(ctx.dev),ctx.aten.buffers[reader.out].dtype,
-                size(a,1),k,q8gemm_columns(n))===nothing || return false
+            !kquant_matrix_possible(M.caps(ctx.dev), ctx.aten.buffers[reader.out].dtype, size(a, 1), k, n) || return false
     end
     out=dest(ctx)
     declare_mapped_q8!(ctx.activations,out,out,kernelcallable(ctx,f),
@@ -539,7 +541,7 @@ function paddedcolumns(emitctx::EmitCtx, b::Buffer, dims::Dims,
     q8small_applicable(Mm, K, dims[2]) && return nothing
     np = q8gemm_columns(dims[2])
     np == dims[2] && return nothing
-    q8gemm_tiling(M.caps(emitctx.dev), b.dtype, Mm, K, np) === nothing ? nothing : np
+    late_q8_scaling(emitctx.dev, b.dtype, Mm, K, np) ? np : nothing
 end
 
 """
@@ -1210,12 +1212,11 @@ function viewstrides(emitctx::EmitCtx, b, ps::Dims, pst::Dims, od::Dims)
         # `perm[n - jo + 1]`, which is Julia parent axis `n - perm[...]`.
         return (ntuple(jo -> pst[n - perm[n - jo + 1]], n), 0)
     elseif op == "expand.default"
-        # A repeated axis has stride 0, which is exactly what a broadcast is.
-        # Read off the SHAPES, so this one form needs the parent dense.
-        pst == colstrides(ps) || error(
-            "DNNKernels: view $(b.id) expands a parent that is itself strided, " *
-            "which `bcstrides` cannot describe. Materialise the parent first.")
-        return (bcstrides(od, ps), 0)
+        # Broadcast changes only the strides of expanded unit axes. The
+        # remaining axes keep the parent's layout, including a permutation.
+        n <= length(od) && all(k -> ps[k] == 1 || ps[k] == od[k], 1:n) ||
+            throw(DimensionMismatch("cannot expand $(b.id) from $ps to $od"))
+        return (ntuple(k -> k > n || (ps[k] == 1 && od[k] != 1) ? 0 : pst[k], length(od)), 0)
     elseif op == "slice.Tensor"
         jd = jdim(Int(something(get(b.attrs, "arg1", nothing), 0)), n)
         # Optional torch arguments are represented as JSON `null`, not merely
@@ -1408,9 +1409,6 @@ function stridedoperand(emitctx::EmitCtx, id::AbstractString)
         st === nothing && return nothing
         return StridedOperand(root, od, st, poff)
     end
-    # `viewstrides` reads an expand off the SHAPES, so it needs the level below
-    # it dense; a composed chain need not be. Decline rather than let it throw.
-    b.viewop == "expand.default" && pst != colstrides(ps) && return nothing
     st, off = viewstrides(emitctx, b, ps, pst, od)
     return StridedOperand(root, od, st, poff + off)
 end
@@ -1605,7 +1603,7 @@ function swigluhalves(emitctx::EmitCtx, op::Op, ::Type{H}, K::Integer) where {H}
 end
 
 """
-    convrotinput(emitctx, op, caps, out, A, B, bias) -> (rotated, padded)
+    convrotinput(emitctx, op, out, A, B, bias) -> (rotated, padded)
 
 `B` rotated for the packed product of `A`, and the `K x NP` buffer it was
 rotated into when that product pads its columns (`nothing` when it does not).
@@ -1619,13 +1617,12 @@ reads column `j` of `B` and nothing else, and the output's own pad columns are
 discarded (see `paddedcolumns`), so whatever the pad holds cannot reach a
 result; zeroing it was 128 more dispatches a step.
 """
-function convrotinput(emitctx::EmitCtx, op::Op, caps, out, A::ConvRotQInt8Matrix, B, bias)
+function convrotinput(emitctx::EmitCtx, op::Op, out, A::ConvRotQInt8Matrix, B, bias)
     K, N = size(B, 1), size(B, 2)
     NP = q8gemm_columns(N)
     if N > 1 && !q8small_applicable(size(A, 1), K, N) && NP != N &&
        bias === nothing && eltype(B) === Float16 &&
-       (q8gemm_pipelined_tile(caps, eltype(out), size(A, 1), K, NP) !== nothing ||
-        q8gemm_tiling(caps, eltype(out), size(A, 1), K, NP) !== nothing)
+       late_q8_scaling(emitctx.dev, eltype(out), size(A, 1), K, NP)
         padded = scratch(emitctx, Float16, K, NP)
         convrot(emitctx, B, A.group_size; name = "$(op.id).convrot", out = padded)
         return M.viewof(padded, (K, N)), padded
@@ -2258,13 +2255,15 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("pow.Tensor_Scalar")})
     if e isa Real && isinteger(e)
         n = Int(e)
         n == 1 && return elementwise!(emitctx, op, identity, a)
-        n == 2 && return elementwise!(emitctx, op, x -> x * x, a)
+        n == 2 && return elementwise!(emitctx, op, square_element, a)
         n == 3 && return elementwise!(emitctx, op, x -> x * x * x, a)
         n == -1 && return elementwise!(emitctx, op, inv, a)
         return elementwise!(emitctx, op, x -> intpow(x, n), a)
     end
     return elementwise!(emitctx, op, Base.Fix2(^, kernelnumber(emitctx, e)), a)
 end
+
+@inline square_element(x) = x * x
 
 """
 `aten::gelu`, in whichever formulation the export asked for.
@@ -2336,7 +2335,7 @@ end
 
 # ── FFT ──────────────────────────────────────────────────────────────────────
 
-"""Torch's FFT-normalisation enum as the scale fused into the final FFT pass."""
+"""Torch's FFT-normalisation enum as the scale applied to the transform."""
 function fftscale(mode::Integer, n::Integer)
     mode == 0 && return 1f0
     mode == 1 && return inv(sqrt(Float32(n)))
@@ -3690,10 +3689,8 @@ function emitq8gateup!(ctx, mm, sw)
     m, k = size(a)
     mg, splits = size(a.q, 1), q8split(m,k)
     parts = scratch(ctx, Float32, 4mg, 1, splits)
-    M.dispatch!(ctx.g, q8gemv_kernel!,
-        (parts, a.q, b, Int32(mg), Int32(4mg), Int32(k),
-         Int32(cld(k,splits)), Int32(mg*splits)), mg*splits;
-        group=256, name="$(mm.id).q8")
+    partial = MantleBLAS.packed_gemv_partial_launch(ctx.dev, parts, packed_gemv_weight(a), b)
+    M.dispatchlaunches!(ctx.g, (partial,); name = "$(mm.id).q8")
     ctx.outid[] = sw.out
     h = sw.aten == "fused.swiglu" ? dest(ctx) :
         scratch(ctx, sw.attrs["dtype"], m÷2, 1)
@@ -4238,10 +4235,8 @@ emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("detach.default")}) =
 
 Operand `pos` of an attention op, strided where it can be.
 
-`attn_flash_cm!` takes each of q, k and v as a root, a base offset and four
-strides, so a permuted or sliced view is something it reads rather than a copy it
-is handed. Asked for here and not in `operand` because every other emit takes its
-operands dense.
+The attention planner can read a compatible view through its root, offset and
+strides.
 """
 function sdpaoperand(emitctx::EmitCtx, op::Op, pos::Int)
     s = strideview(emitctx, op, pos)
@@ -4255,8 +4250,7 @@ end
 Whether a strided attention operand is one the kernel should read in place.
 
 Free where the view only picks a head, a batch or a range of tokens out of a
-larger tensor: the `(E, L)` plane the kernel walks is still contiguous, and
-`attn_flash_cm!` takes a root and four strides precisely so that costs nothing.
+larger tensor: the `(E, L)` plane the kernel walks is still contiguous.
 
 Not free where the permute interleaves the heads with the tokens, which is what
 a QKV projection reshaped to `[B, L, H, E]` gives: consecutive tokens are then
@@ -4316,46 +4310,6 @@ function sdpaoutputpermute(emitctx::EmitCtx, op::Op, want::Dims)
 end
 
 """
-Recognise window attention whose output projection is subsequently restored to
-spatial order by a same-type contiguous clone.  Attention may choose that column
-order before the projection: a GEMM applies the same weights independently to
-every column, so the projection preserves the permutation and the clone becomes
-a dense view.
-"""
-function sdpaoutputwindow(emitctx::EmitCtx, op::Op, outperm, E, L, H, B)
-    outperm === nothing && return nothing
-    uses(id, root) = root in viewchain(emitctx.aten, id)
-    mm = [x for x in emitctx.aten.ops if x.aten == "addmm.default" &&
-          any(id -> uses(id, outperm.id), x.ins)]
-    length(mm) == 1 || return nothing
-    mm = only(mm)
-    aliases = [b for b in values(emitctx.aten.buffers)
-               if b.viewop == "alias.default" && startswith(b.id, "clone") &&
-                  last(viewchain(emitctx.aten, b.of)) == mm.id]
-    length(aliases) == 1 || return nothing
-    alias = only(aliases)
-    # Every read of the projection must pass through this clone marker; changing
-    # the column order is otherwise observable by a second consumer.
-    for x in emitctx.aten.ops, id in x.ins
-        last(viewchain(emitctx.aten, id)) == mm.id || continue
-        alias.id in viewchain(emitctx.aten, id) || return nothing
-    end
-    for id in emitctx.aten.outputs
-        last(viewchain(emitctx.aten, id)) == mm.id || continue
-        alias.id in viewchain(emitctx.aten, id) || return nothing
-    end
-    s = stridedoperand(emitctx, alias.of)
-    (s === nothing || length(s.dims) != 6) && return nothing
-    C, iw, nx, ih, ny, batch = s.dims
-    C == E * H && L == iw * ih && B == nx * ny * batch || return nothing
-    want = (1, C, C * iw * ih, C * iw,
-            C * iw * ih * nx, C * iw * ih * nx * ny)
-    all(k -> s.dims[k] == 1 || s.strides[k] == want[k], eachindex(s.dims)) ||
-        return nothing
-    return (mm, alias, (iw, ih, nx, ny))
-end
-
-"""
     strideview(ctx, op, pos) -> StridedOperand or nothing
 
 Operand `pos` of `op` as a strided read of a resource, for the emits whose kernel
@@ -4385,9 +4339,6 @@ function strideview(emitctx::EmitCtx, op::Op, pos::Int, od::Dims)
     s === nothing && return nothing
     return stridedwindow(s, od) === nothing ? nothing : s
 end
-
-MantleBLAS.attention_strides(x::StridedOperand{T,N}) where {T,N} =
-    (x.parent, x.offset + 1, (x.strides..., ntuple(_ -> 0, 4 - N)...))
 
 function emit_vulkan_attention!(ctx, op, out, q, k, v, mask, scale;
                                 rounded_scores=false, outperm=nothing)
@@ -4423,25 +4374,16 @@ Both spellings are the same computation — torch distinguishes which CUDA kerne
 it would have used, which says nothing about ours — so they share this body, as
 they shared `sdpa` before.
 
-The plan is chosen in the order an immediate call (`sdpaplan`) chooses it, from
-`eltype` and `size` alone, which is all a declaration has: `FlashCM2Plan`,
-`FlashRowsPlan`, `FlashCMPlan`. Each of those has a declared form split from its
-launcher (`flash_launches`, `flashrows_launches`). `CoopMatSDPAPlan` has not, and
-is REFUSED by name rather than written untested; a refusal names the plan, which
-is what tells the next person which one to port.
+MantleBLAS derives attention from the declared shapes, types and layout.
+The immediate path uses the same planner.
 
 torch returns four results and only the first is read; the export declares the
 other three empty, and they are handed back so the tuple's shape is honest.
 """
 function emitsdpa!(emitctx::EmitCtx, op::Op; dst = dest(emitctx, 0),
                    defaultscale = nothing)
-    # The operands AS THEY LIE, before `sdpaoperand` decides whether to copy one.
-    # `flashplanar` refuses a head-interleaved permute because `attn_flash_cm!` reads it
-    # as one burst per row — its own measurement, 170 ms a layer in place against 113
-    # from a copy — but that is a fact about THAT kernel. A backend with its own fused
-    # attention answers for itself, and MPSGraph narrows exactly that window inside the
-    # graph for nothing. So the native hook is offered the view first and `sdpaoperand`
-    # is only asked when it declines, which is what keeps both measurements true.
+    # Offer the view to the native hook and generator before materializing
+    # operands for the fallback.
     qv = let s = strideview(emitctx, op, 1); s === nothing ? operand(emitctx, op, 1) : s end
     kv = let s = strideview(emitctx, op, 2); s === nothing ? operand(emitctx, op, 2) : s end
     vv = let s = strideview(emitctx, op, 3); s === nothing ? operand(emitctx, op, 3) : s end
@@ -4451,7 +4393,6 @@ function emitsdpa!(emitctx::EmitCtx, op::Op; dst = dest(emitctx, 0),
             defaultscale !== nothing ? Float64(defaultscale) :
             inv(sqrt(size(qv, 1)))
     scale = kernelnumber(emitctx, scale)
-    caps = M.caps(emitctx.dev)
     E, Lq, H, B = size(qv)
     want = (size(vv, 1), Lq, H, B)
     # The kernels read `out` at its rank-4 extents. `fused.sdpa` declares a
@@ -4504,81 +4445,37 @@ function emitsdpa!(emitctx::EmitCtx, op::Op; dst = dest(emitctx, 0),
         end
         return sdparesults(emitctx, dst)
     end
+    if bias === nothing && tuned_gemm_attention(emitctx.dev, out, qv, kv, vv)
+        q = operand(emitctx, op, 1)
+        k = operand(emitctx, op, 2)
+        v = operand(emitctx, op, 3)
+        staged = MantleBLAS.attention_dispatch!(emitctx.g, out, q, k, v;
+                                               name = op.id, scale, staged_only = true)
+        staged === nothing && gemm_attention_dispatch!(emitctx.g, out, q, k, v, scale; name = op.id)
+        return sdparesults(emitctx, dst)
+    end
     q = sdpaoperand(emitctx, op, 1)
     k = sdpaoperand(emitctx, op, 2)
     v = sdpaoperand(emitctx, op, 3)
     outperm = sdpaoutputpermute(emitctx, op, (E, Lq, H, B))
-    # The coopmat2 kernel first, as `sdpaplan` takes it. It writes `out` through a
-    # tensor layout, so a destination it cannot address goes on to the next path,
-    # the same recovery `sdpa!(ctx, ::FlashCM2Plan, …)` makes.
-    cm2 = flashcm2_plan(caps, q, k, v, bias)
-    if cm2 isa FlashCM2Plan
-        # A following `(0, 2, 1, 3)` permute is only the destination's strides to
-        # this kernel, which stores through a layout of a root and four strides:
-        # `(E, Lq, H, B)` written in `(E, H, Lq, B)` order is `(1, E*H, E, E*H*Lq)`
-        # over `dst`, registered as a dense view as the rows path does.
+    choice = bias === nothing ? tuned_native_attention(emitctx.dev, eltype(out), q, k, v) : nothing
+    if bias === nothing
+        Ev = size(v, 1)
         target = outperm === nothing ? out :
-                 StridedOperand(dst, (E, Lq, H, B), (1, E * H, E, E * H * Lq), 0)
-        if cm2writable(target)
-            flash_dispatch!(emitctx.g, target, cm2, q, k, v, scale; name = op.id)
+                 StridedOperand(dst, (Ev, Lq, H, B), (1, Ev * H, Ev, Ev * H * Lq), 0)
+        schedule = choice === nothing ? (;) : choice
+        derived = MantleBLAS.attention_dispatch!(emitctx.g, target, q, k, v;
+                                                scale, name = op.id, schedule...)
+        if derived !== nothing
             outperm === nothing ||
                 (emitctx.res[outperm.id] = M.viewof(dst, evalshape(outperm.shape, emitctx.dims)))
             return sdparesults(emitctx, dst)
         end
     end
-    # The same order the immediate path takes (`sdpaplan`). A following
-    # `(0, 2, 1, 3)` permute is written by the kernel itself and registered as a
-    # dense view, as the cooperative-matrix kernel below does.
-    rows = flashrows_plan(caps, q, k, v, bias)
-    if rows isa FlashRowsPlan
-        if outperm === nothing
-            flashrows_dispatch!(emitctx.g, out, rows, q, k, v, scale; name = op.id)
-        else
-            permuted = M.viewof(dst, (E, H, Lq, B))
-            flashrows_dispatch!(emitctx.g, permuted, rows, q, k, v, scale;
-                                outperm = true, name = op.id)
-            emitctx.res[outperm.id] = M.viewof(dst, evalshape(outperm.shape, emitctx.dims))
-        end
-        return sdparesults(emitctx, dst)
-    end
-    plan = flashcm_plan(caps, q, k, v, bias)
-    # The same padded retry the immediate path takes — see `flashcm_padded_plan`.
-    # Without it a key length no tile divides falls through to `threepass!`,
-    # which is the score matrix this kernel exists to avoid.
-    plan isa Decline && bias === nothing &&
-        (plan = flashcm_padded_plan(caps, q, k, v, bias))
-    if plan isa Decline
-        cm = coopmat_sdpa_plan(caps, q, k, v, bias)
-        cm isa Decline || error(
-            "DNNKernels: `$(op.aten)` (op $(op.id)) wants $(cm), whose launch is " *
-            "not split from `sdpa_coopmat!` yet, so it has no declared form. " *
-            "See `flash_launches` for the shape a port takes.")
-        # The remaining kernels require dense operands.
-        qd = q isa StridedOperand ? operand(emitctx, op, 1) : q
-        kd = k isa StridedOperand ? operand(emitctx, op, 2) : k
-        vd = v isa StridedOperand ? operand(emitctx, op, 3) : v
-        fused = !coopmatkernels(caps) &&
-            scalarflash_dispatch!(emitctx, op, out, qd, kd, vd, bias, scale)
-        fused || threepass!(emitctx, op, out, qd, kd, vd, bias, scale)
-        return sdparesults(emitctx, dst)
-    end
-    ns = plan.nsplit
-    # Flash-decoding scratch, declared rather than bump-allocated: only when the
-    # plan splits the key axis, so the single-split path declares nothing extra.
-    partial = ns == 1 ? out : scratch(emitctx, Float32, size(v, 1), Lq, H, B, ns)
-    ml      = ns == 1 ? out : scratch(emitctx, Float32, Lq, H, B, ns, 2)
-    directperm = outperm !== nothing && ns == 1
-    window = directperm ? sdpaoutputwindow(emitctx, op, outperm, E, Lq, H, B) : nothing
-    flash_dispatch!(emitctx.g, caps, out, plan, q, k, v, scale, partial, ml;
-                    name = op.id, outperm = directperm,
-                    outwindow = window === nothing ? (0, 0, 0, 0) : window[3])
-    if directperm
-        emitctx.res[outperm.id] = M.viewof(out, evalshape(outperm.shape, emitctx.dims))
-        if window !== nothing
-            mm, alias = window[1], window[2]
-            emitctx.res["#spatial-addmm#$(mm.id)"] = alias.id
-        end
-    end
+    qd = q isa StridedOperand ? operand(emitctx, op, 1) : q
+    kd = k isa StridedOperand ? operand(emitctx, op, 2) : k
+    vd = v isa StridedOperand ? operand(emitctx, op, 3) : v
+    threepass!(emitctx, op, out, qd, kd, vd, bias, scale)
     return sdparesults(emitctx, dst)
 end
 
@@ -4607,41 +4504,9 @@ stridedview(x::StridedOperand) =
     (; res = x.parent, dims = x.dims, strides = x.strides, offset = x.offset)
 stridedview(x) = x
 
-"""
-    scalarflash_dispatch!(emitctx, op, out, q, k, v, bias, scale) -> Bool
-
-Declare the portable scalar flash-attention kernel when its exact launch fits
-the device.  The 32x32, 128-thread tile uses 32,128 bytes at SAM 2's E=72, so it
-fits a 32 KiB device while eliminating the 256 MiB global-attention score tensor.
-Selection depends only on `DeviceCaps` and operand shape; backends need no
-attention-specific hook.
-
-This route is validated for Float16 Q/K/V and has no bias input. Return false
-for other cases so the caller can use `threepass!`.
-"""
-function scalarflash_dispatch!(emitctx::EmitCtx, op::Op, out, q, k, v,
-                               bias, scale)
-    bias === nothing || return false
-    eltype(q) === Float16 && eltype(k) === Float16 &&
-        eltype(v) === Float16 || return false
-    (eltype(out) === Float16 || eltype(out) === Float32) || return false
-    E, Lq, H, B = size(q)
-    Lk = size(k, 2)
-    size(v, 1) == E || return false
-    caps = M.caps(emitctx.dev)
-    NT = 128
-    NT <= caps.workgrouplimit || return false
-    for tile in (32, 16)
-        Lq % tile == 0 && Lk % tile == 0 || continue
-        flashfits(E, tile, tile, NT, caps.sharedbudget) || continue
-        nd = (NT * div(Lq, tile), H, B)
-        M.dispatch!(emitctx.g, attn_flash!,
-                    (out, q, k, v, Float32(scale), Val(tile), Val(tile), Val(E),
-                     Val(NT), Int32(Lk)), nd;
-                    group = (NT, 1, 1), name = op.id)
-        return true
-    end
-    return false
+function MantleBLAS.attention_strides(x::StridedOperand)
+    st = x.strides
+    return (x.parent, x.offset + 1, (st..., ntuple(_ -> 0, 4 - length(st))...))
 end
 
 """
@@ -4733,17 +4598,11 @@ emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("fused.sdpa")}) =
 `bmm -> (scores * scale + mask) -> softmax -> bmm` chain: the masked attention of
 a decoder's prefill and decode.
 
-The plan choice is the eager arm's, which was deleted with the eager op library
-on 2026-09-23 without a declared form. The pass kept building this op, so every
-graph it fired on was refused by `emitop!` from then on: Horizon 32B could not
-prefill a prompt at all.
-
-  * [`maskedprefill_dispatch!`](@ref) where it applies: E = 128 and a long query
-    (`nq >= 2048`, see `maskedprefill.jl` for why that bound).
-  * Otherwise the cooperative-matrix flash kernel with the mask, at a tiling
-    measured per key length for E = 128, splitting the keys eight ways for a
-    short query over many of them.
-  * Otherwise the three passes, the mask as their bias.
+Long-query prefill may use [`maskedprefill_dispatch!`](@ref), whose softmax
+rounds each normalized probability before multiplying by V. Otherwise
+MantleBLAS derives the online attention plan, with the export's FP16 rounding
+of the score, scale and mask addition. The three-pass lowering covers devices
+or layouts for which the generator has no schedule.
 """
 function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("fused.maskedattention")})
     q = operand(emitctx, op, 1)
@@ -4753,7 +4612,7 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("fused.maskedattention")
     scale = Float64(op.attrs["scale"])
     caps = M.caps(emitctx.dev)
     dst = dest(emitctx)
-    E, Lq, H, B = size(q)
+    _, Lq, H, B = size(q)
     out = M.viewof(dst, (size(v, 1), Lq, H, B))
     if M.syncbackend(emitctx.dev) isa M.VulkanAPI
         emit_vulkan_attention!(emitctx, op, out, q, k, v, mask, scale; rounded_scores=true)
@@ -4763,55 +4622,93 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("fused.maskedattention")
         maskedprefill_dispatch!(emitctx, op, out, q, k, v, mask, scale)
         return dst
     end
-    plan = flashcm_plan(caps, q, k, v, nothing; clamp = true)
-    epad = plan isa FlashCMPlan ? flashepad(caps, plan.EP) : 0
-    rpad = plan isa FlashCMPlan ? flashrpad(caps, plan.BR) : 0
-    if caps.coopmatsubgroup == 32 && E == 128
-        short = Lq <= 16
-        nk = size(k, 2)
-        # A long query wants `(8, 8)` padding, not `(16, 0)`, and a key extent
-        # this kernel has to sweep in full wants a bigger tile with it. Measured
-        # per shape at lq = 4096 (`tools/bench_masked_flash.jl`, recorded), ms:
-        #
-        #     lk     (16,32,8,16,0)   this pick
-        #     512         3.17        2.86  (16,32,8,8,8)
-        #     1024        6.21        5.43  (16,32,8,8,8)
-        #     2048       12.46       10.54  (16,32,8,8,8)
-        #     4096       47.51       38.01  (32,64,8,8,8)
-        #
-        # `(16, 0)` was tuned at lk = 512 and then applied to every long query,
-        # which is how the 4096-slot chunks of a long prompt ended up paying 25%.
-        big = !short && nk >= 4096
-        tuned = flashcm_plan(caps, q, k, v, nothing; clamp = true,
-                             BR = big ? 32 : 16, BC = big ? 64 : 32,
-                             NW = short && nk < 512 ? 4 : 8,
-                             rego = short && nk < 512)
-        tepad, trpad = short ? (8, 0) : (8, 8)
-        if tuned isa FlashCMPlan &&
-           flashcmshared(tuned.EP, tuned.BR, tuned.BC, tepad, trpad) <= caps.sharedbudget
-            plan = tuned
-            epad, rpad = tepad, trpad
-            if short && nk >= 512
-                p = plan
-                plan = FlashCMPlan(p.BR, p.BC, p.NW, p.NT, p.E, p.EP, p.clamp,
-                                   p.rego, p.held, p.rescale, p.onepass, p.lazyrescale,
-                                   8, false, p.globalkv)
-            end
-        end
+    if coopmatkernels(caps)
+        derived = MantleBLAS.attention_dispatch!(emitctx.g, out, q, k, v;
+                                                name = op.id, mask, scale, rounded_scores = true)
+        derived === nothing || return dst
     end
-    if plan isa FlashCMPlan
-        ns = plan.nsplit
-        partial = ns == 1 ? out : scratch(emitctx, Float32, size(v, 1), Lq, H, B, ns)
-        ml      = ns == 1 ? out : scratch(emitctx, Float32, Lq, H, B, ns, 2)
-        flash_dispatch!(emitctx.g, caps, out, plan, q, k, v, scale, partial, ml;
-                        name = op.id, mask, epad, rpad)
-    else
-        threepass!(emitctx, op, out, q, k, v, mask, scale)
-    end
+    threepass!(emitctx, op, out, q, k, v, mask, scale)
     return dst
 end
 
 # ── matrix products ──────────────────────────────────────────────────────────
+
+"""Declare a GEMM through a backend library or its recordable native kernel."""
+function backend_gemm!(g::M.Graph, out, A, B; bias = nothing, epi = identity, name)
+    lib = M.librarygemm(g.dev, out, A, B, bias, epi)
+    if lib !== nothing
+        M.dispatch!(g, lib, (out, A, B, bias); name)
+        return (; bias = true, epilogue = true)
+    end
+    nativebias = bias !== nothing && biasfoldable(bias, size(out, 1)) ? bias : nothing
+    return M.native_gemm_dispatch!(g.dev, g, out, A, B;
+                                   bias = nativebias, epilogue = epi, name)
+end
+
+"""Declare a dense matrix product with optional bias along the result rows."""
+function gemm_dispatch!(g::M.Graph, out, A, B; name, bias = nothing)
+    bias === nothing || biasfoldable(bias, size(out, 1)) ||
+        throw(DimensionMismatch("GEMM bias must have one value per output row"))
+    native = backend_gemm!(g, out, A, B; name, bias)
+    if native === nothing
+        M.runscalls(g.dev) || return MantleBLAS.gemm_dispatch!(g, out, A, B; name, bias)
+        M.dispatch!(g, mul!, (out, A, B); name)
+    end
+    if bias !== nothing && (native === nothing || !native.bias)
+        M.dispatch!(g, rowbias!, (out, bias, length(out), Val(size(out, 1))), length(out);
+                    name = "$name.bias")
+    end
+    return out
+end
+
+"""Declare a projection whose weight is stored with its reduction axis contiguous."""
+function gemm_kmajor!(g::M.Graph, out, weight, x, k, m, n; name)
+    (m == 0 || n == 0) && return out
+    y = M.viewof(out, (m, n))
+    xmat = M.viewof(x, (k, n))
+    if n < 8
+        direct = MantleBLAS.kmajor_gemv_dispatch!(g, y, M.viewof(weight, (k, m)), xmat; name)
+        direct === nothing || return out
+    end
+    w = M.Transient.Buffer(g, Float32, (m, k))
+    M.dispatch!(g, weight_transpose_kernel!, (w, weight, Int32(k), Int32(m)), k * m;
+                group = 256, name = "$name.expand")
+    native = M.native_gemm_available(g.dev, Float32, eltype(x), eltype(out))
+    if n < 8 || (!native && !MantleBLAS.gemvwide(w, M.gemmstrides(w)))
+        MantleBLAS.gemv_batch_dispatch!(g, y, w, xmat; name)
+    else
+        gemm_dispatch!(g, y, w, xmat; name)
+    end
+    return out
+end
+
+function gemv_kmajor_pair!(g::M.Graph, out1, out2, w1, w2, x; name)
+    return MantleBLAS.kmajor_gemv_pair_dispatch!(g, out1, out2, w1, w2, x; name)
+end
+
+function gemmfollowup!(emitctx, out, bias, epi, name)
+    od = size(out)
+    if bias !== nothing
+        if biasfoldable(bias, size(out, 1))
+            M.dispatch!(emitctx.g, rowbias!, (out, bias, length(out), Val(size(out, 1))),
+                        length(out); name = "$name.bias")
+        else
+            ewdispatch!(emitctx, out, od, (out, bias),
+                        (bcstrides(od, od), bcstrides(od, size(bias))), +; name = "$name.bias")
+        end
+    end
+    epi === identity || ewdispatch!(emitctx, out, od, (out,),
+                                    (bcstrides(od, od),), epi; name = "$name.act")
+    return out
+end
+
+function portablegemm!(emitctx, out, A, B, bias, epi, name)
+    if bias === nothing || biasfoldable(bias, size(out, 1))
+        return MantleBLAS.gemm_dispatch!(emitctx.g, out, A, B; bias, epi, name)
+    end
+    MantleBLAS.gemm_dispatch!(emitctx.g, out, A, B; name)
+    return gemmfollowup!(emitctx, out, bias, epi, name)
+end
 
 """
     gemm!(emitctx, op, out, A, B; bias = nothing, epi = identity, padded = nothing) -> out
@@ -4836,223 +4733,96 @@ function gemm!(emitctx::EmitCtx, op::Op, out, A, B; bias = nothing, epi = identi
     # stream-capture backends can return a callable whose library submissions
     # become part of the recording, while command-buffer backends return
     # `nothing` and continue into the declared cooperative-matrix route.
-    lib = M.librarygemm(dev, out, A, B, bias, epi)
-    if lib !== nothing
-        M.dispatch!(emitctx.g, lib, (out, A, B, bias); name = op.id)
-        return out
-    end
-    # Command-buffer backends cannot bake a host library call, but may expose a
-    # native device GEMM whose dispatch is recordable.  Metal chooses its
-    # fastest recordable matrix kernel here, with bias and activation kept as
-    # declared follow-up passes when they cannot be folded into that kernel.
-    nativebias = bias !== nothing && biasfoldable(bias, size(out, 1)) ? bias : nothing
-    native = M.native_gemm_dispatch!(dev, emitctx.g, out, A, B;
-                                     bias = nativebias, epilogue = epi, name = op.id)
-    if native === nothing && !M.runscalls(dev) && all(generated_gemm_operand, (out, A, B))
-        fused_activation = bias === nothing || nativebias !== nothing
-        MantleBLAS.gemm_dispatch!(emitctx.g, out, A, B; name=op.id, bias=nativebias,
-                                 epi=fused_activation ? epi : identity)
-        native = (bias=nativebias !== nothing, epilogue=fused_activation)
-    end
+    native = backend_gemm!(emitctx.g, out, A, B; bias, epi, name = op.id)
     if native !== nothing
-        od = size(out)
-        if bias !== nothing && !native.bias
-            if biasfoldable(bias, size(out, 1))
-                M.dispatch!(emitctx.g, rowbias!,
-                            (out, bias, length(out), Val(size(out, 1))),
-                            length(out); name = "$(op.id).bias")
-            else
-                ewdispatch!(emitctx, out, od, (out, bias),
-                    (bcstrides(od, od), bcstrides(od, size(bias))), +;
-                    name = "$(op.id).bias")
-            end
-        end
-        (epi === identity || native.epilogue) || ewdispatch!(emitctx, out, od, (out,),
-            (bcstrides(od, od),), epi; name = "$(op.id).act")
-        return out
+        return gemmfollowup!(emitctx, out, native.bias ? nothing : bias,
+                             native.epilogue ? identity : epi, op.id)
     end
     plan = packed_matmul_plan(typeof(A))
     if plan isa Decline
         if M.runscalls(dev)
             M.dispatch!(emitctx.g, mul!, (out, A, B); name = op.id)
+        elseif all(generated_gemm_operand, (out, A, B))
+            return portablegemm!(emitctx, out, A, B, bias, epi, op.id)
         else
             M.array_mul_dispatch!(emitctx.g, out, A, B, one(eltype(out)), zero(eltype(out)); name = op.id)
         end
-        od = size(out)
-        if bias !== nothing
-            if biasfoldable(bias, size(out, 1))
-                M.dispatch!(emitctx.g, rowbias!,
-                            (out, bias, length(out), Val(size(out, 1))),
-                            length(out); name = "$(op.id).bias")
-            else
-                ewdispatch!(emitctx, out, od, (out, bias),
-                    (bcstrides(od, od), bcstrides(od, size(bias))), +;
-                    name = "$(op.id).bias")
-            end
-        end
-        epi === identity || ewdispatch!(emitctx, out, od, (out,),
-            (bcstrides(od, od),), epi; name = "$(op.id).act")
-        return out
+        return gemmfollowup!(emitctx, out, bias, epi, op.id)
     end
     if plan isa MMConvRotInt8Plan
-        B, padded = convrotinput(emitctx, op, caps, out, A, B, bias)
+        B, padded = convrotinput(emitctx, op, out, A, B, bias)
         A = QInt8Matrix(A.q, A.scale, A.m)
         plan = MMInt8Plan()
     end
     if plan isa MMInt8Plan
         Mm, K = size(A)
         N = size(B, 2)
+        (Mm == 0 || N == 0) && return out
         MG = size(A.q, 1)
-        if N == 1
-            # The packed W8A16 GEMV is backend-independent KernelAbstractions
-            # code.  Declare the same two passes as `q8gemv!`: Mantle owns the
-            # partial plane, its lifetime, and the barrier between reduction
-            # and store.  Nothing here depends on Lava or ROCm resource types.
-            if Q8SINGLE[]
-                RG = q8rowgroups(Mm, K)
-                kernel = Q8GEMV1_KERNELS[RG]
-                M.dispatch!(emitctx.g, kernel,
-                    (out, A.q, B, A.scale,
-                     bias === nothing ? A.scale : bias,
-                     Int32(MG), Int32(Mm), Int32(K), Val(bias !== nothing)),
-                    cld(MG, RG) * Q8WG; group = Q8WG, name = op.id)
-            else
-                MP = MG * Q8ROWS
-                S = q8split(Mm, K)
-                KC = cld(K, S)
-                parts = scratch(emitctx, Float32, MP, 1, S)
-                M.dispatch!(emitctx.g, q8gemv_kernel!,
-                    (parts, A.q, B, Int32(MG), Int32(MP), Int32(K),
-                     Int32(KC), Int32(MG * S)),
-                    MG * S; group = 256, name = "$(op.id).q8")
-                M.dispatch!(emitctx.g, q8reduce_kernel!,
-                    (out, parts, A.scale,
-                     bias === nothing ? A.scale : bias,
-                     Int32(Mm), Int32(MP), Int32(S), Val(bias !== nothing),
-                     Q8EPILOGUE[] ? epi : identity),
-                    Mm; group = 256, name = "$(op.id).reduce")
-            end
-            (Q8SINGLE[] || !Q8EPILOGUE[]) && epi !== identity && ewdispatch!(emitctx, out, size(out), (out,),
-                (bcstrides(size(out), size(out)),), epi;
-                name = "$(op.id).act")
+        if N == 1 || (smallbatch && q8small_applicable(Mm, K, N) &&
+                      (bias === nothing || biasfoldable(bias, Mm)))
+            fused = N != 1 || Q8EPILOGUE[]
+            parts = scratch(emitctx, Float32, 4MG, N, q8split(Mm, K))
+            q8small_dispatch!(emitctx.g, out, A, B, parts, bias, fused ? epi : identity; name = op.id)
+            !fused && epi !== identity && ewdispatch!(emitctx, out, size(out), (out,),
+                (bcstrides(size(out), size(out)),), epi; name = "$(op.id).act")
             return out
         end
 
-        if smallbatch && q8small_applicable(Mm, K, N) &&
-           (bias === nothing || biasfoldable(bias, Mm))
-            parts = scratch(emitctx, Float32, 4MG, N, q8split(Mm, K))
-            return q8small_dispatch!(emitctx.g, out, A, B, parts, bias, epi;name=op.id)
-        end
-
-        generated = M.syncbackend(dev) isa M.VulkanAPI
-        if generated && eltype(B) === Float16 && (bias === nothing || biasfoldable(bias, Mm))
-            weights = MantleBLAS.PackedInt8Weights(A.q, A.scale, Mm)
-            operation = MantleBLAS.PackedInt8Operation(out, weights, B)
-            choice = MantleBLAS.derived_packed_int8(dev, operation, out, weights, B; β=0f0)
-            if choice !== nothing
-                return MantleBLAS.gemm_dispatch!(emitctx.g, out, weights, B;
-                                                 name=op.id, bias, epi, ranking=(choice,))
-            end
-        end
-
-        # The packed cooperative-matrix GEMM, which reads the int8 weight
-        # directly: no 100 MB fp16 copy of it per product, and twice the rate
-        # where a wide column tile fits. `q8gemm_columns` is what makes it
-        # reachable at a sequence length no tile divides — see its docstring for
-        # the measurement that pays for the padding.
-        #
-        # `bias === nothing` only. The kernel takes a bias by POINTER, and
-        # whether the access walk reads that as a dispatch input has not been
-        # checked; a bias keeps the path below until it has been.
+        # Exact column tiles can use the compiler's prefetched schedule. ConvRot
+        # already produces the padded activation, and internal outputs have a
+        # padded allocation so consumers see a view of the same storage.
         NP = q8gemm_columns(N)
-        packed = !generated && bias === nothing && eltype(B) === Float16
-        # The pipelined kernel for a wide product, where it was measured faster;
-        # it reads the activations 16 bytes at a time, so they must be aligned
-        # to that, which a padded copy always is and a view may not be.
-        pcfg = packed ? q8gemm_pipelined_tile(caps, eltype(out), Mm, K, NP) : nothing
-        pcfg !== nothing && NP == N && M.basealignment(B) < 16 && (pcfg = nothing)
-        tiling = packed && pcfg === nothing ?
-            q8gemm_tiling(caps, eltype(out), Mm, K, NP) : nothing
-        if pcfg !== nothing || tiling !== nothing
-            Bp = B
+        late = bias === nothing && eltype(B) === Float16 &&
+               late_q8_scaling(dev, eltype(out), Mm, K, NP)
+        Bp, dst = B, out
+        declared = get(emitctx.padded, op.out, nothing)
+        if late && NP != N
             if padded !== nothing && size(padded, 2) == NP
                 Bp = padded
-            elseif NP != N
+            else
                 Bp = scratch(emitctx, Float16, K, NP)
                 M.dispatch!(emitctx.g, padcols_kernel!, (Bp, B, Val(K), N), (K, NP);
                             name = "$(op.id).padB")
             end
-            # `declare!` may already have made the destination wide, in which
-            # case `out` is a view of it and there is nothing to discard.
-            declared = get(emitctx.padded, op.out, nothing)
-            dst = NP == N ? out : (declared === nothing ?
-                                   scratch(emitctx, eltype(out), Mm, NP) : declared)
-            if pcfg !== nothing
-                l = q8gemm_pipelined_launch(dst, A, Bp, nothing, epi, Mm, NP, K, pcfg)
-                M.dispatch!(emitctx.g, l.kern, l.args, l.ndrange; group = l.group, name = op.id)
-            else
-                stm, stn, wm, wn, bk, _ = tiling
-                bm, bn, wg = 16stm*wm, 16stn*wn, 32wm*wn
-                M.dispatch!(emitctx.g, Q8_GEMM_KERNELS[tiling],
-                            (dst, A.q, A.scale, Bp, nothing, epi,
-                             Val(Mm), Val(NP), Val(K)),
-                            (Mm ÷ bm) * (NP ÷ bn) * wg; group = wg, name = op.id)
-            end
-            # Columns 1..N of an `Mm x NP` buffer ARE its first `Mm * N`
-            # elements, so this is a linear copy rather than a gather — the same
-            # argument the fp16 path below makes for its own padding.
-            #
-            # It should be a RENAME and is not: at Qwen-Image 2.1's widest
-            # product it reads and writes 202 MB for nothing, 10 ms a layer over
-            # the four products. Registering `res[op.out]` as a view of `dst`
-            # works and then leaves the destination `declare!` already made with
-            # no pass to give it an interval, which `Mantle.Liveness` refuses by
-            # name. The fix is for `declare!` to make the padded buffer in the
-            # first place, which means it has to know the tiling.
-            if NP != N && declared === nothing
-                od = size(out)
-                ewdispatch!(emitctx, out, od, (M.viewof(dst, od),),
-                            (bcstrides(od, od),), identity; name = "$(op.id).unpad")
-            end
-            return out
+            dst = declared === nothing ? scratch(emitctx, eltype(out), Mm, NP) : declared
         end
-
-        # Otherwise the ordinary fp16 planner after one declared unpack pass.
-        # This is the portable fallback of the immediate path: backends with
-        # callable libraries reach their GEMM library, while command-buffer
-        # backends reach the cooperative-matrix declaration.
-        W = scratch(emitctx, Float16, Mm, K)
-        M.dispatch!(emitctx.g, q8dequant_kernel!,
-                    (W, A.q, A.scale, Int32(Mm), Int32(MG), Int64(MG) * K),
-                    MG * K; group = 256, name = "$(op.id).dequant")
-        return gemm!(emitctx, op, out, W, B; bias, epi)
+        generated = generated_q8_choice(dev, dst, A, Bp, bias, epi; scale_after = late)
+        if generated === nothing && late
+            generated = generated_q8_choice(dev, dst, A, Bp, bias, epi)
+        end
+        if generated === nothing
+            W = scratch(emitctx, Float16, Mm, K)
+            M.dispatch!(emitctx.g, q8dequant_kernel!,
+                        (W, A.q, A.scale, Int32(Mm), Int32(MG), Int64(MG) * K),
+                        MG * K; group = 256, name = "$(op.id).dequant")
+            gemm!(emitctx, op, dst, W, Bp; bias, epi)
+        else
+            MantleBLAS.gemm_dispatch!(emitctx.g, dst, generated.weight, Bp;
+                                     name = op.id, bias, epi, ranking = (generated.choice,))
+        end
+        if dst !== out && declared === nothing
+            od = size(out)
+            ewdispatch!(emitctx, out, od, (M.viewof(dst, od),), (bcstrides(od, od),), identity;
+                        name = "$(op.id).unpad")
+        end
+        return out
     end
     if plan isa MMKQuantPlan
         Mm, K = size(A)
         N = size(B, 2)
-        NP = q8gemm_columns(N)
-        cfg = N > Q4K_GEMV_COLUMNS[] ? kqgemm_tile(caps, eltype(out), Mm, K, NP) : nothing
         od = size(out)
-        if cfg !== nothing
-            # The kernel reads fp16 activations 16 bytes at a time, `NP` columns.
-            Bp = B
-            if NP != N || eltype(B) !== Float16 || M.basealignment(B) < 16
-                Bp = scratch(emitctx, Float16, K, NP)
-                M.dispatch!(emitctx.g, padcols_kernel!, (Bp, B, Val(K), N), (K, NP);
-                            name = "$(op.id).padB")
+        if N > Q4K_GEMV_COLUMNS[] && prepared === nothing && eltype(B) === Float16
+            weight = packed_kquant(A)
+            packed_epi = bias === nothing ? epi : identity
+            choice = MantleBLAS.block_packed_execution(dev, out, weight, B; epi = packed_epi)
+            if choice !== nothing
+                partials = choice.splits == 1 ? nothing : scratch(emitctx, Float32, Mm, N, choice.splits)
+                launches = MantleBLAS.gemm_launches(choice, out, weight, B; device = dev, epi = packed_epi, partials)
+                M.dispatchlaunches!(emitctx.g, launches; name = op.id)
+                bias === nothing || gemmfollowup!(emitctx, out, bias, epi, op.id)
+                return out
             end
-            dst = NP == N ? out : scratch(emitctx, eltype(out), Mm, NP)
-            l = kqgemm_launch(dst, A, Bp, bias === nothing ? epi : identity, cfg)
-            M.dispatch!(emitctx.g, l.kern, l.args, l.ndrange; group = l.group, name = op.id)
-            NP == N || ewdispatch!(emitctx, out, od, (M.viewof(dst, od),),
-                                   (bcstrides(od, od),), identity; name = "$(op.id).unpad")
-            if bias !== nothing
-                ewdispatch!(emitctx, out, od, (out, bias),
-                    (bcstrides(od, od), bcstrides(od, size(bias))), +; name = "$(op.id).bias")
-                epi === identity || ewdispatch!(emitctx, out, od, (out,),
-                    (bcstrides(od, od),), epi; name = "$(op.id).act")
-            end
-            return out
         end
         # A wide browser prompt gets more reuse from the tiled GEMM than
         # from rereading the packed weights for every eight prompt columns.
@@ -5165,7 +4935,7 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("fused.swiglumm")})
     if A isa ConvRotQInt8Matrix
         halves = swigluhalves(emitctx, op, H, K)
         if halves !== nothing
-            B, padded = convrotinput(emitctx, op, M.caps(emitctx.dev), out, A, halves, nothing)
+            B, padded = convrotinput(emitctx, op, out, A, halves, nothing)
             return product!(QInt8Matrix(A.q, A.scale, A.m), B; padded)
         end
     end
@@ -5175,7 +4945,7 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("fused.swiglumm")})
     n=length(h)÷K
     if FUSE_ACTIVATION_Q8[] && A isa KQuantMatrix &&
        M.caps(emitctx.dev).subgroup>=64 && n<=Q4K_GEMV_FALLBACK &&
-       (n<=Q4K_GEMV_COLUMNS[] || kqgemm_tile(M.caps(emitctx.dev),eltype(out),size(A,1),K,q8gemm_columns(n))===nothing)
+       (n<=Q4K_GEMV_COLUMNS[] || !kquant_matrix_possible(M.caps(emitctx.dev), eltype(out), size(A, 1), K, n))
         gate,up=operand(emitctx,op.ins[1]),operand(emitctx,op.ins[2])
         if size(gate)==size(up)==size(h) && K%QK_K==0
             hv=M.viewof(h,(K,n))
@@ -5205,13 +4975,7 @@ function emitop!(emitctx::EmitCtx, op::Op, ::Val{Symbol("addmm.default")})
     out = dest(emitctx)
     epi = get(op.attrs, "epilogue", nothing)
     f = epi === nothing ? actfn(Symbol(get(op.attrs, "act", "none"))) : epi
-    result = gemm!(emitctx, op, out, b, a; bias, epi = f)
-    aliasid = get(emitctx.res, "#spatial-addmm#$(op.id)", nothing)
-    if aliasid isa AbstractString
-        ab = emitctx.aten.buffers[aliasid]
-        emitctx.res[aliasid] = M.viewof(out, evalshape(ab.shape, emitctx.dims))
-    end
-    return result
+    return gemm!(emitctx, op, out, b, a; bias, epi = f)
 end
 
 """

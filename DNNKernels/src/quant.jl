@@ -141,8 +141,7 @@ function checkpoint_q8pack_kernel!(q32, q, K::Int32,
                                                      M::Int32, MG::Int32,
                                                      ::Val{GPT}) where {GPT}
     # A 2-D range, so recovering `k` and the word group costs no integer
-    # division by a runtime extent — which is its own 3x elsewhere in this
-    # package (see `attn_flash_cm_merge!`).
+    # division by a runtime extent.
     kk, gg = Tuple(KI.get_global_id())
     # The bounds check `@kernel` used to insert. The `gg` axis has a workgroup of
     # one and so divides; `kk` has 256 and `K` need not be a multiple of it, so
@@ -237,7 +236,8 @@ function w4a8_pack_kernel!(q32, q, srel,
                     packed = reinterpret(UInt8, q[(k ÷ Int32(2)) + Int32(1) + m * (K ÷ Int32(2))])
                     code = iseven(k) ? (packed & 0x0f) : (packed >> 4)
                     sr = f8e4m3fn(srel[(k ÷ GS) + Int32(1) + m * (K ÷ GS)])
-                    v = round(clamp(codebook[Int32(code) + Int32(1)] * sr, -127f0, 127f0))
+                    v = codebook[Int32(code) + Int32(1)] * sr
+                    v = round(min_fast(max_fast(v, -127f0), 127f0))
                     byte = reinterpret(UInt8, unsafe_trunc(Int8, v))
                     word |= UInt32(byte) << (8 * (r - 1))
                 end
@@ -468,7 +468,7 @@ function convrot_swiglu_kernel!(out, gate, up, gb::Int32, ub::Int32, gcol::Int32
                                 n::Int32) where {H,K,SETS,G}
     # Int32 throughout. With these indices in Int64 Lava miscompiles the
     # sixteen adjacent reads into an address outside `gate`: a GPUVM fault at
-    # Qwen-Image 2.1's `512 x 4118`, the same bug as `q8gemm.jl`'s pair loads.
+    # Qwen-Image 2.1's `512 x 4118`, a view whose last column requires a guarded load.
     # `convrotpass!` checks that every index fits.
     j = Int32(KI.get_global_id().x) - Int32(1)
     g = j ÷ Int32(SETS)
@@ -525,7 +525,7 @@ function convrot(ctx::Ctx, input, group_size::Integer)
 end
 
 @inline q8byte(w::UInt32, r::Integer) =
-    Float32(reinterpret(Int8, UInt8((w >> (8 * r)) & 0x000000ff)))
+    Float32(MantleBLAS.packed_int8_value(w, r))
 
 # ── quantisation ─────────────────────────────────────────────────────────────
 
@@ -558,7 +558,8 @@ function q8pack_kernel!(q32, W, s,
                 if m <= M
                     sc = s[m]
                     v = sc == 0f0 ? 0f0 : Float32(W[m + k * M]) / sc
-                    b = unsafe_trunc(Int8, round(clamp(v, -127f0, 127f0)))
+                    # The packed Int8 has no signed zero, and rounding to Int8 requires a number.
+                    b = unsafe_trunc(Int8, round(min_fast(max_fast(v, -127f0), 127f0)))
                     w |= UInt32(reinterpret(UInt8, b)) << (8 * (r - 1))
                 end
             end
@@ -615,59 +616,20 @@ end
 
 # ── the GEMV ─────────────────────────────────────────────────────────────────
 #
-# Split over K as well as rows, for the same reason `Mantle.gemv_splitk_kernel!`
-# does: one thread per output row cannot fill the device when M is small, and
+# Split over K as well as rows, as in MantleBLAS's dense GEMV.
+# One thread per output row cannot fill the device when M is small, and
 # decode's M runs from 1024 to 250624. The scale is applied once, in the
 # reduction, so the inner loop is a plain int-to-float multiply-add.
 #
 # `P` is padded to `MG * 4` rows so the hot loop stores four values with no
 # bounds test; the reduction only ever reads the first M of them.
 
-function q8gemv_kernel!(P, q32, x, MG::Int32,
-                                          MP::Int32, K::Int32, KC::Int32, ntot::Int32)
-    lin = KI.get_global_id().x
-    if lin <= ntot
-        @inbounds begin
-            l = Int32(lin) - Int32(1)
-            g = l % MG                  # consecutive lanes -> consecutive words
-            sp = l ÷ MG                 # 0-based K split
-            k1 = min(sp * KC + KC, K)
-            Base.Cartesian.@nexprs 4 r -> acc_r = 0f0
-            k = sp * KC
-            while k < k1
-                # One four-byte load of four rows, and one broadcast load of the
-                # activation that every lane in the wave shares.
-                w = q32[g + Int32(1) + k * MG]
-                xv = Float32(x[k + Int32(1)])
-                Base.Cartesian.@nexprs 4 r -> begin
-                    acc_r = muladd(q8byte(w, r - 1), xv, acc_r)
-                end
-                k += Int32(1)
-            end
-            o = g * Int32(4) + Int32(1) + sp * MP
-            Base.Cartesian.@nexprs 4 r -> (P[o + Int32(r - 1)] = acc_r)
-        end
-    end
-    return nothing
-end
-
-function q8reduce_kernel!(C, P, s, bias,
-                                            M::Int32, MP::Int32, S::Int32,
-                                            ::Val{HASBIAS}, epi = identity) where {HASBIAS}
-    m = KI.get_global_id().x
-    if m <= M
-        @inbounds begin
-            acc = P[m]
-            for j in Int32(1):(S - Int32(1))
-                acc += P[m + j * MP]
-            end
-            acc *= s[m]
-            HASBIAS && (acc += Float32(bias[m]))
-            # Preserve the rounding of the former separate activation pass.
-            C[m] = eltype(C)(epi(eltype(C)(acc)))
-        end
-    end
-    return nothing
+# Compatibility entry point used by the epilogue comparisons.
+function q8reduce_kernel!(C, P, s, bias, m::Int32, mp::Int32, splits::Int32,
+                          ::Val{HASBIAS}, epi = identity) where {HASBIAS}
+    onei = Int32(1)
+    MantleBLAS.packed_gemv_finish!(C, P, s, HASBIAS ? bias : nothing, epi, Val(true),
+                                  m, (onei, mp, splits), (onei, onei, m, onei, onei))
 end
 
 # Reduce a stacked gate/up projection without writing either activation.
@@ -691,75 +653,19 @@ function q8gateup_reduce!(out, parts, scale, H::Int32, MP::Int32, S::Int32,
     return nothing
 end
 
-# Reuse each packed weight across a short batch without padding its columns.
-const Q8SMALL_KERNELS = Dict{Int,Any}()
-# A/B switch for full-model validation against the wider INT8 path.
+# A/B switches for full-model validation of the short-batch and fused epilogue paths.
 const Q8SMALL = Ref(true)
 const Q8EPILOGUE = Ref(true)
 # Deep projections win once weight traffic offsets the second dispatch.
 # Measured by tools/bench_q8_small.jl with alternating recorded replays.
 q8small_applicable(m, k, n) = Q8SMALL[] && 2 <= n <= 8 && k > m && m * k >= 1_048_576
-for N in 2:8
-    name = Symbol("q8small_", N, "!")
-    @eval function $name(P, q32, x, MG::Int32, MP::Int32, K::Int32,
-                         KC::Int32, ntot::Int32)
-        lin = Int32(KI.get_global_id().x) - Int32(1)
-        if lin < ntot
-            g, sp = lin % MG, lin ÷ MG
-            Base.Cartesian.@nexprs $N j -> Base.Cartesian.@nexprs 4 r -> (acc_j_r = 0f0)
-            k = sp * KC
-            k1 = min(k + KC, K)
-            @inbounds while k < k1
-                w = q32[g + Int32(1) + k * MG]
-                Base.Cartesian.@nexprs 4 r -> (wr_r = q8byte(w, r - 1))
-                Base.Cartesian.@nexprs $N j -> begin
-                    xv_j = Float32(x[k + Int32(1) + Int32(j - 1) * K])
-                    Base.Cartesian.@nexprs 4 r -> (acc_j_r = muladd(wr_r, xv_j, acc_j_r))
-                end
-                k += Int32(1)
-            end
-            @inbounds Base.Cartesian.@nexprs $N j -> begin
-                o = g * Int32(4) + (Int32(j - 1) + sp * Int32($N)) * MP
-                Base.Cartesian.@nexprs 4 r -> (P[o + Int32(r)] = acc_j_r)
-            end
-        end
-        return nothing
-    end
-    Q8SMALL_KERNELS[N] = getfield(@__MODULE__, name)
-end
 
-function q8small_reduce!(out, parts, scale, bias, epi,
-                         M::Int32, MP::Int32, N::Int32, S::Int32,
-                         ::Val{HASBIAS}) where {HASBIAS}
-    i = Int32(KI.get_global_id().x) - Int32(1)
-    if i < M * N
-        row, col = i % M, i ÷ M
-        base = row + col * MP + Int32(1)
-        acc = 0f0
-        @inbounds begin
-            for sp in Int32(0):(S - Int32(1))
-                acc += parts[base + sp * MP * N]
-            end
-            acc *= scale[row + Int32(1)]
-            HASBIAS && (acc += Float32(bias[row + Int32(1)]))
-            out[i + Int32(1)] = eltype(out)(epi(acc))
-        end
-    end
-    return nothing
-end
+packed_gemv_weight(A::QInt8Matrix) = MantleBLAS.PackedInt8Weights(A.q, A.scale, A.m; scale_after = true)
 
-function q8small_dispatch!(g, out, A::QInt8Matrix, B, parts, bias, epi; name="q8small")
-    m, k = size(A); n = size(B, 2)
-    mg, mp, splits = size(A.q, 1), 4size(A.q, 1), size(parts, 3)
-    M.dispatch!(g, Q8SMALL_KERNELS[n],
-        (parts, A.q, B, Int32(mg), Int32(mp), Int32(k),
-         Int32(cld(k, splits)), Int32(mg * splits)), mg * splits;
-        group = 256, name)
-    M.dispatch!(g, q8small_reduce!,
-        (out, parts, A.scale, bias === nothing ? A.scale : bias, epi,
-         Int32(m), Int32(mp), Int32(n), Int32(splits), Val(bias !== nothing)),
-        m * n; group = 256, name = "$name.reduce")
-    out
+function q8small_dispatch!(g, out, A::QInt8Matrix, B, parts, bias, epi; name = "q8small")
+    launches = MantleBLAS.packed_gemv_launches(g.dev, out, packed_gemv_weight(A), B, parts; bias, epi)
+    M.dispatchlaunches!(g, launches; name)
+    return out
 end
 
 function q8dequant_kernel!(W, q32, s,
@@ -798,6 +704,8 @@ end
 #      5120 x 26624        11    24    40    82   134   206   179
 #    250624 x  5120       216   219   202   213   211   206   200
 const Q8SPLIT_BIAS = Ref(3)
+# The split policy below was measured with these targets from Mantle's
+# original GEMV chooser. The packed path owns its targets now.
 const Q8_TARGET_THREADS = 1 << 16
 const Q8_MIN_CHUNK = 64
 
@@ -819,148 +727,15 @@ const Q8_MIN_CHUNK = 64
     best
 end
 
-# ── single-dispatch GEMV ─────────────────────────────────────────────────────
-#
-# The split-K GEMV above is two dispatches: one writes `S` partial planes, a
-# second adds them. That second dispatch is a barrier, and decode issues 257
-# matmuls, so it is 257 extra pipeline drains plus a full round trip through the
-# partials. Measured on K2 Horizon 32B: the matmuls run at 224.9 GB/s when
-# nothing separates them and 214.7 GB/s in the graph, where they cannot overlap.
-#
-# Here the split lives INSIDE the workgroup. 256 threads are laid out as `RG`
-# row-groups by `KS = 256 / RG` k-splits; each thread reduces its own chunk of K
-# for four rows, the partials meet in shared memory, and the same workgroup
-# writes the finished output. One dispatch, no partial planes.
-#
-# `RG` is chosen so the launch is about as wide as the split-K version was:
-# `cld(MG, RG) * 256` threads. Shared memory is `RG * 4 * KS = 1024` floats
-# whatever `RG` is, which is why the layout is written this way round.
-const Q8WG = 256
-
-for RG in (1, 2, 4, 8, 16, 32, 64, 128, 256)
-    kname = Symbol("q8gemv1_kernel_", RG, "!")
-    KS = Q8WG ÷ RG
-    @eval function $kname(C, q32, x, sc,
-                                            bias, MG::Int32, M::Int32, K::Int32,
-                                            ::Val{HASBIAS}) where {HASBIAS}
-        sh = KI.localmemory(Float32, Val((Q8WG * 4,)))
-        t = KI.get_local_id().x - 1
-        wg = KI.get_group_id().x - 1
-        r = Int32(t % $RG)                    # row-group within the workgroup
-        sp = Int32(t ÷ $RG)                   # which k-split
-        g = Int32(wg) * Int32($RG) + r        # global row-group
-        KC = cld(K, Int32($KS))
-        k1 = min(sp * KC + KC, K)
-        @inbounds begin
-            Base.Cartesian.@nexprs 4 i -> acc_i = 0f0
-            if g < MG
-                k = sp * KC
-                while k < k1
-                    w = q32[g + Int32(1) + k * MG]
-                    xv = Float32(x[k + Int32(1)])
-                    Base.Cartesian.@nexprs 4 i -> begin
-                        acc_i = muladd(q8byte(w, i - 1), xv, acc_i)
-                    end
-                    k += Int32(1)
-                end
-            end
-            # Partials for this thread's four rows, contiguous per row so the
-            # reduction below walks them without a stride.
-            base = (r * Int32(4)) * Int32($KS) + sp
-            Base.Cartesian.@nexprs 4 i -> (sh[base + Int32(i - 1) * Int32($KS) + Int32(1)] = acc_i)
-        end
-        KI.barrier()
-        # `RG * 4` outputs per workgroup, `Q8WG` threads: one pass when there are
-        # fewer outputs than threads, a strided loop when there are more.
-        @inbounds begin
-            o = Int32(t)
-            while o < Int32($RG) * Int32(4)
-                a = 0f0
-                b0 = o * Int32($KS)
-                for j in Int32(0):(Int32($KS) - Int32(1))
-                    a += sh[b0 + j + Int32(1)]
-                end
-                m = Int32(wg) * Int32($RG) * Int32(4) + o
-                if m < M
-                    v = a * sc[m + Int32(1)]
-                    HASBIAS && (v += Float32(bias[m + Int32(1)]))
-                    C[m + Int32(1)] = eltype(C)(v)
-                end
-                o += Int32(Q8WG)
-            end
-        end
-    end
-end
-
-const Q8GEMV1_KERNELS = Dict(1 => q8gemv1_kernel_1!, 2 => q8gemv1_kernel_2!,
-                             4 => q8gemv1_kernel_4!, 8 => q8gemv1_kernel_8!,
-                             16 => q8gemv1_kernel_16!, 32 => q8gemv1_kernel_32!,
-                             64 => q8gemv1_kernel_64!, 128 => q8gemv1_kernel_128!,
-                             256 => q8gemv1_kernel_256!)
-
-"""
-    Q8SINGLE[] = false
-
-Use the single-dispatch GEMV. **Off by default, because it is slower.**
-
-The reasoning for it was sound and the measurement disagreed: 5.85 tok/s against
-6.06 on K2 Horizon 32B. The second dispatch it removes turns out to cost nothing
-— running the partial kernel alone, without any reduction, takes 148.5 ms
-against 148.9 for both, and 156.1 against 156.0 when serialised. What the split-K
-path pays is the RAMP of each GEMV when it cannot overlap the next one, and
-moving the reduction into the workgroup does not help that while adding a
-barrier every 256 threads must reach.
-
-Kept, and kept off, because it is the natural thing to try next and this is the
-measurement that says not to.
-"""
-const Q8SINGLE = Ref(false)
-
-"""Row-groups per workgroup: aim for the same launch width the split-K rule picks."""
-@inline function q8rowgroups(M::Int, K::Int)
-    MG = cld(M, Q8ROWS)
-    best, bestd = 1, typemax(Int)
-    for RG in (1, 2, 4, 8, 16, 32, 64, 128, 256)
-        RG <= MG || continue
-        cld(K, Q8WG ÷ RG) >= Q8_MIN_CHUNK || continue
-        d = abs(cld(MG, RG) * Q8WG - (Q8_TARGET_THREADS * Q8SPLIT_BIAS[]) ÷ 4)
-        d < bestd && ((best, bestd) = (RG, d))
-    end
-    best
-end
-
-"""
-    q8gemv!(ctx, out, A::QInt8Matrix, x, bias) -> out
-
-`out = A * x` for a single column `x`, dequantising in the inner loop.
-"""
-function q8gemv!(ctx, out, A::QInt8Matrix, x, bias)
-    M, K = size(A)
-    MG = size(A.q, 1)
-    # `Mantle.storage`: a packed weight's fields are `Mantle.Buffer`s, the pool
-    # regions that own the bytes, and a BARE launch has no graph to resolve them
-    # against — `dispatch!` does that itself, while `harnesslaunch!` packs what it
-    # is given and a `Buffer` is not a bitstype. Identity on anything already an
-    # array.
-    q, sc = Mantle.storage(A.q), Mantle.storage(A.scale)
-    if Q8SINGLE[]
-        RG = q8rowgroups(M, K)
-        harnesslaunch!(ctx.backend, Q8GEMV1_KERNELS[RG],
-            out, q, x, sc, bias === nothing ? sc : bias,
-            Int32(MG), Int32(M), Int32(K), Val(bias !== nothing);
-            ndrange = cld(MG, RG) * Q8WG, workgroupsize = Q8WG)
-        return out
-    end
-    MP = MG * Q8ROWS
-    S = q8split(M, K)
-    KC = cld(K, S)
-    P = Mantle.splitscratch(out, MP, 1, S)
-    harnesslaunch!(ctx.backend, q8gemv_kernel!, P, q, x, Int32(MG), Int32(MP), Int32(K),
-                                     Int32(KC), Int32(MG * S); ndrange = MG * S, workgroupsize = 256)
-    harnesslaunch!(ctx.backend, q8reduce_kernel!,
-        out, P, sc, bias === nothing ? sc : bias,
-        Int32(M), Int32(MP), Int32(S), Val(bias !== nothing); ndrange = M, workgroupsize = 256)
-    out
+"""Submit the generated packed product for a single activation column."""
+function q8gemv!(ctx, out, A::QInt8Matrix, x, bias; epi = identity)
+    m, k = size(A)
+    m == 0 && return out
+    dev = Mantle.todevice(ctx.backend)
+    packed = packed_gemv_weight(QInt8Matrix(Mantle.storage(A.q), Mantle.storage(A.scale), m))
+    partials = Mantle.splitscratch(out, 4cld(m, 4), 1, q8split(m, k))
+    MantleBLAS.launch!(dev, MantleBLAS.packed_gemv_launches(dev, out, packed, x, partials; bias, epi))
+    return out
 end
 
 """
@@ -980,3 +755,6 @@ function q8dequant(ctx, A::QInt8Matrix)
                                         Int64(MG) * K; ndrange = MG * K, workgroupsize = 256)
     W
 end
+
+# Round to full column tiles when staging wide packed-weight products.
+q8gemm_columns(n::Integer) = n >= 256 ? cld(n, 128) * 128 : cld(n, 16) * 16
