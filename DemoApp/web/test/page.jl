@@ -40,7 +40,7 @@ its sample question, and its reply is returned.
 function checkpage(root; ids = nothing)
     server = servedir(root)
     ext = Base.get_extension(Mantle, :MantleWebGPUExt)
-    app = ElectronCall.Application(; additional_electron_args = ext.electron_args())
+    app = ElectronCall.Application(; additional_electron_args = ext.electron_args(nothing))
     try
         win = ElectronCall.Window(app, "http://127.0.0.1:$(HTTP.port(server))/index.html"; width = 1000, height = 900, show = false)
         selected = JSON3.write(ids)

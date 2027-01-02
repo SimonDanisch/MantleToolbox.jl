@@ -24,9 +24,10 @@ with Julia's `QwenTokenizers`, compiled to WebAssembly with Whisk (`tokenizer.jl
 
 ## Build
 
-Build on a machine whose browser WebGPU adapter has what the visitors' adapters
-have: Depth Anything and SAM 2.1 need `shader-f16` and `subgroups`. The build runs
-each graph in a hidden Electron window, so on Linux it needs a display.
+The build runs each graph in a hidden Electron window, so on Linux it needs a
+display. Depth Anything and SAM 2.1 also export a portable bake that uses
+`shader-f16` with standard WebGPU compute limits. The page selects the first
+bake whose features and limits the visitor's adapter supports.
 
 ```sh
 julia --project=. DemoApp/web/build.jl [--sam2-export DIR] [--breeze-volume FILE] \

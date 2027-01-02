@@ -37,23 +37,38 @@ only its own memory. `graph.js` and its executor go to `root`, shared by all.
 function export_demo(root, spec)
     dir = joinpath(root, spec.demo.id)
     rm(dir; recursive = true, force = true)
-    device = Mantle.webgpudevice(; show = false)
+    sample = spec.sample()
+    export_bake(dir, spec, sample; poster = true)
+    if spec.demo.id in ("depth", "sam2")
+        # A browser can expose half shaders without exposing matrix or subgroup operations.
+        export_bake(dir, spec, sample; name = "portable", portable_compute = true,
+                    features = ["shader-f16"], max_heap_size = 128 << 20)
+        index = JSON3.read(read(joinpath(dir, "graph.json")))
+        portable = only(filter(b -> b.file == "bakes/portable.json", index.bakes))
+        all(==("shader-f16"), portable.requirements.features) ||
+            error("The portable $(spec.demo.id) bake needs features beyond shader-f16")
+    end
+    savesizes(dir)
+    for script in ("graph.js", "executor.js")
+        mv(joinpath(dir, script), joinpath(root, script); force = true)
+    end
+    return dir
+end
+
+function export_bake(dir, spec, sample; name = nothing, poster = false, device_options...)
+    device = Mantle.webgpudevice(; show = false, device_options...)
     try
-        sample = spec.sample()
         model = spec.load(device)
         g = spec.graph(model, sample)
         # Before the poster: a run leaves its scratch memory in the heap the export downloads.
-        Mantle.export!(dir, g.plan; inputs = g.inputs, outputs = g.outputs)
-        savesizes(dir)
-        publish(dir, model)
-        saveposter(dir, spec.poster(model, g, sample))
-        for script in ("graph.js", "executor.js")
-            mv(joinpath(dir, script), joinpath(root, script); force = true)
+        Mantle.export!(dir, g.plan; inputs = g.inputs, outputs = g.outputs, name)
+        if poster
+            publish(dir, model)
+            saveposter(dir, spec.poster(model, g, sample))
         end
     finally
         Mantle.retire!(device)
     end
-    return dir
 end
 
 """
